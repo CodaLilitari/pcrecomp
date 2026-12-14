@@ -6,6 +6,15 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- win32hle winmm: waveOut plays. `waveOutWrite`'s buffers go to one of dsound.c's host streams
+  (`hle_audio_stream_*`: mixed with DirectSound's, at the master level), and each header comes back
+  (`WHDR_DONE`, and the `WOM_DONE` the open asked for: a function, a window's message or an event) when
+  the stream has played it, from a thread per device; with no audio at all, by the clock. Before, a
+  silent device gave every buffer back at once: a game that mixes its own sound and streams it this
+  way (Fury3, Hellbender: 11 kHz, 8-bit) made no sound off Windows and ran its mixer thread as fast as
+  it could. `waveOutGetDevCapsA` fills its structure, `waveOutGetPosition` answers, an unprepared
+  header is `WAVERR_UNPREPARED` and `waveOutClose` on a queue not yet played `WAVERR_STILLPLAYING`
+  (`waveOutReset` first), as on Windows. `waveout_selftest.c`.
 - win32hle, what Hellbender (MFC 4, MDI) asks on its way to a mission off Windows:
   `SystemParametersInfoA` (`SPI_GETWORKAREA`: MFC's `CenterWindow` asks before every dialog),
   `TranslateMDISysAccel` (nothing taken), `CharNextA`, `CharPrevA`, `CharToOemA`, `OemToCharA`,
