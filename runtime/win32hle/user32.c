@@ -29,6 +29,7 @@
 #include <stdarg.h>
 #include <unistd.h>
 #include "win32hle.h"
+#include "ui_internal.h"
 
 /* ---- messages ---- */
 #define WM_CREATE          0x0001u
@@ -119,7 +120,7 @@
 
 /* ---- classes ---- */
 enum { K_GUEST, K_DEFAULT, K_DIALOG, K_BUTTON, K_STATIC, K_EDIT, K_LISTBOX, K_COMBOBOX, K_SCROLLBAR,
-       K_TRACKBAR, K_PROGRESS, K_HOTKEY, K_LISTVIEW };
+       K_TRACKBAR, K_PROGRESS, K_HOTKEY, K_LISTVIEW, K_UPDOWN };
 #define MAX_CLASSES 64
 static struct { char name[64]; uint32_t proc, style, extra, hinst, cursor; int kind; } g_cls[MAX_CLASSES];
 static int g_ncls;
@@ -141,6 +142,7 @@ typedef struct {
     /* the built-in controls' state */
     int state, check, pos, rmin, rmax, cursel, top, item_h, sel0, sel1, limit, dropped, tracking;
     int sel_h, drop_h;                   /* a combo box: its selection field, and its height dropped */
+    uint32_t buddy;                      /* updown buddy hwnd */
     struct item { char *text; uint32_t data; } *items;
     int nitems, citems;
 } win_t;
@@ -296,6 +298,7 @@ static void put_rect(uint32_t r, int l, int t, int rr, int b) {
 static void invalidate(win_t *x, int all_children) {
     if (!x) return;
     x->inval = 1, x->ix0 = 0, x->iy0 = 0, x->ix1 = x->w, x->iy1 = x->h;
+    if (hle_ui_paint_enabled()) hle_ui_paint_invalidate();
     if (all_children)
         for (int i = 0; i < MAX_WIN; i++) if (g_win[i].used && g_win[i].parent == x->hwnd) invalidate(&g_win[i], 1);
 }
@@ -495,6 +498,7 @@ static void destroy(uint32_t h) {
     for (int i = 0; i < g_qn; i++) if (g_q[i].hwnd == h) g_q[i].message = 0xFFFFFFFFu;   /* dropped when popped */
     item_free(x);
     x->used = 0;
+    if (hle_ui_paint_enabled()) hle_ui_paint_invalidate();
 }
 
 static void set_focus(uint32_t h) {
@@ -577,6 +581,7 @@ static void put_msg(uint32_t lp, const msg_t *m) {
 static uint32_t g_pumped;                                /* when the host input was last read */
 static void pump(void) {
     g_pumped = hle_ticks_ms();
+    if (hle_ui_paint_enabled()) hle_ui_paint_flush();
     hle_ws_poll();
     if (g_pump) g_pump();
 }
@@ -717,9 +722,19 @@ static void u_DispatchMessageA(void) {
  * the window that has the capture; keys go to the focus, else the active
  * window. */
 static int depth_of(win_t *x) { int n = 0; while ((x = W(x->parent))) n++; return n; }
+static win_t *top_ancestor(win_t *x) { while (x && x->parent && W(x->parent)) x = W(x->parent); return x; }
+static int top_priority(win_t *top) {
+    if (!top) return 0;
+    /* Visible popups/dialogs/owned windows sit above the main frame window. */
+    int p = 0;
+    if (top->kind == K_DIALOG || (top->style & 0x80000000u) /* WS_POPUP */) p += 2;
+    if (top->owner) p += 1;
+    return p;
+}
 uint32_t hle_window_at(int sx, int sy, int *cx, int *cy) {
     win_t *best = NULL;
-    int bd = -1, bseq = 0;
+    int bd = -1, bseq = 0, bpri = -1, btopz = 0x7FFFFFFF;
+    int ui_on = hle_ui_paint_enabled();
     for (int i = 0; i < MAX_WIN; i++) {
         win_t *x = &g_win[i];
         if (!x->used || !visible(x) || (x->style & WS_DISABLED) || x->kind == K_STATIC) continue;
@@ -727,8 +742,17 @@ uint32_t hle_window_at(int sx, int sy, int *cx, int *cy) {
         origin(x, &ox, &oy);
         if (sx < ox || sy < oy || sx >= ox + x->w || sy >= oy + x->h) continue;
         int d = depth_of(x);
-        /* deepest wins; among equals, the later-created (a control over a group box) */
-        if (d > bd || (d == bd && x->seq > bseq)) best = x, bd = d, bseq = x->seq;
+        if (ui_on) {
+            win_t *top = top_ancestor(x);
+            int pri = top_priority(top), tz = top ? top->z : 0;
+            int better = !best || pri > bpri ||
+                         (pri == bpri && tz < btopz) ||
+                         (pri == bpri && tz == btopz && (d > bd || (d == bd && x->seq > bseq)));
+            if (better) best = x, bd = d, bseq = x->seq, bpri = pri, btopz = tz;
+        } else {
+            /* deepest wins; among equals, the later-created (a control over a group box) */
+            if (d > bd || (d == bd && x->seq > bseq)) best = x, bd = d, bseq = x->seq;
+        }
     }
     if (best && cx) { int ox, oy; origin(best, &ox, &oy); *cx = sx - ox, *cy = sy - oy; }
     return best ? best->hwnd : 0;
@@ -751,6 +775,11 @@ void hle_input_mouse(uint32_t message, int sx, int sy) {
                 : message == WM_MBUTTONDOWN || message == WM_MBUTTONUP ? 4 : 0;
     int down = message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN;
     if (vk) g_keys[vk] = down ? (uint8_t)(0x80 | ((g_keys[vk] & 1) ^ 1)) : (uint8_t)(g_keys[vk] & 1);
+    if (hle_ui_paint_enabled() && hle_ui_paint_handle_mouse(message, sx, sy)) {
+        hle_ui_paint_flush();
+        if (hle_input_hook) hle_input_hook();
+        return;
+    }
     int cx, cy;
     uint32_t t;
     if (g_capture && W(g_capture)) {
@@ -779,6 +808,11 @@ void hle_input_key(int down, uint32_t vk, uint32_t scan) {
     if (vk == 0xA0 || vk == 0xA1) { if (down) g_keys[VK_SHIFT] |= 0x80; else g_keys[VK_SHIFT] &= 1; }
     if (vk == 0xA2 || vk == 0xA3) { if (down) g_keys[VK_CONTROL] |= 0x80; else g_keys[VK_CONTROL] &= 1; }
     if (vk == 0xA4 || vk == 0xA5) { if (down) g_keys[VK_MENU] |= 0x80; else g_keys[VK_MENU] &= 1; }
+    if (hle_ui_paint_enabled() && hle_ui_paint_handle_key(down, vk)) {
+        hle_ui_paint_flush();
+        if (hle_input_hook) hle_input_hook();
+        return;
+    }
     uint32_t t = hle_focus_window();
     int alt = (g_keys[VK_MENU] & 0x80) != 0;
     /* The keys Windows marks extended (bit 24): without it a game reading
@@ -891,11 +925,21 @@ static void u_TranslateMDISysAccel(void) { RET(0, 2); }
 static void owner_draw_as(win_t *x, uint32_t type, int item, uint32_t action, uint32_t state, int l, int t, int r, int b) {
     win_t *p = W(x->parent);
     if (!p) return;
-    uint32_t dis[12] = { type, x->id, (uint32_t)item, action, state, x->hwnd, 0x0DC00001u,
+    uint32_t hdc = 0x0DC00001u;
+    int real_dc = 0;
+    if (hle_ui_paint_enabled()) {
+        int ox, oy;
+        origin(x, &ox, &oy);
+        hdc = hle_gdi_window_dc_for(ox, oy, x->w, x->h);
+        real_dc = hdc != 0;
+        if (!hdc) hdc = 0x0DC00001u;
+    }
+    uint32_t dis[12] = { type, x->id, (uint32_t)item, action, state, x->hwnd, hdc,
                          (uint32_t)l, (uint32_t)t, (uint32_t)r, (uint32_t)b, item >= 0 && item < x->nitems ? x->items[item].data : 0 };
     uint32_t mark = hle_scratch_mark();                  /* DRAWITEMSTRUCT */
     hle_send(p->hwnd, WM_DRAWITEM, x->id, hle_scratch_copy(dis, sizeof dis));
     hle_scratch_release(mark);
+    if (real_dc) { hle_gdi_window_dc_release(hdc); hle_gdi_window_touched(); }
 }
 static void owner_draw(win_t *x, uint32_t type, int item, uint32_t state, int l, int t, int r, int b) {
     owner_draw_as(x, type, item, 1u /* ODA_DRAWENTIRE */, state, l, t, r, b);
@@ -1180,10 +1224,24 @@ static uint32_t listbox_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
     case WM_KEYDOWN:
         if ((w == 0x26 && x->cursel > 0) || (w == 0x28 && x->cursel + 1 < x->nitems)) {
             x->cursel += w == 0x26 ? -1 : 1;
+            int vis = x->item_h > 0 ? (x->h - 4) / x->item_h : 1;
+            if (vis < 1) vis = 1;
+            if (x->cursel < x->top) x->top = x->cursel;
+            if (x->cursel >= x->top + vis) x->top = x->cursel - vis + 1;
             invalidate(x, 0);
             if (x->style & 1u) notify(x, 1);
         }
         return 0;
+    case 0x020Au: {                                      /* WM_MOUSEWHEEL */
+        int delta = (int16_t)(w >> 16);
+        int vis = x->item_h > 0 ? (x->h - 4) / x->item_h : 1;
+        int max_top = x->nitems > vis ? x->nitems - vis : 0;
+        x->top -= delta / 120;
+        if (x->top < 0) x->top = 0;
+        if (x->top > max_top) x->top = max_top;
+        invalidate(x, 0);
+        return 0;
+    }
     case WM_PAINT: paint_list(x); return 0;
     default: return def_proc(x->hwnd, m, w, l);
     }
@@ -1208,10 +1266,18 @@ static uint32_t combobox_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
     case 0x0155u: case 0x0156u: return 0;                /* CB_SETEXTENDEDUI / GETEXTENDEDUI */
     case WM_LBUTTONDOWN:
         set_focus(x->hwnd);
+        if (hle_ui_paint_enabled()) hle_ui_combo_close_all(x->hwnd);
         x->dropped = !x->dropped;
+        invalidate(x, 0);
         notify(x, x->dropped ? 7u : 8u);                 /* CBN_DROPDOWN / CBN_CLOSEUP */
         return 0;
     case WM_KEYDOWN:
+        if (w == VK_ESCAPE && x->dropped) {
+            x->dropped = 0;
+            invalidate(x, 0);
+            notify(x, 8u);                               /* CBN_CLOSEUP */
+            return 0;
+        }
         if ((w == 0x26 && x->cursel > 0) || (w == 0x28 && x->cursel + 1 < x->nitems)) {
             x->cursel += w == 0x26 ? -1 : 1;
             snprintf(x->text, sizeof x->text, "%s", x->items[x->cursel].text);
@@ -1261,6 +1327,25 @@ static uint32_t trackbar_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
         }
         return 0;
     }
+    case WM_KEYDOWN: {
+        int np = x->pos;
+        if (w == 0x25 || w == 0x26) np--;                /* Left / Up */
+        else if (w == 0x27 || w == 0x28) np++;           /* Right / Down */
+        else if (w == 0x21) np -= (x->rmax - x->rmin) / 10 > 0 ? (x->rmax - x->rmin) / 10 : 1; /* PgUp */
+        else if (w == 0x22) np += (x->rmax - x->rmin) / 10 > 0 ? (x->rmax - x->rmin) / 10 : 1; /* PgDn */
+        else if (w == 0x24) np = x->rmin;                /* Home */
+        else if (w == 0x23) np = x->rmax;                /* End */
+        else return 0;
+        if (np < x->rmin) np = x->rmin;
+        if (np > x->rmax) np = x->rmax;
+        if (np != x->pos) {
+            x->pos = np;
+            invalidate(x, 0);
+            win_t *p = W(x->parent);
+            if (p) hle_send(p->hwnd, x->style & 2u ? WM_VSCROLL : WM_HSCROLL, 4u | ((uint32_t)x->pos << 16), h);
+        }
+        return 0;
+    }
     case WM_PAINT: x->inval = 0; return 0;
     default: return def_proc(h, m, w, l);
     }
@@ -1298,6 +1383,83 @@ static uint32_t listview_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
     return def_proc(x->hwnd, m, w, l);
 }
 
+/* msctls_updown32: spin button pair with optional auto-buddy Edit syncing. */
+static uint32_t updown_find_buddy(win_t *x) {
+    if (x->buddy && W(x->buddy)) return x->buddy;
+    if (!(x->style & 0x10u)) return 0;                   /* UDS_AUTOBUDDY */
+    win_t *best = NULL;
+    for (int i = 0; i < MAX_WIN; i++) {
+        win_t *s = &g_win[i];
+        if (s->used && s->parent == x->parent && s->seq < x->seq && (!best || s->seq > best->seq)) best = s;
+    }
+    if (best) x->buddy = best->hwnd;
+    return x->buddy;
+}
+static void updown_sync_buddy(win_t *x) {
+    if (!(x->style & 0x02u)) return;                     /* UDS_SETBUDDYINT */
+    uint32_t b = updown_find_buddy(x);
+    if (!b) return;
+    char tmp[32];
+    snprintf(tmp, sizeof tmp, "%d", x->pos);
+    uint32_t mark = hle_scratch_mark();
+    hle_send(b, WM_SETTEXT, 0, hle_scratch_copy(tmp, (uint32_t)strlen(tmp) + 1));
+    hle_scratch_release(mark);
+}
+static void updown_step(win_t *x, int dir) {
+    int lo = x->rmin < x->rmax ? x->rmin : x->rmax;
+    int hi = x->rmin < x->rmax ? x->rmax : x->rmin;
+    int delta = (x->rmin <= x->rmax) ? dir : -dir;
+    int np = x->pos + delta;
+    if (np < lo) np = lo;
+    if (np > hi) np = hi;
+    if (np != x->pos) {
+        x->pos = np;
+        updown_sync_buddy(x);
+        invalidate(x, 0);
+        win_t *p = W(x->parent);
+        if (p) {
+            /* NMUPDOWN { NMHDR(12), iPos, iDelta } */
+            uint32_t nm[5] = { x->hwnd, x->id, (uint32_t)-722, (uint32_t)x->pos, (uint32_t)delta };
+            uint32_t mark = hle_scratch_mark();
+            hle_send(p->hwnd, 0x004Eu /* WM_NOTIFY */, x->id, hle_scratch_copy(nm, sizeof nm));
+            hle_scratch_release(mark);
+            hle_send(p->hwnd, x->style & 0x40u ? WM_HSCROLL : WM_VSCROLL, 4u | ((uint32_t)(x->pos & 0xFFFF) << 16), x->hwnd);
+        }
+    }
+}
+static uint32_t updown_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
+    uint32_t h = x->hwnd;
+    switch (m) {
+    case 0x0465u: x->rmax = (int16_t)(l & 0xFFFF); x->rmin = (int16_t)(l >> 16); return 0; /* UDM_SETRANGE: lo=max, hi=min */
+    case 0x0466u: return ((uint32_t)(x->rmin & 0xFFFF) << 16) | (uint32_t)(x->rmax & 0xFFFF); /* UDM_GETRANGE */
+    case 0x0467u: { int old = x->pos; x->pos = (int16_t)(l & 0xFFFF); updown_sync_buddy(x); invalidate(x, 0); return (uint32_t)old; } /* UDM_SETPOS */
+    case 0x0468u: return (uint32_t)(x->pos & 0xFFFF);                                      /* UDM_GETPOS */
+    case 0x0469u: { uint32_t old = x->buddy; x->buddy = w; return old; }                   /* UDM_SETBUDDY */
+    case 0x046Au: return updown_find_buddy(x);                                             /* UDM_GETBUDDY */
+    case 0x046Fu: x->rmin = (int)w; x->rmax = (int)l; return 0;                            /* UDM_SETRANGE32 */
+    case 0x0470u: if (w) MEM32(w) = (uint32_t)x->rmin; if (l) MEM32(l) = (uint32_t)x->rmax; return 0; /* UDM_GETRANGE32 */
+    case 0x0471u: { int old = x->pos; x->pos = (int)l; updown_sync_buddy(x); invalidate(x, 0); return (uint32_t)old; } /* UDM_SETPOS32 */
+    case 0x0472u: if (w) MEM32(w) = 0; return (uint32_t)x->pos;                            /* UDM_GETPOS32 */
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
+        int cy = (int16_t)(l >> 16), cx = (int16_t)(l & 0xFFFF);
+        int horiz = (x->style & 0x40u) != 0;             /* UDS_HORZ */
+        int up = horiz ? (cx >= x->w / 2) : (cy < x->h / 2);
+        x->state = up ? 1 : 2;
+        g_capture = h;
+        updown_step(x, up ? 1 : -1);
+        invalidate(x, 0);
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        x->state = 0;
+        if (g_capture == h) g_capture = 0;
+        invalidate(x, 0);
+        return 0;
+    case WM_PAINT: x->inval = 0; return 0;
+    default: return def_proc(h, m, w, l);
+    }
+}
+
 /* ---- dialogs ---- */
 static uint32_t dlg_call(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
     return x->dlgproc ? call_proc(x->dlgproc, x->hwnd, m, w, l) : 0;
@@ -1333,12 +1495,13 @@ BUILTIN(Trackbar, trackbar_proc)
 BUILTIN(Progress, progress_proc)
 BUILTIN(Hotkey, hotkey_proc)
 BUILTIN(ListView, listview_proc)
+BUILTIN(UpDown, updown_proc)
 BUILTIN(Dialog, dialog_proc)
 static const win32hle_shim g_builtin_procs[] = {
     { "hle.DefWindowProc", p_DefWindowProc }, { "hle.Button", p_Button }, { "hle.Static", p_Static },
     { "hle.Edit", p_Edit }, { "hle.ListBox", p_ListBox }, { "hle.ComboBox", p_ComboBox },
     { "hle.Trackbar", p_Trackbar }, { "hle.Progress", p_Progress }, { "hle.Hotkey", p_Hotkey },
-    { "hle.ListView", p_ListView }, { "hle.Dialog", p_Dialog }, { "hle.MDIClient", p_MDIClient }, { 0, 0 } };
+    { "hle.ListView", p_ListView }, { "hle.UpDown", p_UpDown }, { "hle.Dialog", p_Dialog }, { "hle.MDIClient", p_MDIClient }, { 0, 0 } };
 
 static void builtin_classes(void) {
     static int done;
@@ -1355,6 +1518,7 @@ static void builtin_classes(void) {
     add_class("msctls_trackbar32", hle_resolve("hle.Trackbar"), 0, 0, 0, K_TRACKBAR);
     add_class("msctls_progress32", hle_resolve("hle.Progress"), 0, 0, 0, K_PROGRESS);
     add_class("msctls_hotkey32", hle_resolve("hle.Hotkey"), 0, 0, 0, K_HOTKEY);
+    add_class("msctls_updown32", hle_resolve("hle.UpDown"), 0, 0, 0, K_UPDOWN);
     add_class("SysListView32", hle_resolve("hle.ListView"), 0, 0, 0, K_LISTVIEW);
     add_class("mdiclient", hle_resolve("hle.MDIClient"), 0, 4, 0, K_DEFAULT);
     add_class("MDICLIENT", hle_resolve("hle.MDIClient"), 0, 4, 0, K_DEFAULT);
@@ -1398,12 +1562,20 @@ static uint32_t create_dialog(uint32_t hinst, uint32_t tmpl, uint32_t parent, ui
     }
     int px = dx * DLG_BX / 4, py = dy * DLG_BY / 8, pw = dcx * DLG_BX / 4, ph = dcy * DLG_BY / 8;
     win_t *pp = W(parent);
-    if ((style & DS_CENTER) || (!(style & WS_CHILD) && pp == NULL)) {
+    if ((style & DS_CENTER) || (!(style & WS_CHILD) && (pp == NULL || (hle_ui_paint_enabled() && dx == 0 && dy == 0)))) {
         px = (g_screen_w - pw) / 2, py = (g_screen_h - ph) / 2;
     } else if (!(style & WS_CHILD) && pp) {
         int ox, oy;
         origin(pp, &ox, &oy);
         px += ox, py += oy;
+    }
+    if (hle_ui_paint_enabled() && !(style & WS_CHILD)) {
+        int title_h = (style & 0x00C00000u) == 0x00C00000u ? 20 : 0;
+        int min_y = hle_ui_paint_menu_bar_height() + title_h + 4;
+        if (px + pw + 4 > g_screen_w) px = g_screen_w - pw - 4;
+        if (py + ph + 4 > g_screen_h) py = g_screen_h - ph - 4;
+        if (px < 4) px = 4;
+        if (py < min_y) py = min_y;
     }
     const char *dcls = cls[0] ? cls : cls_atom ? (const char *)(uintptr_t)cls_atom : "#32770";
     uint32_t h = hle_create_window(exstyle, dcls, title, style & ~WS_VISIBLE, px, py, pw, ph, parent, 0, hinst, param);
@@ -1523,6 +1695,7 @@ static void u_EndDialog(void) {
     if (!d) RET(0, 2);
     d->dlg_ended = 1, d->dlg_result = A32(1);
     d->style &= ~WS_VISIBLE;
+    if (hle_ui_paint_enabled()) hle_ui_paint_invalidate();
     RET(1, 2);
 }
 
@@ -1563,6 +1736,13 @@ static int is_dialog_message(uint32_t dlg, msg_t *m) {
             return 1;
         }
         if (m->wParam == VK_ESCAPE && !(code & 0x4u)) {
+            win_t *f = W(g_focus);
+            if (f && f->kind == K_COMBOBOX && f->dropped) {
+                f->dropped = 0;
+                invalidate(f, 0);
+                notify(f, 8u);
+                return 1;
+            }
             hle_send(dlg, WM_COMMAND, IDCANCEL, 0);
             return 1;
         }
@@ -1592,7 +1772,48 @@ static void u_SendDlgItemMessageA(void) { RET(hle_send(dlg_item(A32(0), A32(1)),
 static void u_SetDlgItemTextA(void) { uint32_t c = dlg_item(A32(0), A32(1)); RET(c ? hle_send(c, WM_SETTEXT, 0, A32(2)) : 0u, 3); }
 static void u_GetDlgItemTextA(void) { uint32_t c = dlg_item(A32(0), A32(1)); if (!c && A32(3)) MEM8(A32(2)) = 0; RET(c ? hle_send(c, WM_GETTEXT, A32(3), A32(2)) : 0u, 4); }
 static void u_CheckDlgButton(void) { uint32_t c = dlg_item(A32(0), A32(1)); if (c) hle_send(c, 0xF1u, A32(2), 0); RET(c != 0, 3); }
+static void u_CheckRadioButton(void) {                   /* (dlg, first, last, check) */
+    uint32_t dlg = A32(0), first = A32(1), last = A32(2), chk = A32(3);
+    for (int i = 0; i < MAX_WIN; i++) {
+        win_t *c = &g_win[i];
+        if (c->used && c->parent == dlg && c->id >= first && c->id <= last)
+            hle_send(c->hwnd, 0xF1u, c->id == chk ? 1u : 0u, 0);
+    }
+    RET(1, 4);
+}
 static void u_IsDlgButtonChecked(void) { uint32_t c = dlg_item(A32(0), A32(1)); RET(c ? hle_send(c, 0xF0u, 0, 0) : 0u, 2); }
+static void u_SetDlgItemInt(void) {                      /* (dlg, id, val, is_signed) */
+    uint32_t c = dlg_item(A32(0), A32(1));
+    if (!c) RET(0, 4);
+    char buf[32];
+    if (A32(3)) snprintf(buf, sizeof buf, "%d", (int32_t)A32(2));
+    else snprintf(buf, sizeof buf, "%u", A32(2));
+    uint32_t mark = hle_scratch_mark();
+    hle_send(c, WM_SETTEXT, 0, hle_scratch_copy(buf, (uint32_t)strlen(buf) + 1));
+    hle_scratch_release(mark);
+    RET(1, 4);
+}
+static void u_GetDlgItemInt(void) {                      /* (dlg, id, lpTranslated, is_signed) */
+    uint32_t c = dlg_item(A32(0), A32(1)), okp = A32(2);
+    win_t *cw = W(c);
+    if (!cw || !cw->text[0]) { if (okp) MEM32(okp) = 0; RET(0, 4); }
+    char *end = NULL;
+    long v = A32(3) ? strtol(cw->text, &end, 10) : (long)strtoul(cw->text, &end, 10);
+    int ok = end && end != cw->text;
+    if (okp) MEM32(okp) = (uint32_t)ok;
+    RET(ok ? (uint32_t)v : 0u, 4);
+}
+static void u_MapDialogRect(void) {                      /* (dlg, lpRect) */
+    uint32_t r = A32(1);
+    if (r) {
+        MEM32(r)      = (uint32_t)((int)MEM32(r) * DLG_BX / 4);
+        MEM32(r + 4)  = (uint32_t)((int)MEM32(r + 4) * DLG_BY / 8);
+        MEM32(r + 8)  = (uint32_t)((int)MEM32(r + 8) * DLG_BX / 4);
+        MEM32(r + 12) = (uint32_t)((int)MEM32(r + 12) * DLG_BY / 8);
+    }
+    RET(1, 2);
+}
+static void u_GetDialogBaseUnits(void) { RET((uint32_t)((DLG_BY << 16) | DLG_BX), 0); }
 static void u_GetNextDlgTabItem(void) { RET(next_tab(A32(0), A32(1), A32(2) != 0), 3); }
 
 /* ---- classes and windows ---- */
@@ -1648,6 +1869,7 @@ static void u_ShowWindow(void) {
     if (show != was) {
         hle_send(x->hwnd, WM_SHOWWINDOW, (uint32_t)show, 0);
         if ((x = W(A32(0))) && show) invalidate(x, 1);
+        if (hle_ui_paint_enabled()) hle_ui_paint_invalidate();
     }
     if (x && show && !x->parent && A32(1) != 4 && A32(1) != 8) {   /* not SHOWNOACTIVATE / SHOWNA */
         uint32_t old = g_active;
@@ -1665,6 +1887,7 @@ static void u_UpdateWindow(void) {
     win_t *x = W(A32(0));
     if (x && x->inval && visible(x)) hle_send(x->hwnd, WM_PAINT, 0, 0);
     if ((x = W(A32(0))) && x->kind != K_GUEST) x->inval = 0;
+    if (hle_ui_paint_enabled()) hle_ui_paint_flush();
     RET(x != NULL, 1);
 }
 static void u_CloseWindow(void) { RET(W(A32(0)) != NULL, 1); }   /* minimize: nothing to minimize to */
@@ -1953,16 +2176,25 @@ static void u_RedrawWindow(void) {                       /* (h, rect, rgn, flags
 static void u_BeginPaint(void) {                         /* (h, &PAINTSTRUCT) */
     win_t *x = W(A32(0));
     uint32_t ps = A32(1);
-    uint32_t dc = hle_gdi_window_dc();                   /* the window surface's, if the host set one */
+    uint32_t dc = hle_ui_paint_enabled() && x ? hle_ui_dc_for_hwnd(x->hwnd, 0) : hle_gdi_window_dc();
     if (ps) {
         memset(hle_ptr(ps), 0, 64);
         MEM32(ps) = dc;
-        if (x) put_rect(ps + 8, x->ix0, x->iy0, x->ix1, x->iy1);
+        MEM32(ps + 4) = 1;                               /* fErase */
+        if (x) {
+            int l = x->inval ? x->ix0 : 0, t = x->inval ? x->iy0 : 0;
+            int r = x->inval ? x->ix1 : x->w, b = x->inval ? x->iy1 : x->h;
+            if (r <= l || b <= t) l = 0, t = 0, r = x->w, b = x->h;
+            put_rect(ps + 8, l, t, r, b);
+        }
     }
     if (x) x->inval = 0;
     RET(dc, 2);
 }
-static void u_EndPaint(void) { if (A32(1)) hle_gdi_release_dc(MEM32(A32(1))); RET(1, 2); }
+static void u_EndPaint(void) {
+    if (A32(1)) hle_gdi_window_dc_release(MEM32(A32(1)));
+    RET(1, 2);
+}
 
 /* focus, capture, activation */
 static void u_SetFocus(void) { uint32_t old = g_focus; if (!A32(0) || W(A32(0))) set_focus(A32(0)); RET(old, 1); }
@@ -2398,9 +2630,9 @@ static uint32_t parse_menu(const uint8_t **pp) {
 static void u_CreateMenu(void)      { RET(new_menu(), 0); }
 static void u_CreatePopupMenu(void) { RET(new_menu(), 0); }
 static void u_DestroyMenu(void)     { menu_t *m = MENU(A32(0)); if (m) m->used = 0; RET(1, 1); }
-static void u_AppendMenuA(void)     { menu_t *m = MENU(A32(0)); menu_add(m, A32(1), A32(2), (A32(1) & MF_POPUP) ? NULL : ASTR(3)); RET(m ? 1u : 0u, 4); }
-static void u_InsertMenuA(void)     { menu_t *m = MENU(A32(0)); menu_add(m, A32(2), A32(3), (A32(2) & MF_POPUP) ? NULL : ASTR(4)); RET(m ? 1u : 0u, 5); } /* appends (position ignored) */
-static void u_ModifyMenuA(void)     { menu_t *m = MENU(A32(0)); mitem *it = menu_find(m, A32(1), A32(2)); if (it) { it->flags = A32(2) & ~(MF_BYPOSITION | MF_END); if (!(A32(2) & MF_POPUP) && ASTR(4)) snprintf(it->text, sizeof it->text, "%s", ASTR(4)); } RET(it ? 1u : 0u, 5); }
+static void u_AppendMenuA(void)     { menu_t *m = MENU(A32(0)); menu_add(m, A32(1), A32(2), (A32(1) & MF_SEPARATOR) ? NULL : ASTR(3)); if (hle_ui_paint_enabled()) hle_ui_paint_invalidate(); RET(m ? 1u : 0u, 4); }
+static void u_InsertMenuA(void)     { menu_t *m = MENU(A32(0)); menu_add(m, A32(2), A32(3), (A32(2) & MF_SEPARATOR) ? NULL : ASTR(4)); if (hle_ui_paint_enabled()) hle_ui_paint_invalidate(); RET(m ? 1u : 0u, 5); } /* appends (position ignored) */
+static void u_ModifyMenuA(void)     { menu_t *m = MENU(A32(0)); mitem *it = menu_find(m, A32(1), A32(2)); if (it) { it->flags = A32(2) & ~(MF_BYPOSITION | MF_END); if (!(A32(2) & MF_SEPARATOR) && ASTR(4)) snprintf(it->text, sizeof it->text, "%s", ASTR(4)); if (hle_ui_paint_enabled()) hle_ui_paint_invalidate(); } RET(it ? 1u : 0u, 5); }
 static void u_DeleteMenu(void)      { menu_t *m = MENU(A32(0)); mitem *it = menu_find(m, A32(1), A32(2)); if (it && m) { int i = (int)(it - m->it); memmove(&m->it[i], &m->it[i + 1], (size_t)(m->n - i - 1) * sizeof *it); m->n--; } RET(it ? 1u : 0u, 3); }
 static void u_RemoveMenu(void)      { u_DeleteMenu(); }
 static void u_GetMenuItemCount(void){ menu_t *m = MENU(A32(0)); RET(m ? (uint32_t)m->n : 0xFFFFFFFFu, 1); }
@@ -2410,10 +2642,23 @@ static void u_CheckMenuItem(void)   { mitem *it = menu_find(MENU(A32(0)), A32(1)
 static void u_EnableMenuItem(void)  { mitem *it = menu_find(MENU(A32(0)), A32(1), A32(2)); uint32_t old = it ? (it->flags & (MF_GRAYED | MF_DISABLED)) : 0xFFFFFFFFu; if (it) { it->flags &= ~(MF_GRAYED | MF_DISABLED); it->flags |= A32(2) & (MF_GRAYED | MF_DISABLED); } RET(old, 3); }
 static void u_GetMenuState(void)    { mitem *it = menu_find(MENU(A32(0)), A32(1), A32(2)); RET(it ? it->flags : 0xFFFFFFFFu, 3); }
 static void u_CheckMenuRadioItem(void) { menu_t *m = MENU(A32(0)); for (uint32_t id = A32(1); m && id <= A32(2); id++) { mitem *it = menu_find(m, id, A32(4)); if (it) { if (id == A32(3)) it->flags |= MF_CHECKED; else it->flags &= ~MF_CHECKED; } } RET(1, 5); }
-static void u_SetMenu(void)         { win_t *x = W(A32(0)); if (x) x->menu = A32(1); RET(1, 2); }
-static void u_DrawMenuBar(void)     { RET(1, 1); }
+static void u_SetMenu(void)         { win_t *x = W(A32(0)); if (x) { x->menu = A32(1); if (hle_ui_paint_enabled()) hle_ui_paint_invalidate(); } RET(1, 2); }
+static void u_DrawMenuBar(void)     { if (hle_ui_paint_enabled()) { hle_ui_paint_invalidate(); hle_ui_paint_flush(); } RET(1, 1); }
 static void u_HiliteMenuItem(void)  { RET(1, 4); }
-static void u_TrackPopupMenu(void)  { RET(0, 7); }       /* no selection (not drawn yet) */
+static void u_GetMenuStringA(void)  {                    /* (hMenu, uIDItem, lpString, nMaxCount, uFlag) */
+    mitem *it = menu_find(MENU(A32(0)), A32(1), A32(4));
+    char *buf = ASTR(2); uint32_t mx = A32(3);
+    if (!it) { if (buf && mx) buf[0] = 0; RET(0, 5); }
+    uint32_t n = (uint32_t)strlen(it->text);
+    if (!buf || !mx) RET(n, 5);
+    if (n >= mx) n = mx - 1;
+    memcpy(buf, it->text, n); buf[n] = 0;
+    RET(n, 5);
+}
+static void u_TrackPopupMenu(void)  {                    /* (hMenu, uFlags, x, y, nRes, hWnd, prcRect) */
+    if (!hle_ui_paint_enabled()) RET(0, 7);
+    RET((uint32_t)hle_ui_paint_popup_menu(A32(0), (int)A32(2), (int)A32(3), A32(1), A32(5)), 7);
+}
 static void u_LoadMenuA(void) {                          /* (hModule, lpMenuName) */
     uint32_t hr = hle_find_resource(A32(0), A32(1), 4 /* RT_MENU */);
     if (!hr) RET(0, 2);
@@ -2461,14 +2706,29 @@ static void u_UnionRect(void) {
 static void u_AdjustWindowRect(void)   { RET(1, 3); }    /* no non-client area here */
 static void u_AdjustWindowRectEx(void) { RET(1, 4); }
 
-/* text: one fixed-pitch measure for everything (the game draws its own) */
 static void u_DrawTextA(void) {                          /* (hdc, text, n, rect, format) */
+    uint32_t hdc = A32(0), r_va = A32(3), fmt = A32(4);
     const char *s = ASTR(1);
     int n = (int)A32(2);
-    uint32_t r = A32(3);
     if (n < 0) n = s ? (int)strlen(s) : 0;
-    if (r && (A32(4) & 0x400u)) MEM32(r + 8) = MEM32(r) + (uint32_t)(n * 6), MEM32(r + 12) = MEM32(r + 4) + 13;   /* DT_CALCRECT */
-    RET(13, 5);
+    int l = r_va ? (int)MEM32(r_va) : 0, t = r_va ? (int)MEM32(r_va + 4) : 0;
+    int rr = r_va ? (int)MEM32(r_va + 8) : 0, b = r_va ? (int)MEM32(r_va + 12) : 0;
+    int h = hle_gdi_draw_text_rect(hdc, s, n, &l, &t, &rr, &b, fmt);
+    if (r_va && (fmt & 0x400u)) {                        /* DT_CALCRECT */
+        MEM32(r_va + 8) = (uint32_t)rr;
+        MEM32(r_va + 12) = (uint32_t)b;
+    }
+    RET((uint32_t)(h > 0 ? h : 13), 5);
+}
+static void u_GrayStringA(void) {                        /* (hdc, hbr, lpOutFunc, lpData, nCount, X, Y, nW, nH) */
+    uint32_t hdc = A32(0), data = A32(3);
+    int n = (int)A32(4), x = (int)A32(5), y = (int)A32(6), w = (int)A32(7), h = (int)A32(8);
+    if (!A32(2) && data) {
+        const char *s = (const char *)hle_ptr(data);
+        int l = x, t = y, rr = x + (w > 0 ? w : 400), b = y + (h > 0 ? h : 20);
+        hle_gdi_draw_text_rect(hdc, s, n ? n : -1, &l, &t, &rr, &b, 0x0020u | 0x0100u);
+    }
+    RET(1, 9);
 }
 
 /* wsprintfA is cdecl: the caller pops, so only the return address goes. */
@@ -2556,7 +2816,7 @@ const win32hle_shim win32hle_user32[] = {
     { "GetSubMenu", u_GetSubMenu }, { "GetMenuItemID", u_GetMenuItemID }, { "CheckMenuItem", u_CheckMenuItem },
     { "EnableMenuItem", u_EnableMenuItem }, { "GetMenuState", u_GetMenuState }, { "CheckMenuRadioItem", u_CheckMenuRadioItem },
     { "SetMenu", u_SetMenu }, { "DrawMenuBar", u_DrawMenuBar }, { "HiliteMenuItem", u_HiliteMenuItem },
-    { "TrackPopupMenu", u_TrackPopupMenu },
+    { "GetMenuStringA", u_GetMenuStringA }, { "TrackPopupMenu", u_TrackPopupMenu },
     { "GetCursor", u_GetCursor }, { "OpenClipboard", u_OpenClipboard }, { "CloseClipboard", u_CloseClipboard },
     { "EmptyClipboard", u_EmptyClipboard }, { "SetClipboardData", u_SetClipboardData }, { "GetClipboardData", u_GetClipboardData },
     { "SetCursor", u_SetCursor }, { "ShowCursor", u_ShowCursor }, { "ClipCursor", u_ClipCursor },
@@ -2601,7 +2861,10 @@ const win32hle_shim win32hle_user32[] = {
     { "EndDialog", u_EndDialog }, { "IsDialogMessageA", u_IsDialogMessageA }, { "IsDialogMessage", u_IsDialogMessageA },
     { "GetDlgItem", u_GetDlgItem }, { "GetDlgCtrlID", u_GetDlgCtrlID }, { "SendDlgItemMessageA", u_SendDlgItemMessageA },
     { "SetDlgItemTextA", u_SetDlgItemTextA }, { "GetDlgItemTextA", u_GetDlgItemTextA },
-    { "CheckDlgButton", u_CheckDlgButton }, { "IsDlgButtonChecked", u_IsDlgButtonChecked },
+    { "CheckDlgButton", u_CheckDlgButton }, { "CheckRadioButton", u_CheckRadioButton },
+    { "IsDlgButtonChecked", u_IsDlgButtonChecked },
+    { "SetDlgItemInt", u_SetDlgItemInt }, { "GetDlgItemInt", u_GetDlgItemInt },
+    { "MapDialogRect", u_MapDialogRect }, { "GetDialogBaseUnits", u_GetDialogBaseUnits },
     { "GetNextDlgTabItem", u_GetNextDlgTabItem },
     { "SetTimer", u_SetTimer }, { "KillTimer", u_KillTimer },
     { "GetKeyState", u_GetKeyState }, { "GetAsyncKeyState", u_GetAsyncKeyState },
@@ -2619,6 +2882,200 @@ const win32hle_shim win32hle_user32[] = {
     { "ImmGetContext", m_ret0_1 }, { "ImmAssociateContext", m_ret0_2 }, { "ImmNotifyIME", m_ret0_4 },
     { "ImmSetOpenStatus", m_ret1_2 }, { "ImmGetCompositionStringA", m_ret0_4 }, { "ImmGetCandidateListA", m_ret0_4 },
     { "ImmReleaseContext", m_ret1_2 },
-    { "DrawTextA", u_DrawTextA }, { "wsprintfA", u_wsprintfA }, { "wvsprintfA", u_wvsprintfA },
+    { "DrawTextA", u_DrawTextA }, { "GrayStringA", u_GrayStringA }, { "wsprintfA", u_wsprintfA }, { "wvsprintfA", u_wvsprintfA },
     { 0, 0 }
 };
+
+/* ---- ui_internal.h accessors for gdidc.c, ui_paint.c, comctl32_ps.c ---- */
+uint32_t hle_ui_dc_for_hwnd(uint32_t hwnd, int window_dc) {
+    (void)window_dc;
+    win_t *x = W(hwnd);
+    if (!x) return hle_gdi_window_dc();
+    int ox, oy;
+    origin(x, &ox, &oy);
+    return hle_gdi_window_dc_for(ox, oy, x->w, x->h);
+}
+int hle_ui_enum_toplevel(uint32_t *out, int max_out) {
+    win_t *list[256];
+    int n = 0;
+    for (int i = 1; i < MAX_WIN && n < 256; i++)
+        if (g_win[i].used && !g_win[i].parent && (g_win[i].style & WS_VISIBLE))
+            list[n++] = &g_win[i];
+    /* Bottom-to-top: lower priority first, then higher z first (lowest z on top). */
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0; j--) {
+            int pa = top_priority(list[j - 1]), pb = top_priority(list[j]);
+            if (pa > pb || (pa == pb && list[j - 1]->z < list[j]->z)) {
+                win_t *t = list[j]; list[j] = list[j - 1]; list[j - 1] = t;
+            } else break;
+        }
+    int k = n < max_out ? n : max_out;
+    for (int i = 0; i < k; i++) out[i] = list[i]->hwnd;
+    return k;
+}
+int hle_ui_enum_children(uint32_t parent, uint32_t *out, int max_out) {
+    win_t *list[256];
+    int n = 0;
+    for (int i = 1; i < MAX_WIN && n < 256; i++)
+        if (g_win[i].used && g_win[i].parent == parent && (g_win[i].style & WS_VISIBLE))
+            list[n++] = &g_win[i];
+    /* Group boxes first, then bottom-to-top (higher z first, earlier seq first among equal z). */
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0; j--) {
+            win_t *a = list[j - 1], *b = list[j];
+            int ga = (a->kind == K_BUTTON && (a->style & 0xF) == 7);
+            int gb = (b->kind == K_BUTTON && (b->style & 0xF) == 7);
+            if ((!ga && gb) || (ga == gb && a->z < b->z)) {
+                list[j] = a; list[j - 1] = b;
+            } else break;
+        }
+    int k = n < max_out ? n : max_out;
+    for (int i = 0; i < k; i++) out[i] = list[i]->hwnd;
+    return k;
+}
+int hle_ui_get_win_info(uint32_t hwnd, hle_ui_win_info_t *out) {
+    win_t *x = W(hwnd);
+    if (!x || !out) return 0;
+    out->hwnd = x->hwnd; out->parent = x->parent; out->owner = x->owner;
+    out->style = x->style; out->exstyle = x->exstyle; out->id = x->id;
+    out->font = x->font; out->menu = x->menu; out->hinst = x->hinst;
+    out->kind = x->kind;
+    out->x = x->x; out->y = x->y; out->w = x->w; out->h = x->h;
+    origin(x, &out->ox, &out->oy);
+    out->z = x->z; out->seq = x->seq; out->inval = x->inval;
+    out->state = x->state; out->check = x->check; out->pos = x->pos;
+    out->rmin = x->rmin; out->rmax = x->rmax; out->cursel = x->cursel;
+    out->top = x->top; out->item_h = x->item_h; out->sel0 = x->sel0; out->sel1 = x->sel1;
+    out->dropped = x->dropped; out->drop_h = x->drop_h; out->nitems = x->nitems;
+    out->extra0 = x->extra[0]; out->buddy = x->buddy;
+    out->text = x->text;
+    return 1;
+}
+const char *hle_ui_get_item_text(uint32_t hwnd, int idx, uint32_t *data) {
+    win_t *x = W(hwnd);
+    if (!x || idx < 0 || idx >= x->nitems) return NULL;
+    if (data) *data = x->items[idx].data;
+    return x->items[idx].text ? x->items[idx].text : "";
+}
+void hle_ui_combo_select(uint32_t hwnd, int idx, int close_drop) {
+    win_t *x = W(hwnd);
+    if (!x || x->kind != K_COMBOBOX) return;
+    int changed = (idx >= 0 && idx < x->nitems && idx != x->cursel);
+    if (idx >= 0 && idx < x->nitems) {
+        x->cursel = idx;
+        snprintf(x->text, sizeof x->text, "%s", x->items[idx].text ? x->items[idx].text : "");
+    }
+    if (close_drop && x->dropped) {
+        x->dropped = 0;
+        notify(x, 8u);                                   /* CBN_CLOSEUP */
+    }
+    if (changed && W(hwnd)) notify(W(hwnd), 1u);         /* CBN_SELCHANGE */
+    if (W(hwnd)) invalidate(W(hwnd), 0);
+}
+void hle_ui_combo_close_all(uint32_t except_hwnd) {
+    for (int i = 1; i < MAX_WIN; i++) {
+        win_t *x = &g_win[i];
+        if (x->used && x->kind == K_COMBOBOX && x->dropped && x->hwnd != except_hwnd) {
+            x->dropped = 0;
+            invalidate(x, 0);
+            notify(x, 8u);                               /* CBN_CLOSEUP */
+        }
+    }
+}
+void hle_ui_owner_draw_item(uint32_t hwnd, uint32_t type, int item, uint32_t state,
+                            int sx, int sy, int cw, int ch, int l, int t, int r, int b) {
+    win_t *x = W(hwnd);
+    if (!x) return;
+    win_t *p = W(x->parent);
+    if (!p) return;
+    uint32_t hdc = hle_gdi_window_dc_for(sx, sy, cw, ch);
+    uint32_t dis[12] = { type, x->id, (uint32_t)item, 1u /* ODA_DRAWENTIRE */, state, x->hwnd,
+                         hdc ? hdc : 0x0DC00001u, (uint32_t)l, (uint32_t)t, (uint32_t)r, (uint32_t)b,
+                         item >= 0 && item < x->nitems ? x->items[item].data : 0 };
+    uint32_t mark = hle_scratch_mark();
+    hle_send(p->hwnd, WM_DRAWITEM, x->id, hle_scratch_copy(dis, sizeof dis));
+    hle_scratch_release(mark);
+    if (hdc) hle_gdi_window_dc_release(hdc);
+}
+int hle_ui_is_popup_dialog(uint32_t hwnd) {
+    win_t *x = W(hwnd);
+    if (!x || x->parent || !(x->style & WS_VISIBLE)) return 0;
+    if (x->kind == K_DIALOG) return 1;
+    if ((x->style & 0x80000000u) && x->w < g_screen_w && x->h < g_screen_h) return 1; /* WS_POPUP smaller than screen */
+    return 0;
+}
+uint32_t hle_ui_main_menu_hwnd(void) {
+    for (int i = 1; i < MAX_WIN; i++) {
+        win_t *x = &g_win[i];
+        if (x->used && !x->parent && x->menu && MENU(x->menu)) return x->hwnd;
+    }
+    return 0;
+}
+void hle_ui_screen_size(int *w, int *h) {
+    if (w) *w = g_screen_w;
+    if (h) *h = g_screen_h;
+}
+int hle_ui_menu_count(uint32_t hmenu) {
+    menu_t *m = MENU(hmenu);
+    return m ? m->n : 0;
+}
+int hle_ui_menu_item(uint32_t hmenu, int pos, uint32_t *id, uint32_t *flags,
+                     uint32_t *sub, char *text, size_t ntext) {
+    menu_t *m = MENU(hmenu);
+    if (!m || pos < 0 || pos >= m->n) return 0;
+    if (id) *id = m->it[pos].id;
+    if (flags) *flags = m->it[pos].flags;
+    if (sub) *sub = m->it[pos].sub;
+    if (text && ntext) snprintf(text, ntext, "%s", m->it[pos].text);
+    return 1;
+}
+void hle_ui_pump_once(void) {
+    if (g_pump) g_pump();
+}
+int hle_ui_has_pump_hook(void) { return g_pump != NULL; }
+int hle_ui_next_and_dispatch(void) {
+    msg_t m;
+    if (!next_message(&m, 0, 0, 0, 1)) return 0;
+    if (m.message == WM_QUIT) { g_quit = 1; g_quit_code = m.wParam; return -1; }
+    win_t *t = W(m.hwnd);
+    if (t) call_proc(t->proc, m.hwnd, m.message, m.wParam, m.lParam);
+    return 1;
+}
+uint32_t hle_ui_create_dialog_tmpl(uint32_t hinst, uint32_t tmpl, uint32_t parent,
+                                   uint32_t proc, uint32_t param, int modal) {
+    return create_dialog(hinst, tmpl, parent, proc, param, modal);
+}
+uint32_t hle_ui_run_modal(uint32_t h) { return run_modal(h); }
+void hle_ui_end_dialog(uint32_t h, uint32_t result) {
+    win_t *d = W(h);
+    if (!d) return;
+    d->dlg_ended = 1; d->dlg_result = result;
+    d->style &= ~WS_VISIBLE;
+    if (hle_ui_paint_enabled()) hle_ui_paint_invalidate();
+}
+void hle_ui_set_window_pos_raw(uint32_t h, int x, int y, int w, int h_) {
+    win_t *win = W(h);
+    if (win) { win->x = x; win->y = y; win->w = w; win->h = h_; invalidate(win, 1); }
+}
+void hle_ui_set_visible(uint32_t h, int show) {
+    win_t *win = W(h);
+    if (!win) return;
+    if (show) { win->style |= WS_VISIBLE; invalidate(win, 1); }
+    else { win->style &= ~WS_VISIBLE; if (hle_ui_paint_enabled()) hle_ui_paint_invalidate(); }
+}
+void hle_ui_set_enabled(uint32_t h, int enable) {
+    win_t *win = W(h);
+    if (!win) return;
+    if (enable) win->style &= ~WS_DISABLED; else win->style |= WS_DISABLED;
+    invalidate(win, 0);
+}
+uint32_t hle_ui_send_notify(uint32_t hwnd, uint32_t from_hwnd, uint32_t from_id, uint32_t code) {
+    uint32_t nm[3] = { from_hwnd, from_id, code };
+    uint32_t mark = hle_scratch_mark();
+    uint32_t r = hle_send(hwnd, 0x004Eu /* WM_NOTIFY */, from_id, hle_scratch_copy(nm, sizeof nm));
+    hle_scratch_release(mark);
+    return r;
+}
+uint32_t hle_ui_get_msgresult(uint32_t dlg) { win_t *d = W(dlg); return d ? d->msgresult : 0; }
+void hle_ui_set_msgresult(uint32_t dlg, uint32_t v) { win_t *d = W(dlg); if (d) d->msgresult = v; }
+uint32_t hle_ui_load_bitmap_res(uint32_t hinst, uint32_t id) { return load_bitmap(hinst, id, 0); }

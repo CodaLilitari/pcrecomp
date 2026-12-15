@@ -22,6 +22,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
 #include "win32hle.h"
+#include "ui_internal.h"
 
 #define TRANSPARENT 1
 #define OPAQUE      2
@@ -31,10 +32,12 @@ typedef struct {
     uint8_t *px; int w, h, pitch, bpp;
     uint32_t font, text, bk, brush, pen, pal;
     int bkmode, align, wox, woy, vox, voy, cpx, cpy;
+    int base_ox, base_oy;                                /* window-scoped client origin in host surface */
     int win, is555;                                      /* draws into the window surface; 16bpp is 5-5-5 */
     const uint32_t *ctab;                                /* an 8bpp DIB's colour table, 0x00RRGGBB */
     uint32_t bmp;                                        /* the bitmap selected into it */
-    int clip, cl, ct, cr, cb;                            /* SelectClipRgn's rectangle, in pixels */
+    int clip, cl, ct, cr, cb;                            /* SelectClipRgn's rectangle, in surface pixels */
+    int wclip, wcl, wct, wcr, wcb;                       /* window-scoped clip rectangle, in surface pixels */
 } dc_t;
 #define MAX_DC 4096                      /* Civilization III's jgl keeps one per surface */
 static dc_t g_dc[MAX_DC], g_saved[MAX_DC];
@@ -88,15 +91,32 @@ uint32_t hle_gdi_window_dc(void) {
     if (x && g_win_px) x->px = g_win_px, x->w = g_win_w, x->h = g_win_h, x->pitch = g_win_pitch, x->bpp = g_win_bpp, x->win = 1;
     return d;
 }
-/* Phase 2 Slice A stubs: replaced by full origin+clip window DC & DrawTextA. */
 uint32_t hle_gdi_window_dc_for(int ox, int oy, int cw, int ch) {
-    (void)ox; (void)oy; (void)cw; (void)ch;
-    return hle_gdi_window_dc();
+    uint32_t d = hle_gdi_window_dc();
+    dc_t *x = DC(d);
+    if (x) {
+        x->base_ox = ox;
+        x->base_oy = oy;
+        int l = ox, t = oy, r = ox + cw, b = oy + ch;
+        if (l < 0) l = 0;
+        if (t < 0) t = 0;
+        if (g_win_px) {
+            if (r > g_win_w) r = g_win_w;
+            if (b > g_win_h) b = g_win_h;
+        }
+        x->wclip = 1;
+        x->wcl = l; x->wct = t; x->wcr = r; x->wcb = b;
+    }
+    return d;
 }
 void hle_gdi_window_dc_release(uint32_t hdc) { hle_gdi_release_dc(hdc); }
-int hle_gdi_draw_text_rect(uint32_t hdc, const char *s, int n, int *l, int *t, int *r, int *b, uint32_t fmt) {
-    (void)hdc; (void)s; (void)n; (void)l; (void)t; (void)r; (void)b; (void)fmt;
-    return 0;
+void hle_gdi_dc_set_colors(uint32_t hdc, uint32_t text_cr, uint32_t bk_cr, int bkmode, uint32_t font) {
+    dc_t *x = DC(hdc);
+    if (!x) return;
+    x->text = text_cr;
+    x->bk = bk_cr;
+    x->bkmode = bkmode;
+    if (font >= FONT_BASE && font <= SYSTEM_FONT) x->font = font;
 }
 void (*hle_gdi_window_hook)(void);                     /* the presenter: a blit reached the window */
 void hle_gdi_window_touched(void) { g_win_seq++; if (hle_gdi_window_hook) hle_gdi_window_hook(); }   /* a host drew into it directly */
@@ -487,6 +507,20 @@ uint32_t hle_gdi_make_dib(int w, int h, int bpp, uint8_t *bits, int topdown, con
     }
     return handle;
 }
+int hle_gdi_bitmap_info(uint32_t hbmp, uint8_t **px, int *w, int *h, int *pitch,
+                        int *bpp, int *topdown, const uint32_t **ctab, int *is555) {
+    gobj_t *o = GOBJ(hbmp);
+    if (!o || o->type != GO_BITMAP || !o->px) return 0;
+    if (px) *px = o->px;
+    if (w) *w = o->w;
+    if (h) *h = o->h;
+    if (pitch) *pitch = o->pitch;
+    if (bpp) *bpp = o->bpp;
+    if (topdown) *topdown = o->pitch >= 0;
+    if (ctab) *ctab = o->pal;
+    if (is555) *is555 = o->is555;
+    return 1;
+}
 /* GetObjectA(h, size, buf): what an object is, in the caller's buffer.
  * A bitmap is a BITMAP (24 bytes), or a DIBSECTION (84) when asked for that
  * much - bmBits is the pixels' address for a DIB section, NULL for a bitmap
@@ -546,8 +580,44 @@ static void g_SelectClipRgn(void) {                      /* (hdc, hrgn): NULL ta
     dc_t *d = DC(A32(0)); gobj_t *g = GOBJ(A32(1));
     if (!d) RET(0, 2);                                   /* ERROR */
     d->clip = g && g->type == GO_REGION;
-    if (d->clip) d->cl = g->style, d->ct = g->width, d->cr = g->w, d->cb = g->h;
+    if (d->clip) {
+        d->cl = g->style + d->base_ox; d->ct = g->width + d->base_oy;
+        d->cr = g->w + d->base_ox;     d->cb = g->h + d->base_oy;
+    }
     RET(d->clip && (d->cl >= d->cr || d->ct >= d->cb) ? 1u : 2u, 2);   /* NULLREGION, SIMPLEREGION */
+}
+static void g_IntersectClipRect(void) {                  /* (hdc, l, t, r, b) */
+    dc_t *d = DC(A32(0));
+    if (!d) RET(0, 5);
+    int l = (int)A32(1) - d->wox + d->vox + d->base_ox;
+    int t = (int)A32(2) - d->woy + d->voy + d->base_oy;
+    int r = (int)A32(3) - d->wox + d->vox + d->base_ox;
+    int b = (int)A32(4) - d->woy + d->voy + d->base_oy;
+    if (!d->clip) { d->clip = 1; d->cl = l; d->ct = t; d->cr = r; d->cb = b; }
+    else {
+        if (l > d->cl) d->cl = l;
+        if (t > d->ct) d->ct = t;
+        if (r < d->cr) d->cr = r;
+        if (b < d->cb) d->cb = b;
+    }
+    RET(d->cl >= d->cr || d->ct >= d->cb ? 1u : 2u, 5);
+}
+static void g_ExcludeClipRect(void) { RET(2u, 5); }      /* SIMPLEREGION */
+static void g_GetClipBox(void) {                         /* (hdc, &RECT) */
+    dc_t *d = DC(A32(0)); uint32_t rc = A32(1);
+    if (!d || !rc) RET(0, 2);
+    int l = d->wclip ? d->wcl : 0, t = d->wclip ? d->wct : 0;
+    int r = d->wclip ? d->wcr : d->w, b = d->wclip ? d->wcb : d->h;
+    if (d->clip) {
+        if (d->cl > l) l = d->cl;
+        if (d->ct > t) t = d->ct;
+        if (d->cr < r) r = d->cr;
+        if (d->cb < b) b = d->cb;
+    }
+    int ox = d->base_ox + d->vox - d->wox, oy = d->base_oy + d->voy - d->woy;
+    MEM32(rc) = (uint32_t)(l - ox); MEM32(rc + 4) = (uint32_t)(t - oy);
+    MEM32(rc + 8) = (uint32_t)(r - ox); MEM32(rc + 12) = (uint32_t)(b - oy);
+    RET(l >= r || t >= b ? 1u : 2u, 2);
 }
 /* SetDIBColorTable(hdc, start, n, RGBQUAD[]): the selected 8bpp DIB's colours. */
 static void g_SetDIBColorTable(void) {
@@ -579,7 +649,15 @@ static void g_CreateBitmap(void) {                       /* (w, h, planes, bpp, 
 }
 
 /* ---- DCs ---- */
-static void g_GetDC(void)     { RET(hle_gdi_window_dc(), 1); }   /* a window's: the window surface, if the host set one */
+static void g_GetDC(void) {
+    RET(hle_ui_paint_enabled() ? hle_ui_dc_for_hwnd(A32(0), 0) : hle_gdi_window_dc(), 1);
+}
+static void g_GetWindowDC(void) {
+    RET(hle_ui_paint_enabled() ? hle_ui_dc_for_hwnd(A32(0), 1) : hle_gdi_window_dc(), 1);
+}
+static void g_GetDCEx(void) {                            /* (hwnd, hrgnClip, flags) */
+    RET(hle_ui_paint_enabled() ? hle_ui_dc_for_hwnd(A32(0), 0) : hle_gdi_window_dc(), 3);
+}
 static void g_ReleaseDC(void) { hle_gdi_release_dc(A32(1)); RET(1, 2); }
 static void g_SaveDC(void)    { dc_t *d = DC(A32(0)); if (d) g_saved[d - g_dc] = *d; RET(d ? 1u : 0u, 1); }
 static void g_RestoreDC(void) { dc_t *d = DC(A32(0)); if (d && g_saved[d - g_dc].used) *d = g_saved[d - g_dc]; RET(d ? 1u : 0u, 2); }
@@ -600,10 +678,32 @@ static void g_SetViewportOrgEx(void) {                   /* (hdc, x, y, &old) */
     if (d) d->vox = (int)A32(1), d->voy = (int)A32(2);
     RET(1, 4);
 }
+static void g_GetViewportOrgEx(void) {                   /* (hdc, &pt) */
+    dc_t *d = DC(A32(0));
+    if (A32(1)) MEM32(A32(1)) = d ? (uint32_t)d->vox : 0, MEM32(A32(1) + 4) = d ? (uint32_t)d->voy : 0;
+    RET(d != NULL, 2);
+}
+static void g_OffsetViewportOrgEx(void) {                /* (hdc, dx, dy, &old) */
+    dc_t *d = DC(A32(0));
+    if (A32(3)) MEM32(A32(3)) = d ? (uint32_t)d->vox : 0, MEM32(A32(3) + 4) = d ? (uint32_t)d->voy : 0;
+    if (d) d->vox += (int)A32(1), d->voy += (int)A32(2);
+    RET(1, 4);
+}
 static void g_SetWindowOrgEx(void) {
     dc_t *d = DC(A32(0));
     if (A32(3)) MEM32(A32(3)) = d ? (uint32_t)d->wox : 0, MEM32(A32(3) + 4) = d ? (uint32_t)d->woy : 0;
     if (d) d->wox = (int)A32(1), d->woy = (int)A32(2);
+    RET(1, 4);
+}
+static void g_GetWindowOrgEx(void) {
+    dc_t *d = DC(A32(0));
+    if (A32(1)) MEM32(A32(1)) = d ? (uint32_t)d->wox : 0, MEM32(A32(1) + 4) = d ? (uint32_t)d->woy : 0;
+    RET(d != NULL, 2);
+}
+static void g_OffsetWindowOrgEx(void) {
+    dc_t *d = DC(A32(0));
+    if (A32(3)) MEM32(A32(3)) = d ? (uint32_t)d->wox : 0, MEM32(A32(3) + 4) = d ? (uint32_t)d->woy : 0;
+    if (d) d->wox += (int)A32(1), d->woy += (int)A32(2);
     RET(1, 4);
 }
 static void g_DPtoLP(void) {                             /* (hdc, pts, n) */
@@ -627,21 +727,28 @@ static float hscale(const font_t *f, TTF_Font *t) {
 }
 static int scaled(int w, float sx) { return sx == 1.0f ? w : (int)((float)w * sx + 0.5f); }
 
-static void g_GetTextExtentPoint32A(void) {              /* (hdc, text, n, &SIZE) */
-    dc_t *d = DC(A32(0));
-    font_t *f = FONT(d ? d->font : SYSTEM_FONT);
+void hle_gdi_measure_text(uint32_t hfont, const char *s, int n, int *ow, int *oh) {
+    font_t *f = FONT(hfont >= FONT_BASE && hfont <= SYSTEM_FONT ? hfont : SYSTEM_FONT);
     TTF_Font *t = ttf_of(f);
-    int n = (int)A32(2), w = 6 * n, h = 13;
+    if (n < 0) n = s ? (int)strlen(s) : 0;
+    int w = 6 * n, h = 13;
     if (t && n > 0) {
         char buf[1024];
-        if (n >= (int)sizeof buf) n = sizeof buf - 1;
-        memcpy(buf, APTR(1), (size_t)n), buf[n] = 0;
+        if (n >= (int)sizeof buf) n = (int)sizeof buf - 1;
+        memcpy(buf, s, (size_t)n); buf[n] = 0;
         TTF_SizeText(t, buf, &w, &h);
         w = scaled(w, hscale(f, t));
-        if (f->synth_bold) w += n;                       /* a pixel more per character */
+        if (f->synth_bold) w += n;
     } else if (t) {
-        w = 0, h = TTF_FontHeight(t);
+        w = 0; h = TTF_FontHeight(t);
     }
+    if (ow) *ow = w;
+    if (oh) *oh = h;
+}
+static void g_GetTextExtentPoint32A(void) {              /* (hdc, text, n, &SIZE) */
+    dc_t *d = DC(A32(0));
+    int w = 0, h = 13;
+    hle_gdi_measure_text(d ? d->font : SYSTEM_FONT, (const char *)APTR(1), (int)A32(2), &w, &h);
     if (A32(3)) MEM32(A32(3)) = (uint32_t)w, MEM32(A32(3) + 4) = (uint32_t)h;
     RET(1, 4);
 }
@@ -673,6 +780,8 @@ static uint32_t pack(const dc_t *d, uint32_t cr) {       /* COLORREF 0x00BBGGRR 
     return r << 16 | g << 8 | b;
 }
 static void put(dc_t *d, int x, int y, uint32_t v) {
+    if (x < 0 || y < 0 || x >= d->w || y >= d->h) return;
+    if (d->wclip && (x < d->wcl || x >= d->wcr || y < d->wct || y >= d->wcb)) return;
     if (d->clip && (x < d->cl || x >= d->cr || y < d->ct || y >= d->cb)) return;
     uint8_t *p = d->px + (ptrdiff_t)y * d->pitch + (size_t)x * (size_t)(d->bpp / 8);
     if (d->bpp == 16) *(uint16_t *)p = (uint16_t)v;
@@ -680,12 +789,20 @@ static void put(dc_t *d, int x, int y, uint32_t v) {
     else if (d->bpp == 8) *p = (uint8_t)v;
 }
 static uint32_t get(dc_t *d, int x, int y) {
+    if (d->bpp == 4) {
+        uint8_t b = (d->px + (ptrdiff_t)y * d->pitch)[x >> 1];
+        return (x & 1) ? (uint32_t)(b & 0xF) : (uint32_t)(b >> 4);
+    }
+    if (d->bpp == 24) {
+        const uint8_t *p = d->px + (ptrdiff_t)y * d->pitch + (size_t)x * 3;
+        return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+    }
     const uint8_t *p = d->px + (ptrdiff_t)y * d->pitch + (size_t)x * (size_t)(d->bpp / 8);
     return d->bpp == 16 ? *(const uint16_t *)p : d->bpp == 8 ? *p : *(const uint32_t *)p;
 }
 /* A pixel as 0x00RRGGBB, and back: what a blit between depths goes through. */
 static uint32_t to_rgb(const dc_t *d, uint32_t v) {
-    if (d->bpp == 8) return d->ctab ? d->ctab[v & 0xFF] : v * 0x010101u;
+    if (d->bpp == 4 || d->bpp == 8) return d->ctab ? d->ctab[v & 0xFF] : v * 0x010101u;
     if (d->bpp == 16) {
         uint32_t r = d->is555 ? v >> 10 & 31 : v >> 11, g = d->is555 ? (v >> 5 & 31) << 1 | (v >> 9 & 1) : v >> 5 & 63, b = v & 31;
         return (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
@@ -771,25 +888,23 @@ static uint8_t *text_ink(const font_t *f, TTF_Font *t, const char *buf, int n, i
     return ink;
 }
 
-static void g_TextOutA(void) {                           /* (hdc, x, y, text, n) */
-    dc_t *d = DC(A32(0));
-    int n = (int)A32(4);
-    if (!d || !d->px || n <= 0 || (d->bpp != 16 && d->bpp != 32)) RET(1, 5);
+static void draw_text_at(dc_t *d, int lx, int ly, const char *s, int n, int under_idx) {
+    if (!d || !d->px || !s || n <= 0 || (d->bpp != 16 && d->bpp != 32)) return;
     font_t *f = FONT(d->font);
     TTF_Font *t = ttf_of(f);
-    if (!t) RET(1, 5);
+    if (!t) return;
     char buf[1024];
-    if (n >= (int)sizeof buf) n = sizeof buf - 1;
-    memcpy(buf, APTR(3), (size_t)n), buf[n] = 0;
+    if (n >= (int)sizeof buf) n = (int)sizeof buf - 1;
+    memcpy(buf, s, (size_t)n); buf[n] = 0;
     int iw, ih;
     uint8_t *ink = text_ink(f, t, buf, n, &iw, &ih);
-    if (!ink) RET(1, 5);
+    if (!ink) return;
     float sx = hscale(f, t);
     if (sx != 1.0f) {
         int nw = scaled(iw, sx);
         ink = ink_scale(ink, iw, ih, nw), iw = nw < 1 ? 1 : nw;
     }
-    int x = (int)A32(1) - d->wox + d->vox, y = (int)A32(2) - d->woy + d->voy;
+    int x = lx - d->wox + d->vox + d->base_ox, y = ly - d->woy + d->voy + d->base_oy;
     if ((d->align & 6) == 6) x -= iw / 2;                /* TA_CENTER */
     else if (d->align & 2) x -= iw;                      /* TA_RIGHT */
     if ((d->align & 24) == 24) y -= TTF_FontAscent(t);   /* TA_BASELINE */
@@ -805,14 +920,202 @@ static void g_TextOutA(void) {                           /* (hdc, x, y, text, n)
             else if (a) put(d, px, py, mix(d, get(d, px, py), fg, a));
         }
     }
+    if (under_idx >= 0 && under_idx < n) {
+        int ux0 = 0, ux1 = 0, uh = 0;
+        if (under_idx > 0) hle_gdi_measure_text(d->font, buf, under_idx, &ux0, &uh);
+        hle_gdi_measure_text(d->font, buf, under_idx + 1, &ux1, &uh);
+        int uy = y + TTF_FontAscent(t) + 1;
+        if (uy >= y + ih) uy = y + ih - 1;
+        for (int px = x + ux0; px < x + ux1; px++) put(d, px, uy, fg);
+    }
     free(ink);
+    if (d->win) g_win_seq++;
+}
+
+static void g_TextOutA(void) {                           /* (hdc, x, y, text, n) */
+    draw_text_at(DC(A32(0)), (int)A32(1), (int)A32(2), (const char *)APTR(3), (int)A32(4), -1);
     RET(1, 5);
+}
+
+static void rectfill(dc_t *d, int l, int t, int r, int b, uint32_t cr);
+
+static void g_ExtTextOutA(void) {                        /* (hdc, x, y, options, lprc, str, c, lpDx) */
+    dc_t *d = DC(A32(0));
+    int x = (int)A32(1), y = (int)A32(2);
+    uint32_t opt = A32(3), rc = A32(4);
+    const char *s = (const char *)APTR(5);
+    int c = (int)A32(6);
+    if (!d) RET(0, 8);
+    int rl = 0, rt = 0, rr = 0, rb = 0;
+    if (rc) {
+        rl = (int)MEM32(rc); rt = (int)MEM32(rc + 4);
+        rr = (int)MEM32(rc + 8); rb = (int)MEM32(rc + 12);
+        if (opt & 0x0002u) rectfill(d, rl, rt, rr, rb, d->bk);  /* ETO_OPAQUE */
+    }
+    if (s && c > 0) {
+        int saved_clip = d->clip, sl = d->cl, st = d->ct, sr = d->cr, sb = d->cb;
+        if (rc && (opt & 0x0004u)) {                            /* ETO_CLIPPED */
+            int ox = d->base_ox + d->vox - d->wox, oy = d->base_oy + d->voy - d->woy;
+            int cl = rl + ox, ct = rt + oy, cr = rr + ox, cb = rb + oy;
+            if (!d->clip) { d->clip = 1; d->cl = cl; d->ct = ct; d->cr = cr; d->cb = cb; }
+            else {
+                if (cl > d->cl) d->cl = cl;
+                if (ct > d->ct) d->ct = ct;
+                if (cr < d->cr) d->cr = cr;
+                if (cb < d->cb) d->cb = cb;
+            }
+        }
+        draw_text_at(d, x, y, s, c, -1);
+        d->clip = saved_clip; d->cl = sl; d->ct = st; d->cr = sr; d->cb = sb;
+    }
+    RET(1, 8);
+}
+
+static void g_TabbedTextOutA(void) {                     /* (hdc, x, y, str, n, nTabs, tabs, tabOrg) */
+    dc_t *d = DC(A32(0));
+    const char *s = (const char *)APTR(3);
+    int n = (int)A32(4), w = 0, h = 13;
+    if (d && s && n > 0) {
+        hle_gdi_measure_text(d->font, s, n, &w, &h);
+        draw_text_at(d, (int)A32(1), (int)A32(2), s, n, -1);
+    }
+    RET(((uint32_t)(h & 0xFFFF) << 16) | (uint32_t)(w & 0xFFFF), 8);
+}
+
+/* Strip Win32 '&' mnemonic prefix into out[], returning first underlined index or -1. */
+static int strip_mnemonic(const char *src, int n, int noprefix, char *out, size_t outsz, int *out_len) {
+    int u = -1;
+    size_t k = 0;
+    for (int i = 0; i < n && k + 1 < outsz; i++) {
+        if (!noprefix && src[i] == '&') {
+            if (i + 1 < n && src[i + 1] == '&') { out[k++] = '&'; i++; }
+            else if (i + 1 < n && u < 0) { u = (int)k; }
+            continue;
+        }
+        out[k++] = src[i];
+    }
+    out[k] = 0;
+    *out_len = (int)k;
+    return u;
+}
+
+int hle_gdi_draw_text_rect(uint32_t hdc, const char *s, int n, int *l, int *t, int *r, int *b, uint32_t fmt) {
+    dc_t *d = DC(hdc);
+    uint32_t hfont = d ? d->font : SYSTEM_FONT;
+    if (!s) return 0;
+    if (n < 0) n = (int)strlen(s);
+    int rl = l ? *l : 0, rt = t ? *t : 0, rr = r ? *r : 0, rb = b ? *b : 0;
+    int line_w = 0, line_h = 13;
+    hle_gdi_measure_text(hfont, "Ay", 2, &line_w, &line_h);
+    if (line_h < 10) line_h = 13;
+
+    int single = (fmt & 0x0020u) != 0;   /* DT_SINGLELINE */
+    int wbreak = (fmt & 0x0010u) != 0;   /* DT_WORDBREAK */
+    int calcr  = (fmt & 0x0400u) != 0;   /* DT_CALCRECT */
+    int nopfx  = (fmt & 0x0800u) != 0;   /* DT_NOPREFIX */
+    int noclip = (fmt & 0x0100u) != 0;   /* DT_NOCLIP */
+    int box_w  = rr - rl;
+
+    /* Split into up to 64 rendered lines. */
+    struct { char txt[256]; int len, under, w; } lines[64];
+    int nlines = 0;
+    int i = 0;
+    while (i < n && nlines < 64) {
+        int seg = i;
+        while (i < n && s[i] != '\n' && s[i] != '\r') i++;
+        int seg_len = i - seg;
+        if (i < n && s[i] == '\r') i++;
+        if (i < n && s[i] == '\n') i++;
+
+        char clean[512]; int clen = 0;
+        int u = strip_mnemonic(s + seg, seg_len, nopfx, clean, sizeof clean, &clen);
+        if (single) {
+            if (nlines == 0) {
+                int copy = clen < 255 ? clen : 255;
+                memcpy(lines[0].txt, clean, (size_t)copy); lines[0].txt[copy] = 0;
+                lines[0].len = copy; lines[0].under = u < copy ? u : -1;
+                hle_gdi_measure_text(hfont, lines[0].txt, copy, &lines[0].w, NULL);
+                nlines = 1;
+            }
+            break;
+        }
+        if (!wbreak || box_w <= 8 || clen == 0) {
+            int copy = clen < 255 ? clen : 255;
+            memcpy(lines[nlines].txt, clean, (size_t)copy); lines[nlines].txt[copy] = 0;
+            lines[nlines].len = copy; lines[nlines].under = u < copy ? u : -1;
+            hle_gdi_measure_text(hfont, lines[nlines].txt, copy, &lines[nlines].w, NULL);
+            nlines++;
+        } else {
+            int pos = 0;
+            while (pos < clen && nlines < 64) {
+                int end = pos, last_sp = -1;
+                while (end < clen) {
+                    int tw = 0;
+                    hle_gdi_measure_text(hfont, clean + pos, end - pos + 1, &tw, NULL);
+                    if (tw > box_w && end > pos) break;
+                    if (clean[end] == ' ') last_sp = end;
+                    end++;
+                }
+                int cut = (end < clen && last_sp > pos) ? last_sp : end;
+                int copy = cut - pos;
+                if (copy > 255) copy = 255;
+                memcpy(lines[nlines].txt, clean + pos, (size_t)copy); lines[nlines].txt[copy] = 0;
+                lines[nlines].len = copy;
+                lines[nlines].under = (u >= pos && u < pos + copy) ? (u - pos) : -1;
+                hle_gdi_measure_text(hfont, lines[nlines].txt, copy, &lines[nlines].w, NULL);
+                nlines++;
+                pos = (end < clen && last_sp > pos) ? last_sp + 1 : cut;
+            }
+        }
+    }
+    if (nlines == 0) {
+        lines[0].txt[0] = 0; lines[0].len = 0; lines[0].under = -1; lines[0].w = 0;
+        nlines = 1;
+    }
+
+    int max_w = 0;
+    for (int k = 0; k < nlines; k++) if (lines[k].w > max_w) max_w = lines[k].w;
+    int total_h = nlines * line_h;
+    if (calcr) {
+        if (r) *r = rl + max_w;
+        if (b) *b = rt + total_h;
+        return total_h;
+    }
+    if (!d || !d->px) return total_h;
+
+    int saved_clip = d->clip, sl = d->cl, st = d->ct, sr = d->cr, sb = d->cb;
+    int saved_align = d->align;
+    d->align = 0;
+    if (!noclip && rr > rl && rb > rt) {
+        int ox = d->base_ox + d->vox - d->wox, oy = d->base_oy + d->voy - d->woy;
+        int cl = rl + ox, ct = rt + oy, cr = rr + ox, cb = rb + oy;
+        if (!d->clip) { d->clip = 1; d->cl = cl; d->ct = ct; d->cr = cr; d->cb = cb; }
+        else {
+            if (cl > d->cl) d->cl = cl;
+            if (ct > d->ct) d->ct = ct;
+            if (cr < d->cr) d->cr = cr;
+            if (cb < d->cb) d->cb = cb;
+        }
+    }
+    int y0 = rt;
+    if (single && (fmt & 0x0004u)) y0 = rt + (rb - rt - line_h) / 2;   /* DT_VCENTER */
+    else if (single && (fmt & 0x0008u)) y0 = rb - line_h;              /* DT_BOTTOM */
+    for (int k = 0; k < nlines; k++) {
+        int x0 = rl;
+        if ((fmt & 3u) == 1u) x0 = rl + (rr - rl - lines[k].w) / 2;    /* DT_CENTER */
+        else if ((fmt & 3u) == 2u) x0 = rr - lines[k].w;               /* DT_RIGHT */
+        if (lines[k].len > 0)
+            draw_text_at(d, x0, y0 + k * line_h, lines[k].txt, lines[k].len, lines[k].under);
+    }
+    d->align = saved_align;
+    d->clip = saved_clip; d->cl = sl; d->ct = st; d->cr = sr; d->cb = sb;
+    return total_h;
 }
 
 /* ---- drawing ---- */
 static void rectfill(dc_t *d, int l, int t, int r, int b, uint32_t cr) {
     if (!d || !d->px) return;
-    int ox = d->wox - d->vox, oy = d->woy - d->voy;
+    int ox = d->wox - d->vox - d->base_ox, oy = d->woy - d->voy - d->base_oy;
     l -= ox; r -= ox; t -= oy; b -= oy;
     if (l > r) { int x = l; l = r; r = x; }
     if (t > b) { int y = t; t = b; b = y; }
@@ -825,10 +1128,37 @@ static void rectfill(dc_t *d, int l, int t, int r, int b, uint32_t cr) {
     if (d->win) g_win_seq++;
 }
 static void g_FillRect(void) {                           /* (hdc, &RECT, hbrush) */
-    dc_t *d = DC(A32(0)); uint32_t rc = A32(1); gobj_t *b = GOBJ(A32(2));
-    if (d && rc && b && b->style != HS_HOLLOW)
-        rectfill(d, (int)MEM32(rc), (int)MEM32(rc + 4), (int)MEM32(rc + 8), (int)MEM32(rc + 12), b->color);
+    dc_t *d = DC(A32(0)); uint32_t rc = A32(1);
+    uint32_t bh = A32(2);
+    gobj_t *b = GOBJ(bh);
+    uint32_t col = 0xC0C0C0u;
+    int hollow = 0;
+    if (b) { hollow = b->style == HS_HOLLOW; col = b->color; }
+    else if (bh >= 1 && bh <= 31) {
+        /* Win32 allows (HBRUSH)(COLOR_xxx + 1) directly in FillRect! */
+        uint32_t idx = bh - 1;
+        col = hle_call_guest(hle_resolve("GetSysColor"), 1, &idx);
+    } else hollow = 1;
+    if (d && rc && !hollow)
+        rectfill(d, (int)MEM32(rc), (int)MEM32(rc + 4), (int)MEM32(rc + 8), (int)MEM32(rc + 12), col);
     RET(1, 3);
+}
+static void g_InvertRect(void) {                         /* (hdc, &RECT) */
+    dc_t *d = DC(A32(0)); uint32_t rc = A32(1);
+    if (d && d->px && rc) {
+        int ox = d->base_ox + d->vox - d->wox, oy = d->base_oy + d->voy - d->woy;
+        int l = (int)MEM32(rc) + ox, t = (int)MEM32(rc + 4) + oy;
+        int r = (int)MEM32(rc + 8) + ox, b = (int)MEM32(rc + 12) + oy;
+        if (l < 0) l = 0;
+        if (t < 0) t = 0;
+        if (r > d->w) r = d->w;
+        if (b > d->h) b = d->h;
+        for (int y = t; y < b; y++)
+            for (int x = l; x < r; x++)
+                put(d, x, y, get(d, x, y) ^ (d->bpp == 16 ? 0xFFFFu : 0x00FFFFFFu));
+        if (d->win) g_win_seq++;
+    }
+    RET(1, 2);
 }
 static void g_FrameRect(void) {                          /* (hdc, &RECT, hbrush): 1px border */
     dc_t *d = DC(A32(0)); uint32_t rc = A32(1); gobj_t *b = GOBJ(A32(2));
@@ -847,38 +1177,127 @@ static void g_Rectangle(void) {                          /* (hdc, l, t, r, b): b
     if (!pnull) { rectfill(d, l, t, r, t + 1, pc); rectfill(d, l, b - 1, r, b, pc); rectfill(d, l, t, l + 1, b, pc); rectfill(d, r - 1, t, r, b, pc); }
     RET(1, 5);
 }
+static void g_Ellipse(void) {                            /* (hdc, l, t, r, b) */
+    dc_t *d = DC(A32(0)); if (!d || !d->px) RET(1, 5);
+    int l = (int)A32(1), t = (int)A32(2), r = (int)A32(3), b = (int)A32(4);
+    int hollow = 0, pnull = 0;
+    uint32_t bc = pack(d, brush_color(d, &hollow)), pc = pack(d, pen_color(d, &pnull));
+    int ox = d->base_ox + d->vox - d->wox, oy = d->base_oy + d->voy - d->woy;
+    double cx = (l + r) * 0.5, cy = (t + b) * 0.5;
+    double rx = (r - l) * 0.5, ry = (b - t) * 0.5;
+    if (rx <= 0.5 || ry <= 0.5) RET(1, 5);
+    for (int y = t; y < b; y++) {
+        for (int x = l; x < r; x++) {
+            double dx = (x + 0.5 - cx) / rx, dy = (y + 0.5 - cy) / ry;
+            double dist = dx * dx + dy * dy;
+            if (dist <= 1.0) {
+                double inner = ((rx > 1.0 ? (x + 0.5 - cx) / (rx - 1.0) : 2.0) * (rx > 1.0 ? (x + 0.5 - cx) / (rx - 1.0) : 2.0)) +
+                               ((ry > 1.0 ? (y + 0.5 - cy) / (ry - 1.0) : 2.0) * (ry > 1.0 ? (y + 0.5 - cy) / (ry - 1.0) : 2.0));
+                if (!pnull && inner > 1.0) put(d, x + ox, y + oy, pc);
+                else if (!hollow) put(d, x + ox, y + oy, bc);
+            }
+        }
+    }
+    if (d->win) g_win_seq++;
+    RET(1, 5);
+}
+static void draw_line(dc_t *d, int x0, int y0, int x1, int y1, uint32_t v) {
+    int dx = abs(x1 - x0), dy = -abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, e = dx + dy;
+    for (;;) {
+        int px = x0 - d->wox + d->vox + d->base_ox, py = y0 - d->woy + d->voy + d->base_oy;
+        put(d, px, py, v);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * e;
+        if (e2 >= dy) { e += dy; x0 += sx; }
+        if (e2 <= dx) { e += dx; y0 += sy; }
+    }
+}
+static void g_Polyline(void) {                           /* (hdc, pts, n) */
+    dc_t *d = DC(A32(0)); uint32_t pts = A32(1); int n = (int)A32(2);
+    if (d && d->px && pts && n >= 2) {
+        int pn = 0; uint32_t v = pack(d, pen_color(d, &pn));
+        if (!pn) for (int i = 0; i < n - 1; i++)
+            draw_line(d, (int)MEM32(pts + 8 * i), (int)MEM32(pts + 8 * i + 4),
+                      (int)MEM32(pts + 8 * (i + 1)), (int)MEM32(pts + 8 * (i + 1) + 4), v);
+        if (d->win) g_win_seq++;
+    }
+    RET(1, 3);
+}
+static void g_PolylineTo(void) {                         /* (hdc, pts, n) */
+    dc_t *d = DC(A32(0)); uint32_t pts = A32(1); int n = (int)A32(2);
+    if (d && d->px && pts && n >= 1) {
+        int pn = 0; uint32_t v = pack(d, pen_color(d, &pn));
+        for (int i = 0; i < n; i++) {
+            int nx = (int)MEM32(pts + 8 * i), ny = (int)MEM32(pts + 8 * i + 4);
+            if (!pn) draw_line(d, d->cpx, d->cpy, nx, ny, v);
+            d->cpx = nx; d->cpy = ny;
+        }
+        if (d->win) g_win_seq++;
+    }
+    RET(1, 3);
+}
+static void g_Polygon(void) {                            /* (hdc, pts, n) */
+    dc_t *d = DC(A32(0)); uint32_t pts = A32(1); int n = (int)A32(2);
+    if (d && d->px && pts && n >= 3) {
+        int hollow = 0, pn = 0;
+        uint32_t bc = pack(d, brush_color(d, &hollow)), pc = pack(d, pen_color(d, &pn));
+        int ox = d->base_ox + d->vox - d->wox, oy = d->base_oy + d->voy - d->woy;
+        if (!hollow && n <= 64) {
+            int px_[64], py_[64], ymin = (int)MEM32(pts + 4), ymax = ymin;
+            for (int i = 0; i < n; i++) {
+                px_[i] = (int)MEM32(pts + 8 * i); py_[i] = (int)MEM32(pts + 8 * i + 4);
+                if (py_[i] < ymin) ymin = py_[i];
+                if (py_[i] > ymax) ymax = py_[i];
+            }
+            for (int y = ymin; y <= ymax; y++) {
+                int xs[64], nx = 0;
+                for (int i = 0, j = n - 1; i < n; j = i++) {
+                    if ((py_[i] <= y && py_[j] > y) || (py_[j] <= y && py_[i] > y))
+                        xs[nx++] = px_[i] + (y - py_[i]) * (px_[j] - px_[i]) / (py_[j] - py_[i]);
+                }
+                for (int a = 1; a < nx; a++) for (int b = a; b > 0 && xs[b - 1] > xs[b]; b--) { int tmp = xs[b]; xs[b] = xs[b - 1]; xs[b - 1] = tmp; }
+                for (int k = 0; k + 1 < nx; k += 2)
+                    for (int x = xs[k]; x <= xs[k + 1]; x++) put(d, x + ox, y + oy, bc);
+            }
+        }
+        if (!pn) {
+            for (int i = 0; i < n; i++) {
+                int j = (i + 1) % n;
+                draw_line(d, (int)MEM32(pts + 8 * i), (int)MEM32(pts + 8 * i + 4),
+                          (int)MEM32(pts + 8 * j), (int)MEM32(pts + 8 * j + 4), pc);
+            }
+        }
+        if (d->win) g_win_seq++;
+    }
+    RET(1, 3);
+}
 static void g_PatBlt(void) {                             /* (hdc,x,y,w,h,rop): BLACKNESS/WHITENESS/PATCOPY */
     dc_t *d = DC(A32(0)); int x = (int)A32(1), y = (int)A32(2), w = (int)A32(3), h = (int)A32(4); uint32_t rop = A32(5), hollow = 0;
     uint32_t cr = rop == 0x42u ? 0x000000u : rop == 0x00FF0062u ? 0xFFFFFFu : brush_color(d, (int *)&hollow);
     if (d) rectfill(d, x, y, x + w, y + h, cr);
     RET(1, 6);
 }
-static void g_SetPixel(void) { dc_t *d = DC(A32(0)); if (d && d->px) { int x = (int)A32(1) - d->wox + d->vox, y = (int)A32(2) - d->woy + d->voy; if (x >= 0 && y >= 0 && x < d->w && y < d->h) put(d, x, y, pack(d, A32(3))); } RET(A32(3), 4); }
-static void g_GetPixel(void) { dc_t *d = DC(A32(0)); int x = (int)A32(1), y = (int)A32(2); RET(d && d->px && x >= 0 && y >= 0 && x < d->w && y < d->h ? get(d, x, y) : 0xFFFFFFFFu, 3); }
+static void g_SetPixel(void) { dc_t *d = DC(A32(0)); if (d && d->px) { int x = (int)A32(1) - d->wox + d->vox + d->base_ox, y = (int)A32(2) - d->woy + d->voy + d->base_oy; put(d, x, y, pack(d, A32(3))); if (d->win) g_win_seq++; } RET(A32(3), 4); }
+static void g_GetPixel(void) { dc_t *d = DC(A32(0)); int x = (int)A32(1) - (d ? d->wox - d->vox - d->base_ox : 0), y = (int)A32(2) - (d ? d->woy - d->voy - d->base_oy : 0); RET(d && d->px && x >= 0 && y >= 0 && x < d->w && y < d->h ? get(d, x, y) : 0xFFFFFFFFu, 3); }
 static void g_MoveToEx(void) { dc_t *d = DC(A32(0)); if (A32(3) && d) { MEM32(A32(3)) = (uint32_t)d->cpx; MEM32(A32(3) + 4) = (uint32_t)d->cpy; } if (d) { d->cpx = (int)A32(1); d->cpy = (int)A32(2); } RET(1, 4); }
 static void g_LineTo(void) {                             /* Bresenham cp -> (x,y) in pen colour */
     dc_t *d = DC(A32(0)); int x1 = (int)A32(1), y1 = (int)A32(2);
     if (d && d->px) {
-        int pn = 0; uint32_t v = pack(d, pen_color(d, &pn)); int x0 = d->cpx, y0 = d->cpy;
-        if (!pn) {
-            int dx = abs(x1 - x0), dy = -abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, e = dx + dy;
-            for (;;) {
-                int px = x0 - d->wox + d->vox, py = y0 - d->woy + d->voy;
-                if (px >= 0 && py >= 0 && px < d->w && py < d->h) put(d, px, py, v);
-                if (x0 == x1 && y0 == y1) break;
-                int e2 = 2 * e;
-                if (e2 >= dy) { e += dy; x0 += sx; }
-                if (e2 <= dx) { e += dx; y0 += sy; }
-            }
-        }
+        int pn = 0; uint32_t v = pack(d, pen_color(d, &pn));
+        if (!pn) draw_line(d, d->cpx, d->cpy, x1, y1, v);
+        if (d->win) g_win_seq++;
     }
     if (d) { d->cpx = x1; d->cpy = y1; } RET(1, 3);
 }
 /* ---- blits (DC -> DC); like-for-like bpp, which is what a game's own
  * back-buffer-to-window blit is ---- */
 static void blt(dc_t *dst, int dx, int dy, int w, int h, dc_t *src, int sx, int sy, int sw, int sh) {
-    if (!dst || !dst->px || !src || !src->px || w <= 0 || h <= 0) return;
-    int same = src->bpp == dst->bpp && src->is555 == dst->is555 && src->bpp != 8;
+    if (!dst || !dst->px || !src || !src->px || w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return;
+    dx += dst->base_ox + dst->vox - dst->wox;
+    dy += dst->base_oy + dst->voy - dst->woy;
+    sx += src->base_ox + src->vox - src->wox;
+    sy += src->base_oy + src->voy - src->woy;
+    int same = src->bpp == dst->bpp && src->is555 == dst->is555 && src->bpp != 8 && src->bpp != 4 && src->bpp != 24;
     if (dst->win) g_win_seq++;
     for (int j = 0; j < h; j++) {
         int py = dy + j; if (py < 0 || py >= dst->h) continue;
@@ -910,7 +1329,9 @@ const win32hle_shim win32hle_gdidc[] = {
     { "RealizePalette", g_RealizePalette }, { "ResizePalette", g_ResizePalette },
     { "GetSystemPaletteEntries", g_GetSystemPaletteEntries }, { "SetSystemPaletteUse", g_SetSystemPaletteUse },
     { "GetSystemPaletteUse", g_GetSystemPaletteUse }, { "UpdateColors", g_UpdateColors },
-    { "FillRect", g_FillRect }, { "FrameRect", g_FrameRect }, { "Rectangle", g_Rectangle }, { "PatBlt", g_PatBlt },
+    { "FillRect", g_FillRect }, { "InvertRect", g_InvertRect }, { "FrameRect", g_FrameRect },
+    { "Rectangle", g_Rectangle }, { "Ellipse", g_Ellipse }, { "PatBlt", g_PatBlt },
+    { "Polyline", g_Polyline }, { "PolylineTo", g_PolylineTo }, { "Polygon", g_Polygon },
     { "SetPixel", g_SetPixel }, { "SetPixelV", g_SetPixel }, { "GetPixel", g_GetPixel },
     { "MoveToEx", g_MoveToEx }, { "LineTo", g_LineTo }, { "BitBlt", g_BitBlt }, { "StretchBlt", g_StretchBlt },
     { "CreateFontA", g_CreateFontA }, { "CreateFontIndirectA", g_CreateFontIndirectA },
@@ -919,13 +1340,18 @@ const win32hle_shim win32hle_gdidc[] = {
     { "CreateScalableFontResourceA", g_CreateScalableFontResourceA }, { "AddFontResourceA", g_AddFontResourceA },
     { "RemoveFontResourceA", g_RemoveFontResourceA },
     { "CreateRectRgn", g_CreateRectRgn }, { "CreateRectRgnIndirect", g_CreateRectRgnIndirect },
-    { "SelectClipRgn", g_SelectClipRgn },
-    { "GetDC", g_GetDC }, { "ReleaseDC", g_ReleaseDC }, { "SaveDC", g_SaveDC }, { "RestoreDC", g_RestoreDC },
+    { "SelectClipRgn", g_SelectClipRgn }, { "IntersectClipRect", g_IntersectClipRect },
+    { "ExcludeClipRect", g_ExcludeClipRect }, { "GetClipBox", g_GetClipBox },
+    { "GetDC", g_GetDC }, { "GetWindowDC", g_GetWindowDC }, { "GetDCEx", g_GetDCEx },
+    { "ReleaseDC", g_ReleaseDC }, { "SaveDC", g_SaveDC }, { "RestoreDC", g_RestoreDC },
     { "SetTextColor", g_SetTextColor }, { "SetBkColor", g_SetBkColor }, { "SetBkMode", g_SetBkMode },
     { "SetTextAlign", g_SetTextAlign }, { "GetTextColor", g_GetTextColor }, { "GetBkColor", g_GetBkColor },
-    { "GetBkMode", g_GetBkMode }, { "SetViewportOrgEx", g_SetViewportOrgEx }, { "SetWindowOrgEx", g_SetWindowOrgEx },
+    { "GetBkMode", g_GetBkMode }, { "SetViewportOrgEx", g_SetViewportOrgEx }, { "GetViewportOrgEx", g_GetViewportOrgEx },
+    { "OffsetViewportOrgEx", g_OffsetViewportOrgEx }, { "SetWindowOrgEx", g_SetWindowOrgEx },
+    { "GetWindowOrgEx", g_GetWindowOrgEx }, { "OffsetWindowOrgEx", g_OffsetWindowOrgEx },
     { "DPtoLP", g_DPtoLP }, { "SetGraphicsMode", g_SetGraphicsMode }, { "ModifyWorldTransform", g_ModifyWorldTransform },
     { "GetTextExtentPoint32A", g_GetTextExtentPoint32A }, { "GetTextExtentPointA", g_GetTextExtentPoint32A },
     { "GetTextMetricsA", g_GetTextMetricsA }, { "TextOutA", g_TextOutA },
+    { "ExtTextOutA", g_ExtTextOutA }, { "TabbedTextOutA", g_TabbedTextOutA },
     { 0, 0 }
 };
