@@ -149,10 +149,6 @@ static void px_bevel_raised(int l, int t, int r, int b) {
     px_hline(l + 1, r - 2, t + 1, C_LIGHT); px_vline(l + 1, t + 1, b - 2, C_LIGHT);
     px_hline(l + 1, r - 1, b - 2, C_SHADOW); px_vline(r - 2, t + 1, b - 1, C_SHADOW);
 }
-static void px_bevel_thin_raised(int l, int t, int r, int b) {
-    px_hline(l, r - 1, t, C_HI);       px_vline(l, t, b - 1, C_HI);
-    px_hline(l, r, b - 1, C_SHADOW);   px_vline(r - 1, t, b, C_SHADOW);
-}
 static void px_bevel_sunken(int l, int t, int r, int b) {
     px_hline(l, r - 1, t, C_SHADOW);     px_vline(l, t, b - 1, C_SHADOW);
     px_hline(l, r, b - 1, C_HI);         px_vline(r - 1, t, b, C_HI);

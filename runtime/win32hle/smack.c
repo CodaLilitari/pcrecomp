@@ -1399,5 +1399,8 @@ const win32hle_shim win32hle_smack[] = {
 };
 
 void hle_smack_register(void) {
+    static int done;
+    if (done) return;
+    done = 1;
     win32hle_register(win32hle_smack);
 }
