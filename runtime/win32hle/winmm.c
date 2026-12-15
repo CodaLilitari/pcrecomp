@@ -14,7 +14,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "win32hle.h"
+#include "../cdda/cdda.h"
 
 #define MMSYSERR_NOERROR  0u
 #define MMSYSERR_ERROR    1u
@@ -96,19 +98,87 @@ static void m_timeKillEvent(void) {
 }
 static void m_timeEndPeriod(void)   { RET(MMSYSERR_NOERROR, 1); }
 
-/* --- joystick: none present, so the game takes its keyboard/mouse path --- */
-static void m_joyGetNumDevs(void)   { RET(0, 0); }
-static void m_joyGetDevCapsA(void)  { RET(JOYERR_UNPLUGGED, 3); }
-static void m_joyGetPos(void)       { RET(JOYERR_UNPLUGGED, 2); }
-static void m_joyGetPosEx(void)     { RET(JOYERR_UNPLUGGED, 2); }
+/* --- joystick: host-registerable provider (SDL GameController / fake-pad) --- */
+static int (*g_joy_present)(int id);
+static int (*g_joy_poll)(int id, hle_joy_state_t *out);
 
-/* Phase 2 Slice B stubs: replaced by runtime/cdda MCI + host joystick provider. */
-int  hle_cdda_open(const char *cue_path) { (void)cue_path; return 0; }
-int  hle_cdda_find(const char *dir)      { (void)dir; return 0; }
-void hle_cdda_close(void)                { }
-void hle_cdda_tick(void)                 { }
 void hle_joy_set_provider(int (*present)(int id), int (*poll)(int id, hle_joy_state_t *out)) {
-    (void)present; (void)poll;
+    g_joy_present = present;
+    g_joy_poll    = poll;
+}
+
+static void m_joyGetNumDevs(void) {
+    if (!g_joy_present) RET(0, 0);
+    uint32_t n = 0;
+    for (int i = 0; i < 16; i++) {
+        if (g_joy_present(i)) n++;
+    }
+    RET(n, 0);
+}
+
+static void m_joyGetDevCapsA(void) {             /* (id, &JOYCAPSA, size) */
+    uint32_t id = A32(0), dst_va = A32(1), sz = A32(2);
+    if (!g_joy_present || id >= 16u || !g_joy_present((int)id)) RET(JOYERR_UNPLUGGED, 3);
+    if (!dst_va || sz == 0) RET(11u /* MMSYSERR_INVALPARAM */, 3);
+    uint8_t c[404];
+    memset(c, 0, sizeof c);
+    /* WORD wMid, wPid */
+    c[0] = 1; c[2] = 1;
+    /* CHAR szPname[32] at +0x04 */
+    strcpy((char *)(c + 4), "SDL GameController");
+    /* UINT wXmin(+0x24)..wZmax(+0x38), wNumButtons(+0x3C), wPeriodMin(+0x40), wPeriodMax(+0x44) */
+    uint32_t v;
+    v = 0u;     memcpy(c + 0x24, &v, 4); /* wXmin */
+    v = 65535u; memcpy(c + 0x28, &v, 4); /* wXmax */
+    v = 0u;     memcpy(c + 0x2C, &v, 4); /* wYmin */
+    v = 65535u; memcpy(c + 0x30, &v, 4); /* wYmax */
+    v = 0u;     memcpy(c + 0x34, &v, 4); /* wZmin */
+    v = 65535u; memcpy(c + 0x38, &v, 4); /* wZmax */
+    v = 4u;     memcpy(c + 0x3C, &v, 4); /* wNumButtons */
+    v = 10u;    memcpy(c + 0x40, &v, 4); /* wPeriodMin */
+    v = 1000u;  memcpy(c + 0x44, &v, 4); /* wPeriodMax */
+    /* wRmin..wVmax (+0x48..+0x5C) left 0 so games only query axes we advertise */
+    v = 1u;     memcpy(c + 0x60, &v, 4); /* wCaps: JOYCAPS_HASZ */
+    v = 3u;     memcpy(c + 0x64, &v, 4); /* wMaxAxes */
+    v = 3u;     memcpy(c + 0x68, &v, 4); /* wNumAxes */
+    v = 4u;     memcpy(c + 0x6C, &v, 4); /* wMaxButtons */
+    memcpy(APTR(1), c, sz < sizeof c ? sz : sizeof c);
+    RET(MMSYSERR_NOERROR, 3);
+}
+
+static void m_joyGetPos(void) {                  /* (id, &JOYINFO) */
+    uint32_t id = A32(0), dst_va = A32(1);
+    if (!g_joy_present || !g_joy_poll || id >= 16u || !g_joy_present((int)id)) RET(JOYERR_UNPLUGGED, 2);
+    if (!dst_va) RET(11u /* MMSYSERR_INVALPARAM */, 2);
+    hle_joy_state_t st = { 32768u, 32768u, 32768u, 32768u, 32768u, 32768u, 0u, 65535u };
+    if (!g_joy_poll((int)id, &st)) RET(JOYERR_UNPLUGGED, 2);
+    MEM32(dst_va + 0x00) = st.x;
+    MEM32(dst_va + 0x04) = st.y;
+    MEM32(dst_va + 0x08) = st.z;
+    MEM32(dst_va + 0x0C) = st.buttons;
+    RET(MMSYSERR_NOERROR, 2);
+}
+
+static void m_joyGetPosEx(void) {                /* (id, &JOYINFOEX) */
+    uint32_t id = A32(0), dst_va = A32(1);
+    if (!g_joy_present || !g_joy_poll || id >= 16u || !g_joy_present((int)id)) RET(JOYERR_UNPLUGGED, 2);
+    if (!dst_va || MEM32(dst_va) < 52u) RET(11u /* MMSYSERR_INVALPARAM */, 2);
+    hle_joy_state_t st = { 32768u, 32768u, 32768u, 32768u, 32768u, 32768u, 0u, 65535u };
+    if (!g_joy_poll((int)id, &st)) RET(JOYERR_UNPLUGGED, 2);
+    uint32_t bcnt = 0, bm = st.buttons;
+    while (bm) { bcnt += bm & 1u; bm >>= 1; }
+    MEM32(dst_va + 0x08) = st.x;
+    MEM32(dst_va + 0x0C) = st.y;
+    MEM32(dst_va + 0x10) = st.z;
+    MEM32(dst_va + 0x14) = st.r;
+    MEM32(dst_va + 0x18) = st.u;
+    MEM32(dst_va + 0x1C) = st.v;
+    MEM32(dst_va + 0x20) = st.buttons;
+    MEM32(dst_va + 0x24) = bcnt;
+    MEM32(dst_va + 0x28) = st.pov;
+    MEM32(dst_va + 0x2C) = 0u;
+    MEM32(dst_va + 0x30) = 0u;
+    RET(MMSYSERR_NOERROR, 2);
 }
 
 /* --- waveOut: the wave device, on dsound.c's host streams ---
@@ -344,10 +414,477 @@ static void m_waveInOpen(void)  { if (A32(0)) MEM32(A32(0)) = 0; RET(MMSYSERR_BA
 static void m_badhandle1(void)  { RET(MMSYSERR_INVALHANDLE, 1); }     /* (h) */
 static void m_badhandle3(void)  { RET(MMSYSERR_INVALHANDLE, 3); }     /* (h, struct, size or flags) */
 
-/* --- MCI (CD audio / command strings): not available --- */
-static void m_mciSendStringA(void)     { RET(MMSYSERR_ERROR, 4); }
-static void m_mciSendCommandA(void)    { RET(MMSYSERR_ERROR, 4); }   /* (device, message, flags, params) */
-static void m_mciGetErrorStringA(void) { RET(0, 3); }          /* FALSE: no string */
+/* --- MCI CDDA audio (runtime/cdda BIN/CUE -> hle_audio_stream_*) --- */
+#define MCI_CD_DEV_ID               0x4344u
+#define MCI_ALL_DEVICE_ID_32        0xFFFFFFFFu
+#define MCI_ALL_DEVICE_ID_16        0x0000FFFFu
+
+#define MCI_OPEN                    0x0803u
+#define MCI_CLOSE                   0x0804u
+#define MCI_PLAY                    0x0806u
+#define MCI_SEEK                    0x0807u
+#define MCI_STOP                    0x0808u
+#define MCI_PAUSE                   0x0809u
+#define MCI_SET                     0x080Du
+#define MCI_STATUS                  0x0814u
+#define MCI_RESUME                  0x0855u
+
+#define MCI_NOTIFY                  0x00000001u
+#define MCI_WAIT                    0x00000002u
+#define MCI_FROM                    0x00000004u
+#define MCI_TO                      0x00000008u
+#define MCI_TRACK                   0x00000010u
+#define MCI_OPEN_SHAREABLE          0x00000100u
+#define MCI_OPEN_TYPE_ID            0x00001000u
+#define MCI_OPEN_TYPE               0x00002000u
+#define MCI_STATUS_ITEM             0x00000100u
+#define MCI_STATUS_START            0x00000200u
+#define MCI_SET_TIME_FORMAT         0x00000400u
+
+#define MCI_DEVTYPE_CD_AUDIO        516u
+
+#define MCI_FORMAT_MILLISECONDS     0u
+#define MCI_FORMAT_MSF              2u
+#define MCI_FORMAT_TMSF             10u
+
+#define MCI_STATUS_LENGTH           1u
+#define MCI_STATUS_POSITION         2u
+#define MCI_STATUS_NUMBER_OF_TRACKS 3u
+#define MCI_STATUS_MODE             4u
+#define MCI_STATUS_MEDIA_PRESENT    5u
+#define MCI_STATUS_TIME_FORMAT      6u
+#define MCI_STATUS_READY            7u
+#define MCI_STATUS_CURRENT_TRACK    8u
+#define MCI_CDA_STATUS_TYPE_TRACK   0x4001u
+
+#define MCI_MODE_STOP               525u
+#define MCI_MODE_PLAY               526u
+#define MCI_MODE_PAUSE              529u
+#define MCI_CDA_TRACK_AUDIO         0x400Bu
+#define MCI_CDA_TRACK_OTHER         0x400Cu
+
+#define MCIERR_INVALID_DEVICE_ID    257u
+#define MCIERR_UNSUPPORTED_FUNCTION 274u
+#define MCIERR_OUTOFRANGE           282u
+#define MCIERR_HARDWARE             289u
+
+#define MM_MCINOTIFY                0x03B9u
+#define MCI_NOTIFY_SUCCESSFUL       1u
+#define MCI_NOTIFY_SUPERSEDED       2u
+#define MCI_NOTIFY_ABORTED          4u
+
+#define MCI_TMSF_TRACK(x)           ((x) & 0xFFu)
+#define MCI_TMSF_MINUTE(x)          (((x) >> 8) & 0xFFu)
+#define MCI_TMSF_SECOND(x)          (((x) >> 16) & 0xFFu)
+#define MCI_TMSF_FRAME(x)           (((x) >> 24) & 0xFFu)
+#define MCI_MAKE_TMSF(t, m, s, f)   (((uint32_t)(t) & 0xFFu) | (((uint32_t)(m) & 0xFFu) << 8) \
+                                   | (((uint32_t)(s) & 0xFFu) << 16) | (((uint32_t)(f) & 0xFFu) << 24))
+#define MCI_MSF_MINUTE(x)           ((x) & 0xFFu)
+#define MCI_MSF_SECOND(x)           (((x) >> 8) & 0xFFu)
+#define MCI_MSF_FRAME(x)            (((x) >> 16) & 0xFFu)
+#define MCI_MAKE_MSF(m, s, f)       (((uint32_t)(m) & 0xFFu) | (((uint32_t)(s) & 0xFFu) << 8) \
+                                   | (((uint32_t)(f) & 0xFFu) << 16))
+
+#define CDDA_RATE                   44100
+#define CDDA_CHUNK_FRAMES           1024
+#define CDDA_TARGET_QUEUE           8192
+
+static pthread_mutex_t g_cdda_mu = PTHREAD_MUTEX_INITIALIZER;
+static int             g_cdda_loaded;
+static int             g_mci_open;
+static int             g_mci_paused;
+static int             g_cdda_stream = -1;
+static uint32_t        g_mci_fmt = MCI_FORMAT_MSF;
+static uint32_t        g_mci_notify;
+static uint32_t        g_cdda_clock_ms;
+static volatile int    g_cdda_thread_run;
+static int             g_cdda_thread_up;
+static pthread_t       g_cdda_thread;
+
+static void cdda_close_stream_locked(void) {
+    if (g_cdda_stream >= 0) {
+        hle_audio_stream_close(g_cdda_stream);
+        g_cdda_stream = -1;
+    }
+}
+
+static void cdda_ensure_stream_locked(void) {
+    if (g_cdda_stream < 0) {
+        g_cdda_stream = hle_audio_stream_open(CDDA_RATE, 2);
+    }
+}
+
+static void *cdda_pump_thread(void *arg) {
+    (void)arg;
+    while (g_cdda_thread_run) {
+        usleep(12000);
+        if (!g_cdda_thread_run) break;
+        hle_cdda_tick();
+    }
+    return NULL;
+}
+
+static void cdda_start_thread(void) {
+    if (g_cdda_thread_up) return;
+    g_cdda_thread_run = 1;
+    if (pthread_create(&g_cdda_thread, NULL, cdda_pump_thread, NULL) == 0) {
+        g_cdda_thread_up = 1;
+    } else {
+        g_cdda_thread_run = 0;
+    }
+}
+
+static void cdda_stop_thread(void) {
+    if (!g_cdda_thread_up) return;
+    g_cdda_thread_run = 0;
+    hle_block_begin();
+    pthread_join(g_cdda_thread, NULL);
+    hle_block_end();
+    g_cdda_thread_up = 0;
+}
+
+static void cdda_post_notify(uint32_t hwnd, uint32_t flag) {
+    if (!hwnd) return;
+    mach_enter();
+    hle_post_message(hwnd, MM_MCINOTIFY, flag, MCI_CD_DEV_ID);
+    mach_leave();
+}
+
+int hle_cdda_open(const char *cue_path) {
+    if (!cue_path || !cue_path[0]) return 0;
+    cdda_stop_thread();
+    pthread_mutex_lock(&g_cdda_mu);
+    cdda_close_stream_locked();
+    g_mci_open = 0;
+    g_mci_paused = 0;
+    g_mci_fmt = MCI_FORMAT_MSF;
+    g_mci_notify = 0;
+    g_cdda_loaded = cdda_open(cue_path) ? 1 : 0;
+    int ok = g_cdda_loaded;
+    pthread_mutex_unlock(&g_cdda_mu);
+    return ok;
+}
+
+int hle_cdda_find(const char *dir) {
+    if (!dir || !dir[0]) return 0;
+    cdda_stop_thread();
+    pthread_mutex_lock(&g_cdda_mu);
+    cdda_close_stream_locked();
+    g_mci_open = 0;
+    g_mci_paused = 0;
+    g_mci_fmt = MCI_FORMAT_MSF;
+    g_mci_notify = 0;
+    g_cdda_loaded = cdda_find(dir) ? 1 : 0;
+    int ok = g_cdda_loaded;
+    pthread_mutex_unlock(&g_cdda_mu);
+    return ok;
+}
+
+void hle_cdda_close(void) {
+    cdda_stop_thread();
+    pthread_mutex_lock(&g_cdda_mu);
+    cdda_stop();
+    cdda_stop();
+    cdda_close_stream_locked();
+    g_cdda_loaded = 0;
+    g_mci_open = 0;
+    g_mci_paused = 0;
+    g_mci_notify = 0;
+    pthread_mutex_unlock(&g_cdda_mu);
+}
+
+void hle_cdda_tick(void) {
+    uint32_t done_hwnd = 0;
+
+    pthread_mutex_lock(&g_cdda_mu);
+    if (g_cdda_loaded && g_mci_open && cdda_playing()) {
+        int was = 1;
+        if (g_cdda_stream >= 0) {
+            int q = hle_audio_stream_queued(g_cdda_stream);
+            while (cdda_playing() && q < CDDA_TARGET_QUEUE) {
+                int16_t pcm[CDDA_CHUNK_FRAMES * 2];
+                memset(pcm, 0, sizeof pcm);
+                cdda_mix(pcm, CDDA_CHUNK_FRAMES, CDDA_RATE);
+                hle_audio_stream_push(g_cdda_stream, pcm, CDDA_CHUNK_FRAMES);
+                q += CDDA_CHUNK_FRAMES;
+            }
+        } else {
+            /* No host audio stream: pace against monotonic clock so position & notify advance */
+            uint32_t now = hle_ticks_ms();
+            uint32_t dt = now - g_cdda_clock_ms;
+            if (dt > 500u) dt = 500u;
+            g_cdda_clock_ms = now;
+            int need = (int)((uint64_t)dt * CDDA_RATE / 1000u);
+            if (need < CDDA_CHUNK_FRAMES && hle_audio_stream_tap) need = CDDA_CHUNK_FRAMES;
+            while (cdda_playing() && need > 0) {
+                int n = need > CDDA_CHUNK_FRAMES ? CDDA_CHUNK_FRAMES : need;
+                int16_t pcm[CDDA_CHUNK_FRAMES * 2];
+                memset(pcm, 0, (size_t)n * 4u);
+                cdda_mix(pcm, n, CDDA_RATE);
+                if (hle_audio_stream_tap) hle_audio_stream_tap(-1, CDDA_RATE, 2, pcm, n);
+                need -= n;
+            }
+        }
+        if (was && !cdda_playing()) {
+            done_hwnd = g_mci_notify;
+            g_mci_notify = 0;
+            g_mci_paused = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_cdda_mu);
+
+    if (done_hwnd) cdda_post_notify(done_hwnd, MCI_NOTIFY_SUCCESSFUL);
+}
+
+static uint32_t mci_to_lba(uint32_t v) {
+    switch (g_mci_fmt) {
+    case MCI_FORMAT_TMSF: {
+        int t = (int)MCI_TMSF_TRACK(v);
+        int n = cdda_tracks();
+        if (t < 1) t = 1;
+        if (t > n) return cdda_track_start(n + 1);
+        return cdda_track_start(t)
+             + (MCI_TMSF_MINUTE(v) * 60u + MCI_TMSF_SECOND(v)) * 75u
+             + MCI_TMSF_FRAME(v);
+    }
+    case MCI_FORMAT_MSF: {
+        uint32_t f = (MCI_MSF_MINUTE(v) * 60u + MCI_MSF_SECOND(v)) * 75u + MCI_MSF_FRAME(v);
+        return f > 150u ? f - 150u : 0u;
+    }
+    default: /* MCI_FORMAT_MILLISECONDS */
+        return (uint32_t)((uint64_t)v * 75u / 1000u);
+    }
+}
+
+static uint32_t mci_len_of(uint32_t sectors) {
+    if (g_mci_fmt == MCI_FORMAT_MILLISECONDS) return (uint32_t)((uint64_t)sectors * 1000u / 75u);
+    return MCI_MAKE_MSF(sectors / 4500u, (sectors / 75u) % 60u, sectors % 75u);
+}
+
+static uint32_t mci_pos_of(uint32_t lba) {
+    if (g_mci_fmt == MCI_FORMAT_TMSF) {
+        int t = cdda_track_of(lba);
+        uint32_t start = cdda_track_start(t);
+        uint32_t r = lba >= start ? lba - start : 0u;
+        return MCI_MAKE_TMSF((uint32_t)t, r / 4500u, (r / 75u) % 60u, r % 75u);
+    }
+    if (g_mci_fmt == MCI_FORMAT_MSF) {
+        uint32_t s = lba + 150u;
+        return MCI_MAKE_MSF(s / 4500u, (s / 75u) % 60u, s % 75u);
+    }
+    return (uint32_t)((uint64_t)lba * 1000u / 75u);
+}
+
+static uint32_t mci_do_status_locked(uint32_t flags, uint32_t parm_va) {
+    if (!parm_va) return MCIERR_UNSUPPORTED_FUNCTION;
+    int n = cdda_tracks();
+    uint32_t end = cdda_track_start(n + 1);
+    uint32_t item = MEM32(parm_va + 0x08);
+    uint32_t trk  = MEM32(parm_va + 0x0C);
+    uint32_t ret  = 0;
+
+    switch (item) {
+    case MCI_STATUS_NUMBER_OF_TRACKS:
+        ret = (uint32_t)n;
+        break;
+    case MCI_STATUS_MODE:
+        ret = cdda_playing() ? MCI_MODE_PLAY : (g_mci_paused ? MCI_MODE_PAUSE : MCI_MODE_STOP);
+        break;
+    case MCI_STATUS_MEDIA_PRESENT:
+    case MCI_STATUS_READY:
+        ret = 1u;
+        break;
+    case MCI_STATUS_TIME_FORMAT:
+        ret = g_mci_fmt;
+        break;
+    case MCI_STATUS_CURRENT_TRACK:
+        ret = (uint32_t)cdda_track_of(cdda_pos());
+        break;
+    case MCI_STATUS_LENGTH:
+        if (flags & MCI_TRACK) {
+            if (trk < 1u || (int)trk > n) return MCIERR_OUTOFRANGE;
+            ret = mci_len_of(cdda_track_start((int)trk + 1) - cdda_track_start((int)trk));
+        } else {
+            ret = mci_len_of(end);
+        }
+        break;
+    case MCI_STATUS_POSITION:
+        if (flags & MCI_TRACK) {
+            if (trk < 1u || (int)trk > n) return MCIERR_OUTOFRANGE;
+            ret = mci_pos_of(cdda_track_start((int)trk));
+        } else if (flags & MCI_STATUS_START) {
+            ret = mci_pos_of(cdda_track_start(1));
+        } else {
+            ret = mci_pos_of(cdda_pos());
+        }
+        break;
+    case MCI_CDA_STATUS_TYPE_TRACK:
+        if (trk < 1u || (int)trk > n) return MCIERR_OUTOFRANGE;
+        ret = cdda_track_audio((int)trk) ? MCI_CDA_TRACK_AUDIO : MCI_CDA_TRACK_OTHER;
+        break;
+    default:
+        return MCIERR_UNSUPPORTED_FUNCTION;
+    }
+    MEM32(parm_va + 0x04) = ret;
+    return 0u;
+}
+
+static void m_mciSendStringA(void) {             /* (cmd, ret, nret, cb) */
+    RET(MMSYSERR_ERROR, 4);
+}
+
+static void m_mciSendCommandA(void) {            /* (device, message, flags, params) */
+    uint32_t dev   = A32(0);
+    uint32_t msg   = A32(1);
+    uint32_t flags = A32(2);
+    uint32_t parm  = A32(3);
+
+    if (msg == MCI_OPEN) {
+        if (!g_cdda_loaded) RET(MCIERR_HARDWARE, 4);
+        if (!parm) RET(MCIERR_UNSUPPORTED_FUNCTION, 4);
+        uint32_t devtype = MEM32(parm + 0x08);
+        int is_cd = 0;
+        if (flags & MCI_OPEN_TYPE) {
+            if (flags & MCI_OPEN_TYPE_ID) {
+                is_cd = ((devtype & 0xFFFFu) == MCI_DEVTYPE_CD_AUDIO);
+            } else if (devtype) {
+                const char *s = (const char *)hle_ptr(devtype);
+                is_cd = (s && strcasecmp(s, "cdaudio") == 0);
+            }
+        }
+        if (!is_cd) RET(MCIERR_UNSUPPORTED_FUNCTION, 4);
+
+        pthread_mutex_lock(&g_cdda_mu);
+        g_mci_open = 1;
+        g_mci_paused = 0;
+        g_mci_fmt = MCI_FORMAT_MSF;
+        g_mci_notify = 0;
+        g_cdda_clock_ms = hle_ticks_ms();
+        cdda_ensure_stream_locked();
+        pthread_mutex_unlock(&g_cdda_mu);
+        cdda_start_thread();
+
+        MEM32(parm + 0x04) = MCI_CD_DEV_ID;
+        if (flags & MCI_NOTIFY) {
+            uint32_t cb = MEM32(parm + 0x00);
+            if (cb) hle_post_message(cb, MM_MCINOTIFY, MCI_NOTIFY_SUCCESSFUL, MCI_CD_DEV_ID);
+        }
+        RET(0u, 4);
+    }
+
+    if (!g_cdda_loaded || !g_mci_open) RET(MCIERR_INVALID_DEVICE_ID, 4);
+    if (dev != MCI_CD_DEV_ID && dev != MCI_ALL_DEVICE_ID_32 && dev != MCI_ALL_DEVICE_ID_16)
+        RET(MCIERR_INVALID_DEVICE_ID, 4);
+
+    uint32_t err = 0;
+    uint32_t post_hwnd = 0, post_flag = 0;
+    int defer_notify = 0;
+    int do_close = 0;
+
+    pthread_mutex_lock(&g_cdda_mu);
+    switch (msg) {
+    case MCI_CLOSE:
+        cdda_stop();
+        cdda_stop();
+        cdda_close_stream_locked();
+        post_hwnd = g_mci_notify;
+        post_flag = MCI_NOTIFY_ABORTED;
+        g_mci_notify = 0;
+        g_mci_paused = 0;
+        g_mci_open = 0;
+        do_close = 1;
+        break;
+    case MCI_SET:
+        if ((flags & MCI_SET_TIME_FORMAT) && parm) {
+            uint32_t tf = MEM32(parm + 0x04);
+            if (tf == MCI_FORMAT_TMSF || tf == MCI_FORMAT_MSF || tf == MCI_FORMAT_MILLISECONDS)
+                g_mci_fmt = tf;
+            else
+                err = MCIERR_UNSUPPORTED_FUNCTION;
+        }
+        break;
+    case MCI_STATUS:
+        err = mci_do_status_locked(flags, parm);
+        break;
+    case MCI_PLAY: {
+        uint32_t from = ((flags & MCI_FROM) && parm) ? mci_to_lba(MEM32(parm + 0x04)) : cdda_pos();
+        uint32_t to   = ((flags & MCI_TO)   && parm) ? mci_to_lba(MEM32(parm + 0x08)) : cdda_track_start(cdda_tracks() + 1);
+        if (to <= from) {
+            err = MCIERR_OUTOFRANGE;
+            break;
+        }
+        post_hwnd = g_mci_notify;
+        post_flag = MCI_NOTIFY_SUPERSEDED;
+        g_mci_notify = ((flags & MCI_NOTIFY) && parm) ? MEM32(parm + 0x00) : 0u;
+        defer_notify = 1;
+        cdda_close_stream_locked();
+        cdda_ensure_stream_locked();
+        g_cdda_clock_ms = hle_ticks_ms();
+        g_mci_paused = 0;
+        cdda_play(from, to - from);
+        break;
+    }
+    case MCI_STOP:
+        cdda_stop();
+        cdda_stop();
+        cdda_close_stream_locked();
+        post_hwnd = g_mci_notify;
+        post_flag = MCI_NOTIFY_ABORTED;
+        g_mci_notify = 0;
+        g_mci_paused = 0;
+        break;
+    case MCI_PAUSE:
+        if (cdda_playing()) {
+            cdda_stop();
+            cdda_close_stream_locked();
+            g_mci_paused = 1;
+        }
+        break;
+    case MCI_RESUME:
+        if (g_mci_paused) {
+            cdda_ensure_stream_locked();
+            g_cdda_clock_ms = hle_ticks_ms();
+            cdda_resume();
+            g_mci_paused = 0;
+        }
+        break;
+    case MCI_SEEK:
+        if (parm) {
+            uint32_t to = (flags & MCI_TO) ? mci_to_lba(MEM32(parm + 0x04)) : cdda_track_start(1);
+            cdda_stop(); cdda_stop();
+            cdda_play(to, 0);
+            g_mci_paused = 0;
+        }
+        break;
+    default:
+        break;
+    }
+    pthread_mutex_unlock(&g_cdda_mu);
+
+    if (do_close) cdda_stop_thread();
+    if (post_hwnd) hle_post_message(post_hwnd, MM_MCINOTIFY, post_flag, MCI_CD_DEV_ID);
+    if (!err && !defer_notify && (flags & MCI_NOTIFY) && parm) {
+        uint32_t cb = MEM32(parm + 0x00);
+        if (cb) hle_post_message(cb, MM_MCINOTIFY, MCI_NOTIFY_SUCCESSFUL, MCI_CD_DEV_ID);
+    }
+    RET(err, 4);
+}
+
+static void m_mciGetErrorStringA(void) {         /* (err, buf, len) */
+    uint32_t err = A32(0), buf_va = A32(1), len = A32(2);
+    if (!buf_va || len == 0) RET(0, 3);
+    const char *msg = NULL;
+    switch (err) {
+    case 0u:                         msg = "No error"; break;
+    case MCIERR_INVALID_DEVICE_ID:   msg = "Invalid MCI device ID"; break;
+    case MCIERR_UNSUPPORTED_FUNCTION:msg = "Unsupported MCI function"; break;
+    case MCIERR_OUTOFRANGE:          msg = "MCI parameter out of range"; break;
+    case MCIERR_HARDWARE:            msg = "No CD audio media"; break;
+    default:                         RET(0, 3);
+    }
+    snprintf((char *)hle_ptr(buf_va), len, "%s", msg);
+    RET(1, 3);
+}
 
 /* --- mmio: RIFF files (WAVs) for reading ---
  * A file is read whole into memory at mmioOpenA, or a caller's buffer is
