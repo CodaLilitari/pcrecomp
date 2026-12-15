@@ -711,7 +711,8 @@ static void native_bridge(void) {
      * room: below the megabyte the callee gets, its callbacks into the guest
      * need stack of their own. */
     int in_place_call = in_place_arg(src);
-    if (in_place_call && g_fs_base && g_esp - IN_PLACE_ROOM < MEM32(g_fs_base + 8) + IN_PLACE_LEFT) {
+    uint32_t lo = g_fs_base ? MEM32(g_fs_base + 8) : 0;
+    if (in_place_call && g_fs_base && (g_esp < lo || g_esp - lo < IN_PLACE_ROOM + IN_PLACE_LEFT)) {
         fprintf(stderr, "[native32] %s: no guest stack left (esp %08X) to call it in place\n",
                 g_cur_import, g_esp);
         in_place_call = 0;

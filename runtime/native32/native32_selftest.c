@@ -132,6 +132,27 @@ int main(void) {
     fa[9] = g_esp - 40;
     CHECK(call(sees_itself, 10, fa, &after) == 0);
     g_esp = esp0;
+    /* And with a guest stack below 1 MiB, g_esp - IN_PLACE_ROOM wraps in
+     * uint32_t; the headroom check must still copy instead of running in place. */
+    void* low = NULL;
+    for (uint32_t va = 0x00020000u; va < 0x00100000u && !low; va += 0x10000u)
+        low = VirtualAlloc((void*)(uintptr_t)va, 0x10000u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(low != NULL);
+    if (low) {
+        uint32_t old_hi = MEM32(g_fs_base + 4), old_lo = MEM32(g_fs_base + 8);
+        uint32_t low_lo = (uint32_t)(uintptr_t)low, low_hi = low_lo + 0x10000u;
+        MEM32(g_fs_base + 8) = low_lo;
+        MEM32(g_fs_base + 4) = low_hi;
+        g_esp = low_hi - 0x100;
+        fa[0] = (uint32_t)(uintptr_t)fn_vtable;
+        fa[9] = g_esp - 40;
+        CHECK(call(sees_itself, 10, fa, &after) == 0);
+        CHECK(after == low_hi - 0x100);
+        MEM32(g_fs_base + 8) = old_lo;
+        MEM32(g_fs_base + 4) = old_hi;
+        g_esp = esp0;
+        VirtualFree(low, 0, MEM_RELEASE);
+    }
 
     mach_leave();
 
