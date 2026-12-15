@@ -2470,6 +2470,7 @@ int native32_headless(void) {
     si.lpDesktop = name;
     if (!CreateProcessA(NULL, GetCommandLineA(), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
         fprintf(stderr, "[headless] CreateProcess failed (%lu)\n", GetLastError());
+        SetEnvironmentVariableA("NATIVE32_HEADLESS", NULL);   /* this process carries on as the game */
         CloseDesktop(desk);
         return -1;
     }
@@ -2478,6 +2479,11 @@ int native32_headless(void) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     CloseDesktop(desk);
+    /* A code with the top bit set (a game's own ExitProcess(-1), a fault's
+     * 0xC0000005) is a negative int, which a caller takes for the child's -1:
+     * it carried on and ran the game again, on the user's desktop. Such a code
+     * ends this process here, unchanged. */
+    if ((int)rc < 0) exit((int)rc);
     return (int)rc;
 }
 

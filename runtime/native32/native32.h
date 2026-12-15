@@ -260,7 +260,9 @@ void native32_allow_heap_code(void);
  * wait for it: windows, DirectDraw and Direct3D work there (software
  * rendering), but nothing reaches the user's screens, over RDP or not. Call
  * first thing in main(); it returns the child's exit code, or -1 in the child
- * (and on failure), which then carries on. SendInput and the foreground
+ * (and on failure), which then carries on. A child's code with the top bit
+ * set (0xFFFFFFFF, 0xC0000005) does not come back: the parent exits with it,
+ * as it is, so it cannot be taken for -1. SendInput and the foreground
  * window still belong to the user's desktop: a harness that drives the game
  * must post messages to its window instead, or it types into the user's
  * session. The child finds NATIVE32_HEADLESS set in its environment. */
