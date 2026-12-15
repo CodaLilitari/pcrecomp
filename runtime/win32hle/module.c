@@ -239,7 +239,7 @@ static uint32_t dir_lookup(uint32_t root, uint32_t dir, uint32_t want, int any) 
  * lookup, from the now-mapped PE's DataDirectory[2]. Without this an EXE's own
  * resources (MFC's strings, dialogs, menus) are invisible and MFC aborts. */
 static void ensure_rsrc(int m) {
-    if (m < 0 || g_mod[m].rsrc || !g_mod[m].base) return;
+    if (m < 0 || g_mod[m].system || g_mod[m].rsrc || !g_mod[m].base) return;
     uint32_t base = g_mod[m].base;
     if (MEM16(base) != 0x5A4D) return;                   /* 'MZ' */
     uint32_t nt = base + MEM32(base + 0x3C);

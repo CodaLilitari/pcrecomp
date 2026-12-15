@@ -621,6 +621,13 @@ int main(void) {
     call(VA_DeleteObject, 1, (uint32_t[]){ wbr });
     hle_gdi_window_dc_release(tdc);
 
+    /* Regression: FindResourceA on synthetic system DLL (e.g. MFC _AfxGetPropSheetFont -> COMCTL32) must not SIGSEGV */
+    uint32_t VA_LoadLibraryA  = hle_resolve("LoadLibraryA");
+    uint32_t VA_FindResourceA = hle_resolve("FindResourceA");
+    uint32_t hcomctl = call(VA_LoadLibraryA, 1, (uint32_t[]){ hle_guest_strdup("comctl32.dll") });
+    uint32_t hr_sys  = call(VA_FindResourceA, 3, (uint32_t[]){ hcomctl, 1006u, 5u /* RT_DIALOG */ });
+    ok("FindResourceA on synthetic comctl32.dll returns 0 without crashing", hcomctl != 0 && hr_sys == 0);
+
     if (fails == 0) printf("ui_paint_selftest: all checks passed\n");
     return fails != 0;
 }
