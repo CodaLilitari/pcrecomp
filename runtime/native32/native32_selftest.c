@@ -2,7 +2,7 @@
  * native32 selftest: the bridge's purge measurement and st(0) transfer,
  * without a game. Build from an x86 prompt (vcvarsall x86):
  *
- *   cl /nologo /I. /I..\recomp32 native32_selftest.c native32.c ..\recomp32\image_loader.c ..\recomp32\recomp_trace.c
+ *   cl /nologo /I. /I..\recomp32 native32_selftest.c native32.c ..\recomp32\image_loader.c ..\recomp32\recomp_trace.c user32.lib gdi32.lib
  *   native32_selftest.exe
  */
 #define WIN32_LEAN_AND_MEAN
