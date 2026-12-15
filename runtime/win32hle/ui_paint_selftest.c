@@ -78,6 +78,7 @@ static int      g_ps0_init, g_ps0_setact, g_ps0_killact, g_ps0_apply;
 static int      g_ps1_init, g_ps1_setact, g_ps1_apply;
 static int      g_dlg_closed;
 static int      g_substat_paints;
+static uint32_t g_mdi_act_prev, g_mdi_act_cur;
 
 static void guest_call(void) {
     GUEST_PROLOGUE(ENTRY_VA);
@@ -91,6 +92,7 @@ static void main_wndproc(void) {
     uint32_t hwnd = MEM32(esp + 4), msg = MEM32(esp + 8), wp = MEM32(esp + 12), lp = MEM32(esp + 16);
     if (msg == WM_INITMENUPOPUP) g_initmenupopup_cnt++;
     if (msg == WM_COMMAND) g_last_cmd = wp & 0xFFFFu;
+    if (msg == 0x0222u /* WM_MDIACTIVATE */) { g_mdi_act_prev = wp; g_mdi_act_cur = lp; }
     PUSH32(esp, lp); PUSH32(esp, wp); PUSH32(esp, msg); PUSH32(esp, hwnd);
     RECOMP_ICALL(VA_DefWindowProcA);
     esp += 4 + 16;
@@ -512,10 +514,25 @@ int main(void) {
     call(VA_DestroyWindow, 1, (uint32_t[]){ sheet });
 
     /* 7. Regression tests for live shakeout Defects #1-#6 */
-    /* Defect #1: WM_MDISETMENU & WM_MDIREFRESHMENU update parent frame's menu */
+    /* Defect #1: WM_MDIACTIVATE forwarding + WM_MDISETMENU & WM_MDIREFRESHMENU */
     uint32_t mdi = call(VA_CreateWindowExA, 12, (uint32_t[]){
         0, hle_guest_strdup("MDICLIENT"), hle_guest_strdup(""),
         WS_CHILD | WS_VISIBLE, 0, 20, W, H - 20, main_hwnd, 0, 0, 0 });
+    uint32_t mdi_c1 = call(VA_CreateWindowExA, 12, (uint32_t[]){
+        0, hle_guest_strdup("hb_main"), hle_guest_strdup("Doc1"),
+        WS_CHILD | WS_VISIBLE, 0, 0, 320, 240, mdi, 0, 0, 0 });
+    uint32_t mdi_c2 = call(VA_CreateWindowExA, 12, (uint32_t[]){
+        0, hle_guest_strdup("hb_main"), hle_guest_strdup("Doc2"),
+        WS_CHILD | WS_VISIBLE, 0, 0, 320, 240, mdi, 0, 0, 0 });
+    g_mdi_act_prev = 0xDEADBEEFu; g_mdi_act_cur = 0;
+    call(VA_SendMessageA, 4, (uint32_t[]){ mdi, 0x0222u /* WM_MDIACTIVATE */, mdi_c2, 0 });
+    ok("WM_MDIACTIVATE forwarded (prev=0, cur=child) and updated WM_MDIGETACTIVE",
+       g_mdi_act_prev == 0 && g_mdi_act_cur == mdi_c2 &&
+       call(VA_SendMessageA, 4, (uint32_t[]){ mdi, 0x0229u /* WM_MDIGETACTIVE */, 0, 0 }) == mdi_c2);
+    call(VA_SendMessageA, 4, (uint32_t[]){ mdi, 0x0222u /* WM_MDIACTIVATE */, mdi_c1, 0 });
+    ok("WM_MDIACTIVATE switched active child (prev=c2, cur=c1)",
+       g_mdi_act_prev == mdi_c2 && g_mdi_act_cur == mdi_c1 &&
+       call(VA_SendMessageA, 4, (uint32_t[]){ mdi, 0x0229u /* WM_MDIGETACTIVE */, 0, 0 }) == mdi_c1);
     uint32_t hbar2 = call(VA_CreateMenu, 0, NULL);
     call(VA_AppendMenuA, 4, (uint32_t[]){ hbar2, MF_POPUP, hgame, hle_guest_strdup("&Options") });
     uint32_t old_menu = call(VA_SendMessageA, 4, (uint32_t[]){ mdi, 0x0230u /* WM_MDISETMENU */, hbar2, 0 });
@@ -523,6 +540,8 @@ int main(void) {
        old_menu == hbar && call(VA_GetMenu, 1, (uint32_t[]){ main_hwnd }) == hbar2);
     ok("WM_MDIREFRESHMENU returns active frame menu",
        call(VA_SendMessageA, 4, (uint32_t[]){ mdi, 0x0234u /* WM_MDIREFRESHMENU */, 0, 0 }) == hbar2);
+    call(VA_DestroyWindow, 1, (uint32_t[]){ mdi_c1 });
+    call(VA_DestroyWindow, 1, (uint32_t[]){ mdi_c2 });
     call(VA_DestroyWindow, 1, (uint32_t[]){ mdi });
 
     /* Defect #2: Edit and ListBox do NOT return DLGC_WANTTAB (0x2), allowing Tab nav */

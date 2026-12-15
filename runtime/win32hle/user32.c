@@ -905,7 +905,19 @@ static void p_MDIClient(void) {
             h, 0, MEM32(cs + 8), cs);
         RET(child, 4);
     }
-    if (m == 0x0229u) {                                  /* WM_MDIGETACTIVE: first child */
+    if (m == 0x0222u) {                                  /* WM_MDIACTIVATE: w=hwndChildToActivate */
+        win_t *x = W(h);
+        uint32_t prev = x ? x->extra[0] : 0;
+        if (prev && prev != w && W(prev)) hle_send(prev, 0x0222u, prev, w);
+        x = W(h);
+        if (x) x->extra[0] = w;
+        if (w && W(w)) hle_send(w, 0x0222u, prev, w);
+        RET(0, 4);
+    }
+    if (m == 0x0229u) {                                  /* WM_MDIGETACTIVE: active child (or first child) */
+        if (l) MEM32(l) = 0;                             /* lpfMaximized */
+        win_t *x = W(h);
+        if (x && x->extra[0] && W(x->extra[0])) RET(x->extra[0], 4);
         for (int i = 1; i < MAX_WIN; i++) if (g_win[i].used && g_win[i].parent == h) RET(g_win[i].hwnd, 4);
         RET(0, 4);
     }
