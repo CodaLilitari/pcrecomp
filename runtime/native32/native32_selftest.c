@@ -39,6 +39,13 @@ static int __stdcall to_single(int unused) {
     __asm { fldcw cw }
     return 0;
 }
+/* A std::function passed by value, as MSVC lays it out for x86: its small
+ * callable inline, vtable first, and at +0x24 a pointer back to it. On a copy
+ * of the arguments, the pointer leaves the callee's own argument. */
+typedef struct { uint32_t store[9]; uint32_t* self; } fn_arg;
+static const uint32_t fn_vtable[2] = { 0x00401000u, 0x00401010u };
+static int __stdcall sees_itself(fn_arg f) { return f.self == f.store; }
+static uint32_t __stdcall arg_at(uint32_t a) { return (uint32_t)(uintptr_t)&a; }
 
 static int g_paints;
 static LRESULT CALLBACK paint_count_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
@@ -96,6 +103,35 @@ int main(void) {
     call(to_single, 1, h, &after);
     __asm fnstcw cw1
     CHECK(cw1 == cw0);
+
+    /* A by-value std::function is called in place, where the guest built it,
+     * and finds itself there. A word that only points into the argument
+     * block does not send a call there (#288): a caller's saved ebp points
+     * up, a pointer 0x10 back does not point at a vtable, and a self-pointer
+     * whose "callable" starts with a stack address is no std::function. */
+    g_esp = esp0;
+    uint32_t fa[10] = { (uint32_t)(uintptr_t)fn_vtable };
+    fa[9] = esp0 - 40;                   /* where call() puts fa[0] */
+    CHECK(call(sees_itself, 10, fa, &after) == 1);
+    CHECK(after == esp0);
+    g_esp = esp0;
+    uint32_t up[8] = { 5 };
+    up[6] = esp0 - 32 + 6 * 4 + 0x20;    /* a saved ebp, pointing up the stack */
+    CHECK(call(arg_at, 8, up, &after) != esp0 - 32);
+    g_esp = esp0;
+    uint32_t back[13] = { 5 };
+    back[12] = esp0 - 52 + 8 * 4;        /* 0x10 back, at a plain word */
+    CHECK(call(arg_at, 13, back, &after) != esp0 - 52);
+    g_esp = esp0;
+    fa[0] = esp0;
+    CHECK(call(sees_itself, 10, fa, &after) == 0);
+    /* Too near the bottom of the guest stack for the megabyte: copied, and
+     * said so on stderr, rather than run off the end. */
+    g_esp = MEM32(g_fs_base + 8) + (256u << 10);
+    fa[0] = (uint32_t)(uintptr_t)fn_vtable;
+    fa[9] = g_esp - 40;
+    CHECK(call(sees_itself, 10, fa, &after) == 0);
+    g_esp = esp0;
 
     mach_leave();
 

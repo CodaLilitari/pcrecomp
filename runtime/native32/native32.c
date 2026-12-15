@@ -656,6 +656,28 @@ static native32_shim_t* g_shims;
 static int g_nshims;
 #define IS_SHIM_VA(va) (g_shim_page && (va) >= g_shim_page && (va) < g_shim_page + 0x10000u)
 
+/* The mark of a by-value argument that points into itself (see the in-place
+ * call in native_bridge): MSVC's std::function keeps a small callable inline,
+ * vtable first, and 0x24 bytes on a pointer back to it. Any word pointing
+ * into the 24-word block was taken for it before, and a frame pointer does
+ * that: within 96 bytes of a call of a few arguments lie the caller's saved
+ * ebp and pointers to its locals. Each such call then ran in place, a
+ * megabyte lower, and on Windows 11 the IME's callbacks (WM_IME_SETCONTEXT
+ * through CallWindowProcA) nest four deep, which took Hellbender past the
+ * bottom of its 4 MiB guest stack (#288). So the word must point exactly
+ * 0x24 bytes back, at a word that points out of the guest stack. */
+#define FN_SELF 9                    /* std::function's pointer, in words */
+#define IN_PLACE_LEFT (256u << 10)   /* guest stack kept below an in-place call */
+static int in_place_arg(const uint32_t* src) {
+    uint32_t lo = g_fs_base ? MEM32(g_fs_base + 8) : 0, hi = g_fs_base ? MEM32(g_fs_base + 4) : 0;
+    for (int k = FN_SELF; k < BRIDGE_SLOTS; k++) {
+        uint32_t vt = src[k - FN_SELF];
+        if (src[k] == (uint32_t)(uintptr_t)&src[k - FN_SELF] && vt >= 0x10000 && !(vt >= lo && vt < hi))
+            return 1;
+    }
+    return 0;
+}
+
 static void native_bridge(void) {
     /* The guest's last error, as the previous native call left it: the trace
      * below and mach_leave's TlsGetValue would reset it before this call. */
@@ -685,11 +707,15 @@ static void native_bridge(void) {
     }
     g_cur_import = native32_name(fn);
     if (!g_cur_import) g_cur_import = "(native)";
-    /* Told by its mark: an argument word pointing back into the argument
-     * block (see the in-place call below). */
-    int in_place_call = 0;
-    for (int k = 0; k < BRIDGE_SLOTS && !in_place_call; k++)
-        in_place_call = src[k] - (uint32_t)(uintptr_t)src < BRIDGE_SLOTS * 4u;
+    /* Told by its mark (in_place_arg), and only while the guest stack has the
+     * room: below the megabyte the callee gets, its callbacks into the guest
+     * need stack of their own. */
+    int in_place_call = in_place_arg(src);
+    if (in_place_call && g_fs_base && g_esp - IN_PLACE_ROOM < MEM32(g_fs_base + 8) + IN_PLACE_LEFT) {
+        fprintf(stderr, "[native32] %s: no guest stack left (esp %08X) to call it in place\n",
+                g_cur_import, g_esp);
+        in_place_call = 0;
+    }
     if (in_place_call) g_esp -= IN_PLACE_ROOM;
     mach_leave();
     SetLastError(guest_error);
