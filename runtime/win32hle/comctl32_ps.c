@@ -17,6 +17,10 @@
 
 #define PSP_DLGINDIRECT  0x0001u
 #define PSP_USETITLE     0x0008u
+#define PSP_USECALLBACK  0x0080u
+
+#define PSPCB_RELEASE    1u
+#define PSPCB_CREATE     2u
 
 #define PSH_PROPSHEETPAGE 0x0008u
 #define PSH_NOAPPLYNOW    0x0080u
@@ -62,9 +66,9 @@
 #define MAX_PSP 64
 #define PSP_BASE 0x50530000u                                 /* 'PS' */
 typedef struct {
-    int      used;
+    int      used, cb_released;
     uint32_t psp_va;                                         /* guest-heap copy of PROPSHEETPAGEA */
-    uint32_t dwFlags, hInstance, pszTemplate, pszTitle, pfnDlgProc, lParam;
+    uint32_t dwFlags, hInstance, pszTemplate, pszTitle, pfnDlgProc, lParam, pfnCallback;
     char     title[128];
 } psp_t;
 static psp_t g_psp[MAX_PSP];
@@ -122,6 +126,7 @@ static uint32_t store_psp(uint32_t lppsp) {
         p->pszTitle    = MEM32(lppsp + 20);
         p->pfnDlgProc  = MEM32(lppsp + 24);
         p->lParam      = MEM32(lppsp + 28);
+        p->pfnCallback = (sz >= 36) ? MEM32(lppsp + 32) : 0; /* PROPSHEETPAGEA.pfnCallback at +0x20 */
         if ((p->dwFlags & PSP_USETITLE) && p->pszTitle) {
             if (p->pszTitle < 0x10000u)
                 hle_load_string(p->hInstance, p->pszTitle, p->title, sizeof p->title);
@@ -138,10 +143,19 @@ static uint32_t store_psp(uint32_t lppsp) {
     return 0;
 }
 
+static void release_psp(psp_t *p) {
+    if (!p || !p->used) return;
+    if (!p->cb_released && (p->dwFlags & PSP_USECALLBACK) && p->pfnCallback && p->psp_va) {
+        p->cb_released = 1;
+        hle_call_guest(p->pfnCallback, 3, (uint32_t[]){ 0u, PSPCB_RELEASE, p->psp_va });
+    }
+    if (p->psp_va) { hle_free(hle_ptr(p->psp_va)); p->psp_va = 0; }
+    p->used = 0;
+}
+
 static void ps_CreatePropertySheetPageA(void) { RET(store_psp(A32(0)), 1); }
 static void ps_DestroyPropertySheetPage(void) {
-    psp_t *p = PSP(A32(0));
-    if (p) { if (p->psp_va) hle_free(hle_ptr(p->psp_va)); p->used = 0; }
+    release_psp(PSP(A32(0)));
     RET(1, 1);
 }
 
@@ -186,8 +200,19 @@ static uint32_t sheet_ensure_page(sheet_t *s, int idx) {
     if (idx < 0 || idx >= s->npages) return 0;
     if (s->page_hwnd[idx] && hle_is_window(s->page_hwnd[idx])) return s->page_hwnd[idx];
     psp_t *p = PSP(s->hpsp[idx]);
+    if (!p) return 0;
+    /* Win32 / MFC CPropertyPage::PropPageCallback: PSPCB_CREATE installs WH_CBT
+     * (AfxHookWindowCreate) and may update pResource/pfnDlgProc inside p->psp_va. */
+    if ((p->dwFlags & PSP_USECALLBACK) && p->pfnCallback && p->psp_va) {
+        if (!hle_call_guest(p->pfnCallback, 3, (uint32_t[]){ 0u, PSPCB_CREATE, p->psp_va }))
+            return 0;
+        p->dwFlags     = MEM32(p->psp_va + 4);
+        p->hInstance   = MEM32(p->psp_va + 8);
+        p->pszTemplate = MEM32(p->psp_va + 12);
+        p->pfnDlgProc  = MEM32(p->psp_va + 24);
+    }
     uint32_t tmpl = tmpl_for_page(p);
-    if (!p || !tmpl) return 0;
+    if (!tmpl) return 0;
     uint32_t ph = hle_ui_create_dialog_tmpl(p->hInstance, tmpl, s->hwnd, p->pfnDlgProc, p->psp_va, 0);
     if (ph) {
         /* PropertySheet pages are child dialogs positioned inside the tab frame;
@@ -307,7 +332,12 @@ static void sheet_wndproc(void) {
     if (!s) RET(0, 4);
     switch (m) {
     case WM_PAINT:
-        sheet_paint_tabs(s);
+        /* Only write directly to the window surface inside ui_paint's compositor pass
+         * (after backdrop_save()), or when ui_paint is disabled; never pollute g_bd! */
+        if (!hle_ui_paint_enabled() || hle_ui_in_paint_pass())
+            sheet_paint_tabs(s);
+        else
+            hle_ui_paint_invalidate();
         RET(0, 4);
     case WM_LBUTTONDOWN: {
         int cx = (int16_t)(l & 0xFFFF), cy = (int16_t)(l >> 16);
@@ -345,9 +375,12 @@ static void sheet_wndproc(void) {
     case WM_DESTROY:
         for (int i = 0; i < s->npages; i++) {
             if (s->owns_hpsp[i]) {
-                psp_t *p = PSP(s->hpsp[i]);
-                if (p) { if (p->psp_va) hle_free(hle_ptr(p->psp_va)); p->used = 0; }
+                release_psp(PSP(s->hpsp[i]));
                 s->owns_hpsp[i] = 0;
+            } else {
+                /* Even for HPROPSHEETPAGE handles passed in, Win32 PropertySheet
+                 * destroys each page handle and fires PSPCB_RELEASE on exit. */
+                release_psp(PSP(s->hpsp[i]));
             }
         }
         s->used = 0;
@@ -506,12 +539,11 @@ static void ps_PropertySheetA(void) {                    /* (lppsh) */
     uint32_t res = hle_ui_run_modal(hwnd);
     int applied = s->applied;
     for (int i = 0; i < s->npages; i++) {
-        if (s->owns_hpsp[i]) {
-            psp_t *p = PSP(s->hpsp[i]);
-            if (p) { if (p->psp_va) hle_free(hle_ptr(p->psp_va)); p->used = 0; }
-        }
+        release_psp(PSP(s->hpsp[i]));
+        s->owns_hpsp[i] = 0;
     }
     s->used = 0;
+    if (hle_ui_paint_enabled()) { hle_ui_paint_invalidate(); hle_ui_paint_flush(); }
     RET(res ? res : (applied ? 1u : 0u), 1);
 }
 

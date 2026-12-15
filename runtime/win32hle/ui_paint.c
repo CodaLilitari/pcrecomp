@@ -834,6 +834,7 @@ static void backdrop_restore(void) {
 /* ---- public win32hle.h API ---- */
 void hle_ui_paint_enable(int on) { g_enabled = on != 0; if (g_enabled) g_dirty = 1; }
 int  hle_ui_paint_enabled(void)  { return g_enabled; }
+int  hle_ui_in_paint_pass(void)  { return g_in_flush; }
 void hle_ui_paint_invalidate(void) { g_dirty = 1; }
 void hle_ui_paint_menu_bar_visible(int on) { g_menu_bar_vis = on; g_dirty = 1; }
 int  hle_ui_paint_menu_bar_height(void) { return menu_bar_shown(NULL, NULL) ? MENUBAR_H : 0; }

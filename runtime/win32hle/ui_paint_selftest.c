@@ -19,6 +19,7 @@
 #define PS0PROC_VA    0x00401300u
 #define PS1PROC_VA    0x00401400u
 #define SUBSTAT_VA    0x00401500u
+#define PSPCB_VA      0x00401600u
 
 #define WS_CHILD      0x40000000u
 #define WS_VISIBLE    0x10000000u
@@ -79,6 +80,7 @@ static int      g_ps1_init, g_ps1_setact, g_ps1_apply;
 static int      g_dlg_closed;
 static int      g_substat_paints;
 static uint32_t g_mdi_act_prev, g_mdi_act_cur;
+static int      g_pspcb_create, g_pspcb_release, g_pspcb_before_init;
 
 static void guest_call(void) {
     GUEST_PROLOGUE(ENTRY_VA);
@@ -179,6 +181,22 @@ static void substat_wndproc(void) {
     esp += 4 + 16;
 }
 
+static void psp_callback(void) {
+    GUEST_PROLOGUE(PSPCB_VA);
+    uint32_t umsg = MEM32(esp + 8);
+    if (umsg == 2u /* PSPCB_CREATE */) {
+        g_pspcb_create++;
+        if (g_ps0_init == 0) g_pspcb_before_init = 1;
+        eax = 1;
+    } else if (umsg == 1u /* PSPCB_RELEASE */) {
+        g_pspcb_release++;
+        eax = 1;
+    } else {
+        eax = 1;
+    }
+    esp += 4 + 12;
+}
+
 const recomp_dispatch_entry_t recomp_dispatch_table[] = {
     { ENTRY_VA,    guest_call },
     { MAINPROC_VA, main_wndproc },
@@ -186,8 +204,9 @@ const recomp_dispatch_entry_t recomp_dispatch_table[] = {
     { PS0PROC_VA,  ps0_dlgproc },
     { PS1PROC_VA,  ps1_dlgproc },
     { SUBSTAT_VA,  substat_wndproc },
+    { PSPCB_VA,    psp_callback },
 };
-const uint32_t recomp_dispatch_count = 6;
+const uint32_t recomp_dispatch_count = 7;
 
 static uint32_t call(uint32_t fn, int n, const uint32_t *a) {
     for (int i = 0; i < n; i++) g_args[i] = a[i];
@@ -487,11 +506,15 @@ int main(void) {
     hle_set_pump_hook(NULL);
     ok("TrackPopupMenu(TPM_RETURNCMD) returned item 101", picked == 101u);
 
-    /* 6. COMCTL32 PropertySheetA (modeless 2-tab test: init, tab click, PSM_*, OK apply) */
+    /* 6. COMCTL32 PropertySheetA (modeless 2-tab test: PSPCB_CREATE/RELEASE, tab click, PSM_*, OK apply, clean backdrop) */
+    fill_bg(0x00113355u);
+    hle_ui_paint_invalidate();
+    hle_ui_paint_flush();
     uint32_t tmpl0 = make_dlg_tmpl(180, 100, "Game");
     uint32_t tmpl1 = make_dlg_tmpl(180, 100, "Graphics");
     uint32_t psp0 = hle_va(hle_alloc(40)), psp1 = hle_va(hle_alloc(40));
-    MEM32(psp0) = 40; MEM32(psp0 + 4) = 1u /* PSP_DLGINDIRECT */; MEM32(psp0 + 12) = tmpl0; MEM32(psp0 + 24) = PS0PROC_VA;
+    MEM32(psp0) = 40; MEM32(psp0 + 4) = 1u | 0x80u /* PSP_DLGINDIRECT | PSP_USECALLBACK */;
+    MEM32(psp0 + 12) = tmpl0; MEM32(psp0 + 24) = PS0PROC_VA; MEM32(psp0 + 32) = PSPCB_VA;
     MEM32(psp1) = 40; MEM32(psp1 + 4) = 1u /* PSP_DLGINDIRECT */; MEM32(psp1 + 12) = tmpl1; MEM32(psp1 + 24) = PS1PROC_VA;
     uint32_t hp0 = call(VA_CreatePropertySheetPageA, 1, (uint32_t[]){ psp0 });
     uint32_t hp1 = call(VA_CreatePropertySheetPageA, 1, (uint32_t[]){ psp1 });
@@ -502,7 +525,11 @@ int main(void) {
     MEM32(psh + 8) = main_hwnd; MEM32(psh + 20) = hle_guest_strdup("Settings");
     MEM32(psh + 24) = 2; MEM32(psh + 28) = 0; MEM32(psh + 32) = parr;
     uint32_t sheet = call(VA_PropertySheetA, 1, (uint32_t[]){ psh });
+    ok("PropertySheetA fired PSPCB_CREATE before WM_INITDIALOG", g_pspcb_create == 1 && g_pspcb_before_init == 1);
     ok("PropertySheetA created sheet & activated page 0", sheet != 0 && g_ps0_init == 1 && g_ps0_setact == 1);
+    /* Out-of-band WM_PAINT before flush must NOT pollute saved backdrop */
+    call(VA_SendMessageA, 4, (uint32_t[]){ sheet, 0x000Fu /* WM_PAINT */, 0, 0 });
+    hle_ui_paint_flush();
     uint32_t cur0 = call(VA_SendMessageA, 4, (uint32_t[]){ sheet, 0x0476u /* PSM_GETCURRENTPAGEHWND */, 0, 0 });
     ok("PSM_GETCURRENTPAGEHWND returns valid page 0 HWND", cur0 != 0 && hle_is_window(cur0));
     call(VA_SendMessageA, 4, (uint32_t[]){ sheet, 0x0465u /* PSM_SETCURSEL */, 1, 0 });
@@ -512,6 +539,13 @@ int main(void) {
     call(VA_SendMessageA, 4, (uint32_t[]){ sheet, WM_COMMAND, 1u /* IDOK */, 0 });
     ok("PropertySheet OK sent PSN_APPLY to both pages", g_ps0_apply == 1 && g_ps1_apply == 1);
     call(VA_DestroyWindow, 1, (uint32_t[]){ sheet });
+    hle_ui_paint_flush();
+    ok("PropertySheet destroy fired PSPCB_RELEASE", g_pspcb_release == 1);
+    int orphan_px = 0;
+    for (int y = 40; y < H - 10; y++)
+        for (int x = 10; x < W - 10; x++)
+            if ((g_fb[y * W + x] & 0xFFFFFFu) != 0x00113355u) orphan_px++;
+    ok("closing PropertySheet left zero orphaned tab/frame pixels on backdrop", orphan_px == 0);
 
     /* 7. Regression tests for live shakeout Defects #1-#6 */
     /* Defect #1: WM_MDIACTIVATE forwarding + WM_MDISETMENU & WM_MDIREFRESHMENU */

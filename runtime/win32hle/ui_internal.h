@@ -67,6 +67,7 @@ uint32_t hle_ui_get_msgresult(uint32_t dlg);
 void     hle_ui_set_msgresult(uint32_t dlg, uint32_t v);
 uint32_t hle_ui_load_bitmap_res(uint32_t hinst, uint32_t id);
 int      hle_ui_static_paint_dispatch(uint32_t hwnd);    /* 1 if subclass handled WM_PAINT, 0 if fell through to hle.Static */
+int      hle_ui_in_paint_pass(void);                     /* ui_paint.c: 1 inside hle_ui_paint_flush() compositor pass */
 int      hle_smack_active(void);                         /* smack.c: 1 while any Smacker movie handle is open */
 
 #endif /* WIN32HLE_UI_INTERNAL_H */
