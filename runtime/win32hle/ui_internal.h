@@ -69,5 +69,7 @@ uint32_t hle_ui_load_bitmap_res(uint32_t hinst, uint32_t id);
 int      hle_ui_static_paint_dispatch(uint32_t hwnd);    /* 1 if subclass handled WM_PAINT, 0 if fell through to hle.Static */
 int      hle_ui_in_paint_pass(void);                     /* ui_paint.c: 1 inside hle_ui_paint_flush() compositor pass */
 int      hle_smack_active(void);                         /* smack.c: 1 while any Smacker movie handle is open */
+extern int (*hle_ui_ps_ctrl_tab_hook)(uint32_t dlg, int prev); /* comctl32_ps.c: Ctrl+Tab page cycle */
+void     hle_ui_set_focus_first_tab(uint32_t dlg);       /* user32.c: focus first visible enabled WS_TABSTOP child (or dlg) */
 
 #endif /* WIN32HLE_UI_INTERNAL_H */

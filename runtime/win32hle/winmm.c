@@ -466,7 +466,7 @@ static void m_badhandle3(void)  { RET(MMSYSERR_INVALHANDLE, 3); }     /* (h, str
 #define MCIERR_INVALID_DEVICE_ID    257u
 #define MCIERR_UNSUPPORTED_FUNCTION 274u
 #define MCIERR_OUTOFRANGE           282u
-#define MCIERR_HARDWARE             289u
+#define MCIERR_HARDWARE             262u                 /* MCIERR_BASE + 6 */
 
 #define MM_MCINOTIFY                0x03B9u
 #define MCI_NOTIFY_SUCCESSFUL       1u

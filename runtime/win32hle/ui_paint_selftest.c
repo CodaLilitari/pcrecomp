@@ -68,7 +68,7 @@ static uint32_t VA_CreateMenu, VA_CreatePopupMenu, VA_AppendMenuA, VA_SetMenu, V
 static uint32_t VA_CreatePropertySheetPageA, VA_PropertySheetA;
 static uint32_t VA_DefWindowProcA, VA_GetStockObject, VA_SelectObject, VA_CreateBitmap;
 static uint32_t VA_SetWindowLongA, VA_ShowWindow, VA_GetMenu, VA_SetTextColor;
-static uint32_t VA_BeginPaint, VA_EndPaint;
+static uint32_t VA_BeginPaint, VA_EndPaint, VA_IsDialogMessageA, VA_SetFocus, VA_GetFocus;
 
 /* Observed guest events */
 static int      g_od_calls;
@@ -76,8 +76,9 @@ static uint32_t g_od_last_hdc;
 static int      g_initmenupopup_cnt;
 static uint32_t g_last_cmd;
 static int      g_ps0_init, g_ps0_setact, g_ps0_killact, g_ps0_apply;
-static int      g_ps1_init, g_ps1_setact, g_ps1_apply;
+static int      g_ps1_init, g_ps1_setact, g_ps1_killact, g_ps1_apply;
 static int      g_dlg_closed;
+static uint32_t g_dlg_last_btn_cmd;
 static int      g_substat_paints;
 static uint32_t g_mdi_act_prev, g_mdi_act_cur;
 static int      g_pspcb_create, g_pspcb_release, g_pspcb_before_init;
@@ -119,6 +120,9 @@ static void dlg_wndproc(void) {
     } else if (msg == WM_COMMAND && (wp & 0xFFFFu) == 2u) {
         g_dlg_closed = 1;
         eax = 1;
+    } else if (msg == WM_COMMAND && ((wp >> 16) & 0xFFFFu) == 0u) {
+        g_dlg_last_btn_cmd = wp & 0xFFFFu;
+        eax = 1;
     } else {
         eax = 0;
     }
@@ -146,6 +150,7 @@ static void ps1_dlgproc(void) {
     else if (msg == WM_NOTIFY && lp) {
         uint32_t code = MEM32(lp + 8);
         if (code == PSN_SETACTIVE) g_ps1_setact++;
+        else if (code == PSN_KILLACTIVE) g_ps1_killact++;
         else if (code == PSN_APPLY) g_ps1_apply++;
         eax = 1;
     } else eax = 0;
@@ -312,6 +317,9 @@ int main(void) {
     VA_SetTextColor             = hle_resolve("SetTextColor");
     VA_BeginPaint               = hle_resolve("BeginPaint");
     VA_EndPaint                 = hle_resolve("EndPaint");
+    VA_IsDialogMessageA         = hle_resolve("IsDialogMessageA");
+    VA_SetFocus                 = hle_resolve("SetFocus");
+    VA_GetFocus                 = hle_resolve("GetFocus");
     ok("all required shims resolve", VA_DrawTextA && VA_ExtTextOutA && VA_PropertySheetA && VA_TrackPopupMenu);
 
     /* 1. Scoped window DC origin & clip + ExtTextOutA(ETO_OPAQUE) + DrawTextA */
@@ -483,21 +491,44 @@ int main(void) {
        (g_fb[150 * W + 200] & 0xFFFFFFu) == 0x00226688u &&
        (g_fb[45 * W + 150] & 0xFFFFFFu) == 0x00226688u);
 
-    /* 4. Menu Bar click + WM_INITMENUPOPUP + WM_COMMAND */
+    /* 4. Menu Bar non-overlap (dedicated top 20px band) + click + WM_INITMENUPOPUP + WM_COMMAND */
+    {
+        /* Verify client surface rows 0..19 are untouched (teal 0x00226688) and
+         * hle_ui_present_frame returns W x (H + 20) with Win95 bar on top. */
+        int top_intact = 1;
+        for (int y = 0; y < 20 && top_intact; y++)
+            for (int x = 0; x < W; x++)
+                if ((g_fb[y * W + x] & 0xFFFFFFu) != 0x00226688u) { top_intact = 0; break; }
+        ok("Menu Bar does NOT overwrite top 20px of client surface", top_intact);
+        const uint8_t *ppx = NULL; int pw = 0, ph = 0, ppitch = 0, pbpp = 0; unsigned pseq = 0;
+        int got = hle_ui_present_frame(&ppx, &pw, &ph, &ppitch, &pbpp, &pseq);
+        const uint32_t *p32 = (const uint32_t *)ppx;
+        ok("hle_ui_present_frame prepends 20px bar above client picture",
+           got && pw == W && ph == H + 20 && ppx &&
+           (p32[10 * W + (W - 10)] & 0xFFFFFFu) == 0x00C0C0C0u &&
+           (p32[20 * W + 10] & 0xFFFFFFu) == 0x00226688u);
+    }
     g_last_cmd = 0; g_initmenupopup_cnt = 0;
     mach_enter();
-    hle_input_mouse(WM_LBUTTONDOWN, 20, 10);             /* "&Game" on bar */
-    hle_input_mouse(WM_LBUTTONUP,   20, 10);
+    hle_input_mouse(WM_LBUTTONDOWN, 20, -10);            /* "&Game" on dedicated top bar (sy in [-20, 0)) */
+    hle_input_mouse(WM_LBUTTONUP,   20, -10);
     mach_leave();
     hle_ui_paint_flush();
     ok("clicking Menu Bar fired WM_INITMENUPOPUP", g_initmenupopup_cnt >= 1);
     mach_enter();
-    hle_input_mouse(WM_MOUSEMOVE,   30, 30);             /* "&New Game\tF2" */
-    hle_input_mouse(WM_LBUTTONDOWN, 30, 30);
-    hle_input_mouse(WM_LBUTTONUP,   30, 30);
+    hle_input_mouse(WM_MOUSEMOVE,   30, 10);             /* "&New Game\tF2" (client y=0..20, flush under bar) */
+    hle_input_mouse(WM_LBUTTONDOWN, 30, 10);
+    hle_input_mouse(WM_LBUTTONUP,   30, 10);
     mach_leave();
     drain_msgs();
     ok("clicking Menu Bar item posted WM_COMMAND 101", g_last_cmd == 101u);
+    {
+        int restored = 1;
+        for (int y = 0; y < 20 && restored; y++)
+            for (int x = 0; x < 200; x++)
+                if ((g_fb[y * W + x] & 0xFFFFFFu) != 0x00226688u) { restored = 0; break; }
+        ok("closing Menu Bar dropdown restored client top 20px cleanly", restored);
+    }
 
     /* 5. TrackPopupMenu with TPM_RETURNCMD */
     hle_set_pump_hook(tpm_pump);
@@ -535,6 +566,27 @@ int main(void) {
     call(VA_SendMessageA, 4, (uint32_t[]){ sheet, 0x0465u /* PSM_SETCURSEL */, 1, 0 });
     ok("PSM_SETCURSEL 1 sent PSN_KILLACTIVE(0) and PSN_SETACTIVE(1)",
        g_ps0_killact == 1 && g_ps1_init == 1 && g_ps1_setact == 1);
+    /* Ctrl+Tab wraps page 1 -> page 0, and Ctrl+Shift+Tab wraps page 0 -> page 1 */
+    {
+        uint32_t kmsg = hle_va(hle_alloc(28));
+        memset(hle_ptr(kmsg), 0, 28);
+        MEM32(kmsg + 0) = sheet;
+        MEM32(kmsg + 4) = WM_KEYDOWN;
+        MEM32(kmsg + 8) = 0x09u; /* VK_TAB */
+        hle_input_key_state(0x11u /* VK_CONTROL */, 1);
+        hle_input_key_state(0x10u /* VK_SHIFT */, 0);
+        uint32_t handled1 = call(VA_IsDialogMessageA, 2, (uint32_t[]){ sheet, kmsg });
+        uint32_t p_after_ctab = call(VA_SendMessageA, 4, (uint32_t[]){ sheet, 0x0476u, 0, 0 });
+        ok("PropertySheet Ctrl+Tab wrapped page 1 -> page 0 with PSN_KILLACTIVE/SETACTIVE",
+           handled1 == 1 && p_after_ctab == cur0 && g_ps1_killact == 1 && g_ps0_setact == 2);
+        hle_input_key_state(0x10u /* VK_SHIFT */, 1);
+        uint32_t handled2 = call(VA_IsDialogMessageA, 2, (uint32_t[]){ sheet, kmsg });
+        uint32_t p_after_cstab = call(VA_SendMessageA, 4, (uint32_t[]){ sheet, 0x0476u, 0, 0 });
+        hle_input_key_state(0x10u /* VK_SHIFT */, 0);
+        hle_input_key_state(0x11u /* VK_CONTROL */, 0);
+        ok("PropertySheet Ctrl+Shift+Tab wrapped page 0 -> page 1 with PSN_KILLACTIVE/SETACTIVE",
+           handled2 == 1 && p_after_cstab != cur0 && g_ps0_killact == 2 && g_ps1_setact == 2);
+    }
     call(VA_SendMessageA, 4, (uint32_t[]){ sheet, 0x0468u /* PSM_CHANGED */, cur0, 0 });
     call(VA_SendMessageA, 4, (uint32_t[]){ sheet, WM_COMMAND, 1u /* IDOK */, 0 });
     ok("PropertySheet OK sent PSN_APPLY to both pages", g_ps0_apply == 1 && g_ps1_apply == 1);
@@ -633,11 +685,82 @@ int main(void) {
     call(VA_DeleteObject, 1, (uint32_t[]){ bmp8 });
     hle_gdi_window_dc_release(wdc);
 
-    /* Defect #5: Menu Bar hidden when main frame is hidden */
+    /* Defect #5: Menu Bar hidden when main frame is hidden (and present_frame is full-bleed W x H) */
     call(VA_ShowWindow, 2, (uint32_t[]){ main_hwnd, 0 /* SW_HIDE */ });
-    ok("Menu Bar height is 0 when main frame is hidden", hle_ui_paint_menu_bar_height() == 0);
+    {
+        const uint8_t *ppx = NULL; int pw = 0, ph = 0, ppitch = 0, pbpp = 0;
+        hle_ui_present_frame(&ppx, &pw, &ph, &ppitch, &pbpp, NULL);
+        ok("Menu Bar height is 0 and present_frame is W x H when main frame is hidden",
+           hle_ui_paint_menu_bar_height() == 0 && pw == W && ph == H);
+    }
     call(VA_ShowWindow, 2, (uint32_t[]){ main_hwnd, 5 /* SW_SHOW */ });
     ok("Menu Bar height is 20 when main frame is visible", hle_ui_paint_menu_bar_height() == 20);
+
+    /* Dialog radio-button arrow keys (VK_UP/VK_LEFT/VK_DOWN/VK_RIGHT) scoped to WS_GROUP */
+    {
+        uint32_t rdlg = call(VA_CreateWindowExA, 12, (uint32_t[]){
+            0, hle_guest_strdup("#32770"), hle_guest_strdup("RadioTest"),
+            WS_POPUP | WS_VISIBLE | WS_CAPTION, 100, 100, 260, 160, main_hwnd, 0, 0, 0 });
+        call(VA_SetWindowLongA, 3, (uint32_t[]){ rdlg, 4u /* DWL_DLGPROC */, DLGPROC_VA });
+        uint32_t r1 = call(VA_CreateWindowExA, 12, (uint32_t[]){
+            0, hle_guest_strdup("Button"), hle_guest_strdup("CD"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x00020000u /* WS_GROUP */ | 9u /* BS_AUTORADIOBUTTON */,
+            10, 10, 100, 18, rdlg, 801, 0, 0 });
+        uint32_t r2 = call(VA_CreateWindowExA, 12, (uint32_t[]){
+            0, hle_guest_strdup("Button"), hle_guest_strdup("Synth"),
+            WS_CHILD | WS_VISIBLE | 9u,
+            10, 32, 100, 18, rdlg, 802, 0, 0 });
+        uint32_t r3 = call(VA_CreateWindowExA, 12, (uint32_t[]){
+            0, hle_guest_strdup("Button"), hle_guest_strdup("Off"),
+            WS_CHILD | WS_VISIBLE | 9u,
+            10, 54, 100, 18, rdlg, 803, 0, 0 });
+        /* Second independent WS_GROUP radio pair */
+        uint32_t g2a = call(VA_CreateWindowExA, 12, (uint32_t[]){
+            0, hle_guest_strdup("Button"), hle_guest_strdup("Host"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x00020000u /* WS_GROUP */ | 9u,
+            130, 10, 100, 18, rdlg, 811, 0, 0 });
+        uint32_t g2b = call(VA_CreateWindowExA, 12, (uint32_t[]){
+            0, hle_guest_strdup("Button"), hle_guest_strdup("Join"),
+            WS_CHILD | WS_VISIBLE | 9u,
+            130, 32, 100, 18, rdlg, 812, 0, 0 });
+        call(VA_SendMessageA, 4, (uint32_t[]){ r1, 0xF1u, 1, 0 });
+        call(VA_SendMessageA, 4, (uint32_t[]){ g2a, 0xF1u, 1, 0 });
+        call(VA_SetFocus, 1, (uint32_t[]){ r1 });
+        uint32_t kmsg = hle_va(hle_alloc(28));
+        memset(hle_ptr(kmsg), 0, 28);
+        MEM32(kmsg + 0) = r1; MEM32(kmsg + 4) = WM_KEYDOWN; MEM32(kmsg + 8) = 0x28u; /* VK_DOWN */
+        g_dlg_last_btn_cmd = 0;
+        call(VA_IsDialogMessageA, 2, (uint32_t[]){ rdlg, kmsg });
+        ok("Radio VK_DOWN moved focus/check r1->r2, fired BN_CLICKED, kept group2 intact",
+           call(VA_GetFocus, 0, NULL) == r2 &&
+           call(VA_SendMessageA, 4, (uint32_t[]){ r1, 0xF0u, 0, 0 }) == 0 &&
+           call(VA_SendMessageA, 4, (uint32_t[]){ r2, 0xF0u, 0, 0 }) == 1 &&
+           call(VA_SendMessageA, 4, (uint32_t[]){ g2a, 0xF0u, 0, 0 }) == 1 &&
+           g_dlg_last_btn_cmd == 802u);
+        /* VK_RIGHT r2 -> r3, then VK_DOWN wraps r3 -> r1 */
+        MEM32(kmsg + 0) = r2; MEM32(kmsg + 8) = 0x27u; /* VK_RIGHT */
+        call(VA_IsDialogMessageA, 2, (uint32_t[]){ rdlg, kmsg });
+        ok("Radio VK_RIGHT moved focus/check r2->r3",
+           call(VA_GetFocus, 0, NULL) == r3 && call(VA_SendMessageA, 4, (uint32_t[]){ r3, 0xF0u, 0, 0 }) == 1 &&
+           g_dlg_last_btn_cmd == 803u);
+        MEM32(kmsg + 0) = r3; MEM32(kmsg + 8) = 0x28u; /* VK_DOWN wraps to r1 */
+        call(VA_IsDialogMessageA, 2, (uint32_t[]){ rdlg, kmsg });
+        ok("Radio VK_DOWN wrapped r3->r1 within WS_GROUP",
+           call(VA_GetFocus, 0, NULL) == r1 && call(VA_SendMessageA, 4, (uint32_t[]){ r1, 0xF0u, 0, 0 }) == 1 &&
+           call(VA_SendMessageA, 4, (uint32_t[]){ r3, 0xF0u, 0, 0 }) == 0 && g_dlg_last_btn_cmd == 801u);
+        /* VK_UP wraps r1 -> r3, then VK_LEFT r3 -> r2 */
+        MEM32(kmsg + 0) = r1; MEM32(kmsg + 8) = 0x26u; /* VK_UP wraps to r3 */
+        call(VA_IsDialogMessageA, 2, (uint32_t[]){ rdlg, kmsg });
+        ok("Radio VK_UP wrapped r1->r3 within WS_GROUP",
+           call(VA_GetFocus, 0, NULL) == r3 && call(VA_SendMessageA, 4, (uint32_t[]){ r3, 0xF0u, 0, 0 }) == 1);
+        MEM32(kmsg + 0) = r3; MEM32(kmsg + 8) = 0x25u; /* VK_LEFT -> r2 */
+        call(VA_IsDialogMessageA, 2, (uint32_t[]){ rdlg, kmsg });
+        ok("Radio VK_LEFT moved r3->r2 and left group2 untouched",
+           call(VA_GetFocus, 0, NULL) == r2 && call(VA_SendMessageA, 4, (uint32_t[]){ r2, 0xF0u, 0, 0 }) == 1 &&
+           call(VA_SendMessageA, 4, (uint32_t[]){ g2a, 0xF0u, 0, 0 }) == 1 &&
+           call(VA_SendMessageA, 4, (uint32_t[]){ g2b, 0xF0u, 0, 0 }) == 0);
+        call(VA_DestroyWindow, 1, (uint32_t[]){ rdlg });
+    }
 
     /* Defect #6: '\\t' expands to spaces (no tofu box pixels in trailing tab area) */
     uint32_t tdc = hle_gdi_window_dc_for(40, 300, 180, 22);

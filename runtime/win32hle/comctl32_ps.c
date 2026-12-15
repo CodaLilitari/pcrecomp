@@ -239,9 +239,29 @@ static int sheet_select_page(sheet_t *s, int idx) {
         hle_ui_set_visible(nh, 1);
         hle_ui_set_msgresult(nh, 0);
         hle_ui_send_notify(nh, s->hwnd, 0, PSN_SETACTIVE);
+        uint32_t foc = hle_focus_window();
+        int on_new = 0;
+        for (uint32_t fh = foc; fh; fh = hle_window_parent(fh))
+            if (fh == nh) { on_new = 1; break; }
+        if (!on_new) hle_ui_set_focus_first_tab(nh);
     }
     hle_ui_paint_invalidate();
     return 1;
+}
+
+static int sheet_cycle_page(sheet_t *s, int prev) {
+    if (!s || s->npages <= 1) return 0;
+    int next = (s->cur + (prev ? -1 : 1) + s->npages) % s->npages;
+    sheet_select_page(s, next);
+    return 1;
+}
+
+static int ps_ctrl_tab(uint32_t dlg, int prev) {
+    for (uint32_t h = dlg; h; h = hle_window_parent(h)) {
+        sheet_t *s = sheet_of(h);
+        if (s) return sheet_cycle_page(s, prev);
+    }
+    return 0;
 }
 
 static int sheet_apply_all(sheet_t *s) {
@@ -350,6 +370,20 @@ static void sheet_wndproc(void) {
             }
         }
         RET(0, 4);
+    }
+    case 0x0100u /* WM_KEYDOWN */:
+        if ((hle_input_vk(0x11u /* VK_CONTROL */) & 0x80u) &&
+            (w == 0x09u /* VK_TAB */ || w == 0x21u /* VK_PRIOR */ || w == 0x22u /* VK_NEXT */)) {
+            int prev = (w == 0x21u) || (w == 0x09u && (hle_input_vk(0x10u /* VK_SHIFT */) & 0x80u) != 0);
+            sheet_cycle_page(s, prev);
+            RET(0, 4);
+        }
+        RET(0, 4);
+    case 0x0475u /* PSM_ISDIALOGMESSAGE */: {
+        uint32_t fn = hle_resolve("IsDialogMessageA");
+        uint32_t r = (fn && l) ? hle_call_guest(fn, 2, (uint32_t[]){ h, l }) : 0u;
+        hle_ui_set_msgresult(h, r);
+        RET(r, 4);
     }
     case WM_COMMAND: {
         uint32_t id = w & 0xFFFFu;
@@ -484,7 +518,7 @@ static void ps_PropertySheetA(void) {                    /* (lppsh) */
     int scr_w = 640, scr_h = 480;
     hle_ui_screen_size(&scr_w, &scr_h);
     int sx = (scr_w - sw_px) / 2, sy = (scr_h - sh_px) / 2;
-    int min_y = hle_ui_paint_menu_bar_height() + 24;
+    int min_y = 24;
     if (sx < 4) sx = 4;
     if (sy < min_y) sy = min_y;
 
@@ -504,6 +538,7 @@ static void ps_PropertySheetA(void) {                    /* (lppsh) */
         RET(0xFFFFFFFFu, 1);
     }
     s->hwnd = hwnd;
+    hle_ui_ps_ctrl_tab_hook = ps_ctrl_tab;
     hle_call_guest(fn_swl, 3, (uint32_t[]){ hwnd, 4u /* DWL_DLGPROC */, sheet_proc_va() });
     sheet_layout_tabs(s);
 
@@ -558,5 +593,6 @@ void hle_comctl32_ps_register(void) {
     static int done;
     if (done) return;
     done = 1;
+    hle_ui_ps_ctrl_tab_hook = ps_ctrl_tab;
     win32hle_register(win32hle_comctl32_ps);
 }

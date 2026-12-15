@@ -333,6 +333,7 @@ void     hle_ui_paint_invalidate(void);
 void     hle_ui_paint_flush(void);
 void     hle_ui_paint_menu_bar_visible(int on);       /* -1 auto (default), 0 hide, 1 show */
 int      hle_ui_paint_menu_bar_height(void);          /* 0 when hidden, bar height in px when shown */
+int      hle_ui_present_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, unsigned *seq); /* client frame, prepended with 20px menu bar when shown */
 int      hle_ui_paint_has_dialog(void);               /* 1 when a visible popup/dialog is up */
 int      hle_ui_paint_handle_mouse(uint32_t msg, int sx, int sy);   /* 1 if consumed */
 int      hle_ui_paint_handle_key(int down, uint32_t vk);            /* 1 if consumed */

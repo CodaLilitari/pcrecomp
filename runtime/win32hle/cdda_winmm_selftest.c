@@ -63,7 +63,7 @@ static uint32_t call(const char *name, int n, const uint32_t *a) {
 #define MCI_CDA_TRACK_AUDIO         0x400Bu
 #define MCI_CDA_TRACK_OTHER         0x400Cu
 
-#define MCIERR_HARDWARE             289u
+#define MCIERR_HARDWARE             262u
 #define MM_MCINOTIFY                0x03B9u
 #define MCI_NOTIFY_SUCCESSFUL       1u
 #define MCI_NOTIFY_ABORTED          4u

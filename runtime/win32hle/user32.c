@@ -770,17 +770,18 @@ void (*hle_input_hook)(void);                           /* the input state chang
  * (SetCursorPos, hle_input_cursor) does not, as on Windows. */
 static int g_raw_x, g_raw_y;
 void hle_input_mouse(uint32_t message, int sx, int sy) {
+    if (hle_ui_paint_enabled() && hle_ui_paint_handle_mouse(message, sx, sy)) {
+        hle_ui_paint_flush();
+        if (hle_input_hook) hle_input_hook();
+        return;
+    }
+    if (sy < 0) return;
     g_raw_x += sx - g_cursor_x, g_raw_y += sy - g_cursor_y;
     g_cursor_x = sx, g_cursor_y = sy;
     uint32_t vk = message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ? 1 : message == WM_RBUTTONDOWN || message == WM_RBUTTONUP ? 2
                 : message == WM_MBUTTONDOWN || message == WM_MBUTTONUP ? 4 : 0;
     int down = message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN;
     if (vk) g_keys[vk] = down ? (uint8_t)(0x80 | ((g_keys[vk] & 1) ^ 1)) : (uint8_t)(g_keys[vk] & 1);
-    if (hle_ui_paint_enabled() && hle_ui_paint_handle_mouse(message, sx, sy)) {
-        hle_ui_paint_flush();
-        if (hle_input_hook) hle_input_hook();
-        return;
-    }
     int cx, cy;
     uint32_t t;
     if (g_capture && W(g_capture)) {
@@ -1010,14 +1011,52 @@ static void button_select_changed(win_t *x) {
                   (x->style & WS_DISABLED ? 4u : 0u), 0, 0, x->w, x->h);
 }
 
+/* Collect direct children of x->parent in creation order and return the
+ * WS_GROUP slice [g0, g1) containing x, along with x's index at. */
+static int radio_group_range(win_t *x, win_t **list, int max_n, int *out_g0, int *out_g1, int *out_at) {
+    if (!x || !x->parent) return 0;
+    int n = 0;
+    for (int i = 0; i < MAX_WIN && n < max_n; i++)
+        if (g_win[i].used && g_win[i].parent == x->parent) list[n++] = &g_win[i];
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0 && list[j - 1]->seq > list[j]->seq; j--) {
+            win_t *t = list[j]; list[j] = list[j - 1]; list[j - 1] = t;
+        }
+    int at = -1;
+    for (int i = 0; i < n; i++) if (list[i] == x) { at = i; break; }
+    if (at < 0) return 0;
+    int g0 = at;
+    while (g0 > 0 && !(list[g0]->style & WS_GROUP)) g0--;
+    int g1 = at + 1;
+    while (g1 < n && !(list[g1]->style & WS_GROUP)) g1++;
+    *out_g0 = g0; *out_g1 = g1; *out_at = at;
+    return n;
+}
+static int is_radio_button(const win_t *s) {
+    return s && s->kind == K_BUTTON && ((s->style & 0xFu) == 9u || (s->style & 0xFu) == 4u);
+}
 static void radio_group_clear(win_t *x) {
-    win_t *p = W(x->parent);
-    if (!p) return;
-    for (int i = 0; i < MAX_WIN; i++) {
-        win_t *s = &g_win[i];
-        if (s->used && s->parent == p->hwnd && s != x && s->kind == K_BUTTON && ((s->style & 0xF) == 9 || (s->style & 0xF) == 4))
-            if (s->check) s->check = 0, invalidate(s, 0);
+    win_t *list[256];
+    int g0 = 0, g1 = 0, at = 0;
+    if (!radio_group_range(x, list, 256, &g0, &g1, &at)) return;
+    for (int i = g0; i < g1; i++) {
+        win_t *s = list[i];
+        if (s != x && is_radio_button(s) && s->check)
+            s->check = 0, invalidate(s, 0);
     }
+}
+static uint32_t next_group_radio(win_t *x, int prev) {
+    win_t *list[256];
+    int g0 = 0, g1 = 0, at = 0;
+    if (!radio_group_range(x, list, 256, &g0, &g1, &at)) return 0;
+    int span = g1 - g0;
+    if (span <= 0) return 0;
+    int rel = at - g0;
+    for (int k = 1; k <= span; k++) {
+        win_t *c = list[g0 + (rel + (prev ? -k : k) + 2 * span) % span];
+        if (is_radio_button(c) && visible(c) && !(c->style & WS_DISABLED)) return c->hwnd;
+    }
+    return 0;
 }
 static void button_click(win_t *x) {
     uint32_t bs = x->style & 0xF;
@@ -1629,7 +1668,7 @@ static uint32_t create_dialog(uint32_t hinst, uint32_t tmpl, uint32_t parent, ui
     }
     if (hle_ui_paint_enabled() && !(style & WS_CHILD)) {
         int title_h = (style & 0x00C00000u) == 0x00C00000u ? 20 : 0;
-        int min_y = hle_ui_paint_menu_bar_height() + title_h + 4;
+        int min_y = title_h + 4;
         if (px + pw + 4 > g_screen_w) px = g_screen_w - pw - 4;
         if (py + ph + 4 > g_screen_h) py = g_screen_h - ph - 4;
         if (px < 4) px = 4;
@@ -1757,14 +1796,25 @@ static void u_EndDialog(void) {
     RET(1, 2);
 }
 
-/* the next/previous tab stop among a dialog's controls */
+/* the next/previous tab stop among a dialog's controls (expanding visible child dialogs such as PropertySheet pages) */
+int (*hle_ui_ps_ctrl_tab_hook)(uint32_t dlg, int prev);
+static void collect_tab_children(uint32_t parent, win_t **list, int *n, int max_n) {
+    win_t *kids[256];
+    int nk = 0;
+    for (int i = 0; i < MAX_WIN && nk < 256; i++)
+        if (g_win[i].used && g_win[i].parent == parent) kids[nk++] = &g_win[i];
+    for (int i = 1; i < nk; i++)                          /* creation order */
+        for (int j = i; j > 0 && kids[j - 1]->seq > kids[j]->seq; j--) { win_t *t = kids[j]; kids[j] = kids[j - 1]; kids[j - 1] = t; }
+    for (int i = 0; i < nk && *n < max_n; i++) {
+        win_t *c = kids[i];
+        if (c->kind == K_DIALOG && (c->style & WS_VISIBLE)) collect_tab_children(c->hwnd, list, n, max_n);
+        else list[(*n)++] = c;
+    }
+}
 static uint32_t next_tab(uint32_t dlg, uint32_t from, int prev) {
     win_t *list[256];
     int n = 0, at = -1;
-    for (int i = 0; i < MAX_WIN && n < 256; i++)
-        if (g_win[i].used && g_win[i].parent == dlg) list[n++] = &g_win[i];
-    for (int i = 1; i < n; i++)                          /* creation order */
-        for (int j = i; j > 0 && list[j - 1]->seq > list[j]->seq; j--) { win_t *t = list[j]; list[j] = list[j - 1]; list[j - 1] = t; }
+    collect_tab_children(dlg, list, &n, 256);
     for (int i = 0; i < n; i++) if (list[i]->hwnd == from) at = i;
     for (int k = 1; k <= n; k++) {
         win_t *c = list[((at < 0 ? (prev ? 0 : -1) : at) + (prev ? -k : k) + 2 * n) % n];
@@ -1772,14 +1822,45 @@ static uint32_t next_tab(uint32_t dlg, uint32_t from, int prev) {
     }
     return from;
 }
+void hle_ui_set_focus_first_tab(uint32_t dlg) {
+    if (!W(dlg)) return;
+    uint32_t first = next_tab(dlg, 0, 0);
+    set_focus(first ? first : dlg);
+}
 static int is_dialog_message(uint32_t dlg, msg_t *m) {
     if (!W(dlg) || !(m->hwnd == dlg || is_descendant(m->hwnd, dlg))) return 0;
     if (m->message == WM_KEYDOWN) {
+        if ((g_keys[VK_CONTROL] & 0x80) && hle_ui_ps_ctrl_tab_hook &&
+            (m->wParam == VK_TAB || m->wParam == 0x21u /* VK_PRIOR */ || m->wParam == 0x22u /* VK_NEXT */)) {
+            int prev = (m->wParam == 0x21u) || (m->wParam == VK_TAB && (g_keys[VK_SHIFT] & 0x80) != 0);
+            if (hle_ui_ps_ctrl_tab_hook(dlg, prev)) return 1;
+        }
         uint32_t code = g_focus ? hle_send(g_focus, WM_GETDLGCODE, m->wParam, 0) : 0;
         if (m->wParam == VK_TAB && !(code & 0x4u /* WANTALLKEYS */) && !(code & 0x2u)) {
             uint32_t n = next_tab(dlg, g_focus, (g_keys[VK_SHIFT] & 0x80) != 0);
             if (n) set_focus(n);
             return 1;
+        }
+        if ((m->wParam == 0x25u /* VK_LEFT */ || m->wParam == 0x26u /* VK_UP */ ||
+             m->wParam == 0x27u /* VK_RIGHT */ || m->wParam == 0x28u /* VK_DOWN */) &&
+            !(code & 0x4u /* WANTALLKEYS */) && !(code & 0x1u /* WANTARROWS */)) {
+            win_t *f = W(g_focus);
+            if (!f || (f->hwnd != dlg && !is_descendant(f->hwnd, dlg))) f = W(m->hwnd);
+            if (f && is_radio_button(f)) {
+                int prev = (m->wParam == 0x25u || m->wParam == 0x26u);
+                uint32_t target = next_group_radio(f, prev);
+                if (target) {
+                    set_focus(target);
+                    win_t *t = W(target);
+                    if (t && (t->style & 0xFu) == 9u /* BS_AUTORADIOBUTTON */) {
+                        radio_group_clear(t);
+                        t->check = 1;
+                        invalidate(t, 0);
+                        notify(t, 0 /* BN_CLICKED */);
+                    }
+                }
+                return 1;
+            }
         }
         if (m->wParam == VK_RETURN && !(code & 0x4u)) {
             /* Enter presses the focused push button, else the dialog's

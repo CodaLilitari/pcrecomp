@@ -93,6 +93,21 @@ static uint8_t *g_bd;
 static int      g_bd_w, g_bd_h, g_bd_pitch, g_bd_bpp, g_bd_valid;
 static int      g_overlay_active;
 
+/* Dedicated presenter composite buffer: when menu_bar_shown() is active,
+ * renders the 20px Win95 Menu Bar in rows 0..MENUBAR_H-1 above the full
+ * unclipped client surface (rows MENUBAR_H..MENUBAR_H+ch-1), so the bar
+ * never covers the top 20px of the game picture or HUD. */
+static uint8_t *g_pres;
+static int      g_pres_w, g_pres_h, g_pres_pitch, g_pres_bpp;
+static unsigned g_pres_cseq, g_pres_bar_seq;
+static int      g_pres_bar_was, g_pres_bar_dirty = 1;
+static uint32_t g_pres_last_hmenu;
+
+static inline void mark_bar_dirty(void) {
+    g_pres_bar_dirty = 1;
+    g_pres_bar_seq++;
+}
+
 /* Active ComboBox hover row */
 static uint32_t g_combo_open_hwnd;
 static int      g_combo_drop_l, g_combo_drop_t, g_combo_drop_r, g_combo_drop_b, g_combo_drop_ih;
@@ -184,6 +199,15 @@ static void px_tri_left(int cx, int cy, uint32_t rgb) {
 }
 static void px_text(int ox, int oy, int w, int h, const char *txt, uint32_t rgb, uint32_t font, uint32_t fmt) {
     if (!txt || !*txt || w <= 0 || h <= 0) return;
+    if (g_px && g_px == g_pres) {
+        uint32_t dc = hle_gdi_surface_dc(g_px, g_w, g_h, g_pitch, g_bpp);
+        if (!dc) return;
+        hle_gdi_dc_set_colors(dc, rgb_to_cr(rgb), rgb_to_cr(C_FACE), 1 /* TRANSPARENT */, font);
+        int l = ox, t = oy, r = ox + w, b = oy + h;
+        hle_gdi_draw_text_rect(dc, txt, -1, &l, &t, &r, &b, fmt);
+        hle_gdi_release_dc(dc);
+        return;
+    }
     uint32_t dc = hle_gdi_window_dc_for(ox, oy, w, h);
     if (!dc) return;
     hle_gdi_dc_set_colors(dc, rgb_to_cr(rgb), rgb_to_cr(C_FACE), 1 /* TRANSPARENT */, font);
@@ -274,10 +298,11 @@ static void open_popup_level(int level, uint32_t hmenu, int x, int y, int parent
     g_menus[level].parent_bar_idx = parent_bar_idx;
     g_nmenus = level + 1;
     g_dirty = 1;
+    if (level == 0) mark_bar_dirty();
 }
 static void close_all_menus(void) {
-    if (g_nmenus > 0) { g_nmenus = 0; g_dirty = 1; }
-    g_bar_hover = -1;
+    if (g_nmenus > 0) { g_nmenus = 0; g_dirty = 1; mark_bar_dirty(); }
+    if (g_bar_hover != -1) { g_bar_hover = -1; mark_bar_dirty(); }
     if (g_popup_modal_active) g_popup_modal_done = 1;
 }
 
@@ -832,17 +857,71 @@ static void backdrop_restore(void) {
 }
 
 /* ---- public win32hle.h API ---- */
-void hle_ui_paint_enable(int on) { g_enabled = on != 0; if (g_enabled) g_dirty = 1; }
+void hle_ui_paint_enable(int on) { g_enabled = on != 0; if (g_enabled) { g_dirty = 1; mark_bar_dirty(); } }
 int  hle_ui_paint_enabled(void)  { return g_enabled; }
 int  hle_ui_in_paint_pass(void)  { return g_in_flush; }
-void hle_ui_paint_invalidate(void) { g_dirty = 1; }
-void hle_ui_paint_menu_bar_visible(int on) { g_menu_bar_vis = on; g_dirty = 1; }
+void hle_ui_paint_invalidate(void) { g_dirty = 1; mark_bar_dirty(); }
+void hle_ui_paint_menu_bar_visible(int on) {
+    if (g_menu_bar_vis != on) { g_menu_bar_vis = on; g_dirty = 1; mark_bar_dirty(); }
+}
 int  hle_ui_paint_menu_bar_height(void) { return menu_bar_shown(NULL, NULL) ? MENUBAR_H : 0; }
 int  hle_ui_paint_has_dialog(void) {
     uint32_t tops[64];
     int nt = hle_ui_enum_toplevel(tops, 64);
     for (int i = 0; i < nt; i++) if (hle_ui_is_popup_dialog(tops[i])) return 1;
     return g_nmenus > 0;
+}
+
+int hle_ui_present_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, unsigned *seq) {
+    const uint8_t *cpx = NULL;
+    int cw = 0, ch = 0, cpitch = 0, cbpp = 0;
+    unsigned cseq = 0;
+    if (!hle_gdi_window_frame(&cpx, &cw, &ch, &cpitch, &cbpp, &cseq) || !cpx) return 0;
+
+    uint32_t owner = 0, hmenu = 0;
+    int bar_on = menu_bar_shown(&owner, &hmenu);
+    if (bar_on != g_pres_bar_was) {
+        g_pres_bar_was = bar_on;
+        mark_bar_dirty();
+    }
+    if (!bar_on) {
+        *px = cpx; *w = cw; *h = ch; *pitch = cpitch; *bpp = cbpp;
+        if (seq) *seq = cseq + g_pres_bar_seq;
+        return 1;
+    }
+    if (hmenu != g_pres_last_hmenu) {
+        g_pres_last_hmenu = hmenu;
+        mark_bar_dirty();
+    }
+
+    int ph = ch + MENUBAR_H;
+    int geom_changed = (!g_pres || g_pres_w != cw || g_pres_h != ph || g_pres_pitch != cpitch || g_pres_bpp != cbpp);
+    if (geom_changed) {
+        free(g_pres);
+        g_pres = (uint8_t *)malloc((size_t)cpitch * (size_t)ph);
+        if (!g_pres) {
+            *px = cpx; *w = cw; *h = ch; *pitch = cpitch; *bpp = cbpp;
+            if (seq) *seq = cseq + g_pres_bar_seq;
+            return 1;
+        }
+        g_pres_w = cw; g_pres_h = ph; g_pres_pitch = cpitch; g_pres_bpp = cbpp;
+        g_pres_bar_dirty = 1;
+        g_pres_cseq = ~cseq;
+    }
+    if (g_pres_bar_dirty) {
+        uint8_t *sp = g_px; int sw = g_w, sh = g_h, spt = g_pitch, sbp = g_bpp;
+        g_px = g_pres; g_w = cw; g_h = MENUBAR_H; g_pitch = cpitch; g_bpp = cbpp;
+        paint_menu_bar();
+        g_px = sp; g_w = sw; g_h = sh; g_pitch = spt; g_bpp = sbp;
+        g_pres_bar_dirty = 0;
+    }
+    if (cseq != g_pres_cseq || geom_changed) {
+        memcpy(g_pres + (size_t)MENUBAR_H * (size_t)cpitch, cpx, (size_t)cpitch * (size_t)ch);
+        g_pres_cseq = cseq;
+    }
+    *px = g_pres; *w = cw; *h = ph; *pitch = cpitch; *bpp = cbpp;
+    if (seq) *seq = cseq + g_pres_bar_seq;
+    return 1;
 }
 
 void hle_ui_paint_flush(void) {
@@ -861,9 +940,9 @@ void hle_ui_paint_flush(void) {
     uint32_t combo = find_dropped_combo();
     int has_overlay = (ndlgs > 0 || g_nmenus > 0 || combo != 0);
     int bar_on = menu_bar_shown(NULL, NULL);
-    int bar_overwritten = (!has_overlay && !g_overlay_active && bar_on && seq != g_last_seq);
+    int bar_toggled = (bar_on != g_pres_bar_was);
 
-    if (!g_dirty && (has_overlay == g_overlay_active) && !bar_overwritten) return;
+    if (!g_dirty && (has_overlay == g_overlay_active) && !bar_toggled) return;
 
     g_in_flush = 1;
     g_dirty = 0;
@@ -875,7 +954,6 @@ void hle_ui_paint_flush(void) {
         } else {
             backdrop_restore();
         }
-        paint_menu_bar();
         for (int i = 0; i < ndlgs; i++) paint_window_tree(dlgs[i], 1);
         if (combo) paint_combo_dropdown(combo);
         else g_combo_open_hwnd = 0;
@@ -883,13 +961,11 @@ void hle_ui_paint_flush(void) {
         hle_gdi_window_touched();
     } else if (g_overlay_active) {
         backdrop_restore();
-        paint_menu_bar();
         g_overlay_active = 0;
         g_bd_valid = 0;
         g_combo_open_hwnd = 0;
         hle_gdi_window_touched();
-    } else if (bar_on) {
-        paint_menu_bar();
+    } else if (bar_toggled || (bar_on && g_pres_bar_dirty)) {
         hle_gdi_window_touched();
     }
 
@@ -925,7 +1001,7 @@ static void activate_menu_item(int lv, int idx) {
     }
     uint32_t owner = g_menu_owner;
     int modal = g_popup_modal_active;
-    g_nmenus = 0; g_bar_hover = -1; g_dirty = 1;
+    g_nmenus = 0; g_bar_hover = -1; g_dirty = 1; mark_bar_dirty();
     if (modal) { g_popup_modal_cmd = (int)id; g_popup_modal_done = 1; }
     else if (owner && id) hle_post_message(owner, WM_COMMAND, id, 0);
 }
@@ -962,9 +1038,9 @@ int hle_ui_paint_handle_mouse(uint32_t msg, int sx, int sy) {
                 return 1;
             }
         }
-        /* Hovering/clicking another top-level item on the menu bar switches dropdown */
+        /* Hovering/clicking another top-level item on the menu bar (sy in [-MENUBAR_H, 0)) switches dropdown */
         uint32_t owner = 0, hmenu = 0;
-        if (!g_popup_modal_active && sy >= 0 && sy < MENUBAR_H && menu_bar_shown(&owner, &hmenu)) {
+        if (!g_popup_modal_active && sy >= -MENUBAR_H && sy < 0 && menu_bar_shown(&owner, &hmenu)) {
             int xs[32], ws[32], n = bar_item_rects(hmenu, xs, ws, 32);
             for (int i = 0; i < n; i++) {
                 if (sx >= xs[i] && sx < xs[i] + ws[i]) {
@@ -972,7 +1048,7 @@ int hle_ui_paint_handle_mouse(uint32_t msg, int sx, int sy) {
                     if (g_menus[0].parent_bar_idx != i) {
                         uint32_t sub = 0; hle_ui_menu_item(hmenu, i, NULL, NULL, &sub, NULL, 0);
                         g_menu_owner = owner;
-                        if (sub) open_popup_level(0, sub, xs[i], MENUBAR_H, i);
+                        if (sub) open_popup_level(0, sub, xs[i], 0, i);
                     }
                     return 1;
                 }
@@ -1026,28 +1102,29 @@ int hle_ui_paint_handle_mouse(uint32_t msg, int sx, int sy) {
         }
     }
 
-    /* 3. Top Menu Bar click / hover (when no modal dialog covers it) */
+    /* 3. Top Menu Bar click / hover (dedicated band above client y=0: sy in [-MENUBAR_H, 0)) */
     uint32_t owner = 0, hmenu = 0;
-    if (sy >= 0 && sy < MENUBAR_H && menu_bar_shown(&owner, &hmenu)) {
+    if (sy >= -MENUBAR_H && sy < 0 && menu_bar_shown(&owner, &hmenu)) {
         int xs[32], ws[32], n = bar_item_rects(hmenu, xs, ws, 32);
         int hit = -1;
         for (int i = 0; i < n; i++) if (sx >= xs[i] && sx < xs[i] + ws[i]) { hit = i; break; }
         if (msg == WM_MOUSEMOVE) {
-            if (g_bar_hover != hit) { g_bar_hover = hit; g_dirty = 1; }
-            return hit >= 0;
+            if (g_bar_hover != hit) { g_bar_hover = hit; g_dirty = 1; mark_bar_dirty(); }
+            return 1;
         }
         if (msg == WM_LBUTTONDOWN && hit >= 0) {
             uint32_t id = 0, fl = 0, sub = 0;
             hle_ui_menu_item(hmenu, hit, &id, &fl, &sub, NULL, 0);
             if (!(fl & (MF_GRAYED | MF_DISABLED))) {
                 g_menu_owner = owner;
-                if (sub) open_popup_level(0, sub, xs[hit], MENUBAR_H, hit);
+                if (sub) open_popup_level(0, sub, xs[hit], 0, hit);
                 else if (id) hle_post_message(owner, WM_COMMAND, id, 0);
             }
             return 1;
         }
+        return 1;
     } else if (g_bar_hover >= 0 && msg == WM_MOUSEMOVE) {
-        g_bar_hover = -1; g_dirty = 1;
+        g_bar_hover = -1; g_dirty = 1; mark_bar_dirty();
     }
 
     /* 4. Top-most dialog title bar [X] close button hit test */
@@ -1108,7 +1185,7 @@ int hle_ui_paint_handle_key(int down, uint32_t vk) {
                 int xs[32], ws[32], bn = bar_item_rects(hmenu, xs, ws, 32);
                 int ni = (g_menus[0].parent_bar_idx + 1) % bn;
                 uint32_t sub = 0; hle_ui_menu_item(hmenu, ni, NULL, NULL, &sub, NULL, 0);
-                if (sub) { open_popup_level(0, sub, xs[ni], MENUBAR_H, ni); g_menus[0].hover = 0; }
+                if (sub) { open_popup_level(0, sub, xs[ni], 0, ni); g_menus[0].hover = 0; }
             }
             return 1;
         }
@@ -1119,7 +1196,7 @@ int hle_ui_paint_handle_key(int down, uint32_t vk) {
                 int xs[32], ws[32], bn = bar_item_rects(hmenu, xs, ws, 32);
                 int ni = (g_menus[0].parent_bar_idx - 1 + bn) % bn;
                 uint32_t sub = 0; hle_ui_menu_item(hmenu, ni, NULL, NULL, &sub, NULL, 0);
-                if (sub) { open_popup_level(0, sub, xs[ni], MENUBAR_H, ni); g_menus[0].hover = 0; }
+                if (sub) { open_popup_level(0, sub, xs[ni], 0, ni); g_menus[0].hover = 0; }
             }
             return 1;
         }
@@ -1167,7 +1244,7 @@ int hle_ui_paint_handle_key(int down, uint32_t vk) {
                 hle_ui_menu_item(hmenu, i, &id, &fl, &sub, txt, sizeof txt);
                 if (mnemonic_of(txt) == (char)vk && !(fl & (MF_GRAYED | MF_DISABLED))) {
                     g_menu_owner = owner;
-                    if (sub) { open_popup_level(0, sub, xs[i], MENUBAR_H, i); g_menus[0].hover = 0; }
+                    if (sub) { open_popup_level(0, sub, xs[i], 0, i); g_menus[0].hover = 0; }
                     else if (id) hle_post_message(owner, WM_COMMAND, id, 0);
                     return 1;
                 }

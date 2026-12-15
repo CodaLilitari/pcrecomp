@@ -61,7 +61,7 @@ static SDL_Rect g_dst;                                   /* where the picture is
  * mouse maps as it does onto a scaled DirectDraw frame. */
 int hle_screen_gl;
 SDL_Window *hle_screen_sdl_window(void) { return g_win; }
-static int g_src_w, g_src_h;                            /* the picture last shown: what the window maps to */
+static int g_src_w, g_src_h, g_src_bar_h;               /* the picture last shown (and its top menu bar band) */
 void hle_screen_gl_picture(int src_w, int src_h, int x, int y, int w, int h) {
     g_src_w = src_w, g_src_h = src_h;
     g_dst.x = x, g_dst.y = y, g_dst.w = w, g_dst.h = h;
@@ -328,9 +328,10 @@ static void present(int flip) {
     int w, h, pitch, bpp;
     unsigned seq;
     pal = NULL;
-    if (!hle_dd_frame(&px, &w, &h, &pitch, &bpp, &pal, &seq) && !hle_gdi_window_frame(&px, &w, &h, &pitch, &bpp, &seq)) return;
+    int is_dd = hle_dd_frame(&px, &w, &h, &pitch, &bpp, &pal, &seq);
+    if (!is_dd && !hle_ui_present_frame(&px, &w, &h, &pitch, &bpp, &seq)) return;
     uint32_t now = hle_ticks_ms();
-    g_src_w = w, g_src_h = h;
+    g_src_w = w, g_src_h = h, g_src_bar_h = is_dd ? 0 : hle_ui_paint_menu_bar_height();
     if (!flip && seq == g_shown_seq && now - g_last_present < 250) return;
     if (!flip && now - g_last_present < 15) return;
     g_shown_seq = seq, g_last_present = now;
@@ -1062,7 +1063,7 @@ void hle_screen_pump(void) {
             }
             int gx, gy;
             to_game(e.motion.x, e.motion.y, &gx, &gy);
-            hle_input_mouse(WM_MOUSEMOVE, gx, gy);
+            hle_input_mouse(WM_MOUSEMOVE, gx, gy - g_src_bar_h);
             break;
         }
         case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: {
@@ -1073,7 +1074,7 @@ void hle_screen_pump(void) {
             if (g_regrab_up && e.type == SDL_MOUSEBUTTONUP) { g_regrab_up = 0; break; }
             int gx, gy, down = e.type == SDL_MOUSEBUTTONDOWN;
             if (g_rel) hle_input_position(&gx, &gy);       /* where the movement has put the cursor */
-            else to_game(e.button.x, e.button.y, &gx, &gy);
+            else { to_game(e.button.x, e.button.y, &gx, &gy); gy -= g_src_bar_h; }
             uint32_t m = e.button.button == SDL_BUTTON_RIGHT ? (down ? WM_RBUTTONDOWN : WM_RBUTTONUP)
                        : e.button.button == SDL_BUTTON_MIDDLE ? (down ? WM_MBUTTONDOWN : WM_MBUTTONUP)
                        : (down ? WM_LBUTTONDOWN : WM_LBUTTONUP);
@@ -1109,10 +1110,11 @@ static void present_gdi(void) { present(0); }
 
 /* The guest moved the cursor (SetCursorPos): move the real one with it. */
 static void warp(int x, int y) {
-    int w, h, bpp;
-    hle_dd_mode(&w, &h, &bpp);
+    int w = g_src_w, h = g_src_h, bpp;
+    if (w <= 0 || h <= 0) hle_dd_mode(&w, &h, &bpp);
     if (!g_win || !g_ren || g_rel || g_dst.w <= 0 || w <= 0 || h <= 0) return;   /* relative: there is no pointer to move */
-    SDL_Rect p = to_points((SDL_Rect){ g_dst.x + x * g_dst.w / w, g_dst.y + y * g_dst.h / h, 0, 0 });
+    int py = y + g_src_bar_h;
+    SDL_Rect p = to_points((SDL_Rect){ g_dst.x + x * g_dst.w / w, g_dst.y + py * g_dst.h / h, 0, 0 });
     SDL_WarpMouseInWindow(g_win, p.x, p.y);
 }
 
