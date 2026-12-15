@@ -42,6 +42,7 @@
 #define DPERR_INVALIDPLAYER         0x88770096u
 #define DPERR_NOSESSIONS            0x887700BCu
 #define DPERR_NOMESSAGES            0x887700BEu
+#define DPERR_INVALIDPASSWORD       0x88770154u  /* MAKE_DPHRESULT(340) */
 #define DPERR_UNSUPPORTED           0x80004001u
 #define DPERR_GENERIC               0x80004005u
 #define DPERR_INVALIDPARAMS         0x80070057u
@@ -143,7 +144,8 @@ enum {
     DP1_W_SET_NAME   = 5,
     DP1_W_GROUP_ADD  = 6,
     DP1_W_GROUP_DEL  = 7,
-    DP1_W_DATA       = 8
+    DP1_W_DATA       = 8,
+    DP1_W_REJECT     = 9
 };
 
 typedef struct {
@@ -195,6 +197,7 @@ typedef struct dp1_msg {
 typedef struct {
     uint32_t id;
     int      is_player;
+    int      owner_node;
     char     short_name[DP1_SHORTNAMELEN];
     char     long_name[DP1_LONGNAMELEN];
     uint32_t event_handle;
@@ -247,6 +250,7 @@ typedef struct {
 /* ---- Global config & instance table ---- */
 static pthread_mutex_t g_cfg_lock = PTHREAD_MUTEX_INITIALIZER;
 static char            g_cfg_host[256];
+static char            g_cfg_bind[128];
 static uint16_t        g_cfg_port;
 static uint32_t        g_session_seq;
 static int             g_log = -1;
@@ -279,20 +283,79 @@ static uint16_t dp1_get_port(void) {
 }
 
 static void dp1_get_host(char *out, size_t n) {
+    if (!n) return;
     pthread_mutex_lock(&g_cfg_lock);
     snprintf(out, n, "%s", g_cfg_host);
     pthread_mutex_unlock(&g_cfg_lock);
+    out[n - 1] = 0;
     if (!out[0]) {
         const char *env = getenv("HB_MP_HOST");
-        if (env && *env) snprintf(out, n, "%s", env);
+        if (env && *env) {
+            snprintf(out, n, "%s", env);
+            out[n - 1] = 0;
+        }
+    }
+}
+
+static void dp1_get_bind(char *out, size_t n) {
+    if (!n) return;
+    pthread_mutex_lock(&g_cfg_lock);
+    snprintf(out, n, "%s", g_cfg_bind);
+    pthread_mutex_unlock(&g_cfg_lock);
+    out[n - 1] = 0;
+    if (!out[0]) {
+        const char *env = getenv("HB_MP_BIND");
+        if (env && *env) {
+            snprintf(out, n, "%s", env);
+            out[n - 1] = 0;
+        }
+    }
+    if (!out[0]) {
+        snprintf(out, n, "127.0.0.1");
+        out[n - 1] = 0;
     }
 }
 
 void hle_dplay1_set_config(const char *host, uint16_t port) {
     pthread_mutex_lock(&g_cfg_lock);
-    if (host) snprintf(g_cfg_host, sizeof g_cfg_host, "%s", host);
+    if (host) {
+        snprintf(g_cfg_host, sizeof g_cfg_host, "%s", host);
+        g_cfg_host[sizeof(g_cfg_host) - 1] = 0;
+    }
     if (port) g_cfg_port = port;
     pthread_mutex_unlock(&g_cfg_lock);
+}
+
+void hle_dplay1_set_bind(const char *bind_addr) {
+    pthread_mutex_lock(&g_cfg_lock);
+    if (bind_addr && *bind_addr) {
+        snprintf(g_cfg_bind, sizeof g_cfg_bind, "%s", bind_addr);
+        g_cfg_bind[sizeof(g_cfg_bind) - 1] = 0;
+    } else {
+        g_cfg_bind[0] = 0;
+    }
+    pthread_mutex_unlock(&g_cfg_lock);
+}
+
+int hle_dplay1_get_listen_addr(uint32_t *ipv4_be, uint16_t *port) {
+    for (int i = 0; i < DP1_MAX_INSTANCES; i++) {
+        dp1_inst_t *inst = g_inst[i];
+        if (!inst) continue;
+        pthread_mutex_lock(&inst->lock);
+        int fd = (inst->role == 1) ? inst->listen_fd : -1;
+        if (fd >= 0) {
+            struct sockaddr_in sa;
+            socklen_t sl = sizeof sa;
+            if (getsockname(fd, (struct sockaddr *)&sa, &sl) == 0) {
+                if (ipv4_be) *ipv4_be = sa.sin_addr.s_addr;
+                if (port) *port = ntohs(sa.sin_port);
+                pthread_mutex_unlock(&inst->lock);
+                return 1;
+            }
+        }
+        pthread_mutex_unlock(&inst->lock);
+    }
+    return 0;
 }
 
 /* ---- Socket & wire helpers ---- */
@@ -314,10 +377,21 @@ static int guid_is_zero(const uint8_t *g) {
 static void copy_z(char *dst, size_t cap, const char *src) {
     if (!cap) return;
     if (!src) { dst[0] = 0; return; }
-    size_t n = strlen(src);
-    if (n >= cap) n = cap - 1;
+    size_t n = 0;
+    while (n + 1 < cap && src[n]) n++;
     memcpy(dst, src, n);
     dst[n] = 0;
+}
+
+static void sanitize_sdesc(dp1_sdesc_t *sd) {
+    sd->szSessionName[DP1_SESSIONNAMELEN - 1] = 0;
+    sd->szUserField[DP1_SESSIONNAMELEN - 1] = 0;
+    sd->szPassword[DP1_PASSWORDLEN - 1] = 0;
+}
+
+static void sanitize_wire_player(dp1_wire_player_t *wp) {
+    wp->szShortName[DP1_SHORTNAMELEN - 1] = 0;
+    wp->szLongName[DP1_LONGNAMELEN - 1] = 0;
 }
 
 static int node_of(uint32_t id) { return (int)(id >> 16); }
@@ -508,12 +582,13 @@ static void queue_sys_lost(dp1_inst_t *inst) {
     queue_msg(inst, 0, 0, &t, (uint32_t)sizeof t);
 }
 
-static int add_player_locked(dp1_inst_t *inst, const dp1_wire_player_t *w, int tell_game) {
+static int add_player_locked(dp1_inst_t *inst, const dp1_wire_player_t *w, int owner_node, int tell_game) {
     if (find_player(inst, w->dpId) || inst->nplayers >= DP1_MAX_PLAYERS) return 0;
     dp1_player_t *p = &inst->players[inst->nplayers++];
     memset(p, 0, sizeof *p);
     p->id = w->dpId;
     p->is_player = w->is_player ? 1 : 0;
+    p->owner_node = owner_node;
     copy_z(p->short_name, sizeof p->short_name, w->szShortName);
     copy_z(p->long_name, sizeof p->long_name, w->szLongName);
     if (p->is_player) inst->sdesc.dwCurrentPlayers++;
@@ -585,51 +660,82 @@ static void deliver_local_locked(dp1_inst_t *inst, uint32_t from, uint32_t to,
 static void handle_frame(dp1_inst_t *inst, int from_node, const dp1_wire_hdr_t *h, const uint8_t *body) {
     uint32_t len = h->payload_len;
     int relay = 0;
+    dp1_wire_player_t clean_wp;
+    uint8_t clean_name[DP1_SHORTNAMELEN + DP1_LONGNAMELEN];
+    const void *relay_body = body;
+    uint32_t relay_len = len;
+
     pthread_mutex_lock(&inst->lock);
+    int is_host = (inst->role == 1);
     switch (h->type) {
     case DP1_W_ADD_PLAYER:
         if (len >= sizeof(dp1_wire_player_t)) {
-            dp1_wire_player_t wp;
-            memcpy(&wp, body, sizeof wp);
-            wp.szShortName[DP1_SHORTNAMELEN - 1] = 0;
-            wp.szLongName[DP1_LONGNAMELEN - 1] = 0;
-            add_player_locked(inst, &wp, 1);
-            relay = 1;
-        }
-        break;
-    case DP1_W_DEL_PLAYER:
-        if (del_player_locked(inst, h->from_id, 1)) relay = 1;
-        break;
-    case DP1_W_SET_NAME:
-        if (len >= DP1_SHORTNAMELEN + DP1_LONGNAMELEN) {
-            dp1_player_t *p = find_player(inst, h->from_id);
-            if (p) {
-                memcpy(p->short_name, body, DP1_SHORTNAMELEN);
-                p->short_name[DP1_SHORTNAMELEN - 1] = 0;
-                memcpy(p->long_name, body + DP1_SHORTNAMELEN, DP1_LONGNAMELEN);
-                p->long_name[DP1_LONGNAMELEN - 1] = 0;
+            memcpy(&clean_wp, body, sizeof clean_wp);
+            sanitize_wire_player(&clean_wp);
+            if (is_host) {
+                /* Client may only register player/group IDs belonging to its own node_id */
+                if (clean_wp.dpId == 0 || node_of(clean_wp.dpId) != from_node) break;
+                if (clean_wp.is_player && (!inst->new_players_enabled ||
+                    (inst->sdesc.dwMaxPlayers > 0 && inst->sdesc.dwCurrentPlayers >= inst->sdesc.dwMaxPlayers)))
+                    break;
+            }
+            if (add_player_locked(inst, &clean_wp, is_host ? from_node : node_of(clean_wp.dpId), 1)) {
                 relay = 1;
+                relay_body = &clean_wp;
+                relay_len = (uint32_t)sizeof clean_wp;
             }
         }
         break;
-    case DP1_W_GROUP_ADD:
+    case DP1_W_DEL_PLAYER: {
+        dp1_player_t *p = find_player(inst, h->from_id);
+        if (is_host && (!p || p->owner_node != from_node)) break;
+        if (del_player_locked(inst, h->from_id, 1)) relay = 1;
+        break;
+    }
+    case DP1_W_SET_NAME:
+        if (len >= DP1_SHORTNAMELEN + DP1_LONGNAMELEN) {
+            dp1_player_t *p = find_player(inst, h->from_id);
+            if (p && (!is_host || p->owner_node == from_node)) {
+                memcpy(clean_name, body, sizeof clean_name);
+                clean_name[DP1_SHORTNAMELEN - 1] = 0;
+                clean_name[DP1_SHORTNAMELEN + DP1_LONGNAMELEN - 1] = 0;
+                memcpy(p->short_name, clean_name, DP1_SHORTNAMELEN);
+                memcpy(p->long_name, clean_name + DP1_SHORTNAMELEN, DP1_LONGNAMELEN);
+                relay = 1;
+                relay_body = clean_name;
+                relay_len = (uint32_t)sizeof clean_name;
+            }
+        }
+        break;
+    case DP1_W_GROUP_ADD: {
+        dp1_player_t *p = find_player(inst, h->from_id);
+        if (is_host && (!p || !p->is_player)) break;
         if (group_member_locked(inst, h->to_id, h->from_id, 1, 1)) relay = 1;
         break;
-    case DP1_W_GROUP_DEL:
+    }
+    case DP1_W_GROUP_DEL: {
+        dp1_player_t *p = find_player(inst, h->from_id);
+        if (is_host && (!p || !p->is_player)) break;
         if (group_member_locked(inst, h->to_id, h->from_id, 0, 1)) relay = 1;
         break;
-    case DP1_W_DATA:
+    }
+    case DP1_W_DATA: {
+        if (is_host) {
+            /* Reject spoofed sender IDs: from_id must be a valid player owned by from_node */
+            dp1_player_t *sender = find_player(inst, h->from_id);
+            if (!sender || !sender->is_player || sender->owner_node != from_node) break;
+        }
         deliver_local_locked(inst, h->from_id, h->to_id, body, len);
         relay = 1;
         break;
+    }
     default:
         break;
     }
-    int is_host = (inst->role == 1);
     pthread_mutex_unlock(&inst->lock);
 
     if (is_host && relay)
-        broadcast_frame(inst, h->type, h->from_id, h->to_id, body, len, from_node);
+        broadcast_frame(inst, h->type, h->from_id, h->to_id, relay_body, relay_len, from_node);
 }
 
 static int host_handle_hello(dp1_inst_t *inst, int peer_idx, const dp1_wire_hdr_t *h, const uint8_t *body) {
@@ -638,18 +744,40 @@ static int host_handle_hello(dp1_inst_t *inst, int peer_idx, const dp1_wire_hdr_
     int node = peer_idx + 2;
     uint32_t nplayers = 0;
     int fd = -1;
+    uint32_t reject_err = 0;
 
     pthread_mutex_lock(&inst->lock);
+    fd = inst->peers[peer_idx].fd;
     int accept_ok = inst->role == 1 && inst->new_players_enabled;
+    if (!accept_ok) reject_err = DPERR_NOSESSIONS;
     if (accept_ok && inst->sdesc.dwMaxPlayers > 0 &&
-        inst->sdesc.dwCurrentPlayers >= inst->sdesc.dwMaxPlayers)
+        inst->sdesc.dwCurrentPlayers >= inst->sdesc.dwMaxPlayers) {
         accept_ok = 0;
-    if (accept_ok && h->from_id != 0 && h->from_id != inst->sdesc.dwSession)
+        reject_err = DPERR_NOSESSIONS;
+    }
+    if (accept_ok && h->from_id != 0 && h->from_id != inst->sdesc.dwSession) {
         accept_ok = 0;
+        reject_err = DPERR_NOSESSIONS;
+    }
     if (accept_ok && h->payload_len >= 16 && !guid_is_zero(body) &&
         !guid_is_zero(inst->sdesc.guidSession) &&
-        memcmp(body, inst->sdesc.guidSession, 16) != 0)
+        memcmp(body, inst->sdesc.guidSession, 16) != 0) {
         accept_ok = 0;
+        reject_err = DPERR_NOSESSIONS;
+    }
+    if (accept_ok && inst->sdesc.szPassword[0] != 0) {
+        char cpass[DP1_PASSWORDLEN];
+        memset(cpass, 0, sizeof cpass);
+        if (h->payload_len >= 16u + DP1_PASSWORDLEN) {
+            memcpy(cpass, body + 16, DP1_PASSWORDLEN);
+            cpass[DP1_PASSWORDLEN - 1] = 0;
+        }
+        inst->sdesc.szPassword[DP1_PASSWORDLEN - 1] = 0;
+        if (strcmp(cpass, inst->sdesc.szPassword) != 0) {
+            accept_ok = 0;
+            reject_err = DPERR_INVALIDPASSWORD;
+        }
+    }
 
     if (accept_ok) {
         uint32_t nlinks = 0;
@@ -660,7 +788,10 @@ static int host_handle_hello(dp1_inst_t *inst, int peer_idx, const dp1_wire_hdr_
         wbuf = (uint8_t *)malloc(wlen);
         if (wbuf) {
             uint32_t off = 0;
-            memcpy(wbuf + off, &inst->sdesc, sizeof(dp1_sdesc_t));
+            dp1_sdesc_t pub_sd = inst->sdesc;
+            sanitize_sdesc(&pub_sd);
+            memset(pub_sd.szPassword, 0, sizeof pub_sd.szPassword);
+            memcpy(wbuf + off, &pub_sd, sizeof(dp1_sdesc_t));
             off += (uint32_t)sizeof(dp1_sdesc_t);
             for (int i = 0; i < inst->nplayers; i++) {
                 dp1_wire_player_t wp;
@@ -683,12 +814,13 @@ static int host_handle_hello(dp1_inst_t *inst, int peer_idx, const dp1_wire_hdr_
             }
             inst->peers[peer_idx].node_id = node;
             nplayers = (uint32_t)inst->nplayers;
-            fd = inst->peers[peer_idx].fd;
         }
     }
     pthread_mutex_unlock(&inst->lock);
 
     if (!wbuf || fd < 0) {
+        if (!accept_ok && fd >= 0 && reject_err)
+            send_frame(inst, fd, DP1_W_REJECT, reject_err, 0, NULL, 0);
         free(wbuf);
         return 0;
     }
@@ -762,7 +894,7 @@ static void host_drop_peer(dp1_inst_t *inst, int peer_idx) {
     conn_close(&inst->peers[peer_idx]);
     if (node > 0) {
         for (int i = 0; i < inst->nplayers; i++) {
-            if (node_of(inst->players[i].id) == node) {
+            if (inst->players[i].owner_node == node) {
                 dropped_ids[ndropped] = inst->players[i].id;
                 dropped_is_p[ndropped] = inst->players[i].is_player;
                 ndropped++;
@@ -803,6 +935,9 @@ static void host_pump_udp(dp1_inst_t *inst) {
                 rep.tcp_port = inst->bound_port;
                 rep.sdesc = inst->sdesc;
                 rep.sdesc.dwSize = DP1_SESSIONDESC_SIZE;
+                sanitize_sdesc(&rep.sdesc);
+                /* Never leak session password in unauthenticated UDP discovery replies */
+                memset(rep.sdesc.szPassword, 0, sizeof rep.sdesc.szPassword);
                 send_it = 1;
             }
         }
@@ -1146,7 +1281,7 @@ static void dp1_CreatePlayer(void) {
     const char *lname = (formal && *formal) ? formal : sname;
     copy_z(wp.szShortName, sizeof wp.szShortName, sname);
     copy_z(wp.szLongName, sizeof wp.szLongName, lname);
-    add_player_locked(inst, &wp, 0);
+    add_player_locked(inst, &wp, inst->node_id, 0);
     dp1_player_t *p = find_player(inst, wp.dpId);
     if (p) p->event_handle = ev_handle;
     int has_queued = (inst->msg_head != NULL);
@@ -1332,6 +1467,8 @@ static void dp1_EnumSessions(void) {
                 if (r != (ssize_t)sizeof rep || memcmp(rep.magic, "DP1A", 4) != 0 || rep.version != 1)
                     continue;
                 if (rep.sdesc.dwSize != DP1_SESSIONDESC_SIZE) continue;
+                sanitize_sdesc(&rep.sdesc);
+                memset(rep.sdesc.szPassword, 0, sizeof rep.sdesc.szPassword);
                 if ((flags & DPENUMSESSIONS_AVAILABLE) && !(flags & DPENUMSESSIONS_ALL)) {
                     if (rep.sdesc.dwMaxPlayers > 0 && rep.sdesc.dwCurrentPlayers >= rep.sdesc.dwMaxPlayers)
                         continue;
@@ -1484,8 +1621,25 @@ static void dp1_Initialize(void) {
     RET(DPERR_ALREADYINITIALIZED, 2);
 }
 
+static void parse_bind_ipv4(const char *addr, struct in_addr *out) {
+    if (!addr || !*addr) { out->s_addr = htonl(INADDR_LOOPBACK); return; }
+    if (strcmp(addr, "0.0.0.0") == 0 || strcmp(addr, "*") == 0) {
+        out->s_addr = htonl(INADDR_ANY);
+        return;
+    }
+    if (inet_pton(AF_INET, addr, out) == 1) return;
+    struct sockaddr_in tmp;
+    if (resolve_ipv4(addr, 1, &tmp)) {
+        *out = tmp.sin_addr;
+        return;
+    }
+    out->s_addr = htonl(INADDR_LOOPBACK);
+}
+
 static uint32_t open_create(dp1_inst_t *inst, dp1_sdesc_t *sd) {
     uint16_t port = dp1_get_port();
+    char bind_str[128];
+    dp1_get_bind(bind_str, sizeof bind_str);
     int ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (ls < 0) return DPERR_NOCONNECTION;
     int yes = 1;
@@ -1493,10 +1647,10 @@ static uint32_t open_create(dp1_inst_t *inst, dp1_sdesc_t *sd) {
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    parse_bind_ipv4(bind_str, &a.sin_addr);
     a.sin_port = htons(port);
     if (bind(ls, (struct sockaddr *)&a, sizeof a) != 0 || listen(ls, 8) != 0) {
-        DPLOG("host bind/listen failed on tcp %u: %s\n", (unsigned)port, strerror(errno));
+        DPLOG("host bind/listen failed on %s:%u: %s\n", bind_str, (unsigned)port, strerror(errno));
         close(ls);
         return DPERR_NOCONNECTION;
     }
@@ -1509,7 +1663,7 @@ static uint32_t open_create(dp1_inst_t *inst, dp1_sdesc_t *sd) {
         struct sockaddr_in ua = a;
         ua.sin_port = htons((uint16_t)(port + 1u));
         if (bind(ufd, (struct sockaddr *)&ua, sizeof ua) != 0) {
-            DPLOG("host udp responder bind failed on udp %u: %s\n", (unsigned)(port + 1u), strerror(errno));
+            DPLOG("host udp responder bind failed on %s:%u: %s\n", bind_str, (unsigned)(port + 1u), strerror(errno));
             close(ufd);
             ufd = -1;
         } else {
@@ -1519,6 +1673,7 @@ static uint32_t open_create(dp1_inst_t *inst, dp1_sdesc_t *sd) {
 
     pthread_mutex_lock(&inst->lock);
     inst->sdesc = *sd;
+    sanitize_sdesc(&inst->sdesc);
     inst->sdesc.dwSize = DP1_SESSIONDESC_SIZE;
     inst->sdesc.dwCurrentPlayers = 0;
     if (!inst->sdesc.dwSession) {
@@ -1610,17 +1765,25 @@ static uint32_t open_join(dp1_inst_t *inst, dp1_sdesc_t *sd) {
         }
         if (conn_ok) {
             uint32_t want_sess = (sd->dwFlags & DPOPEN_DIRECTCONNECT) ? 0u : sd->dwSession;
-            if (send_frame(inst, s, DP1_W_HELLO, want_sess, 0, sd->guidSession, 16) &&
-                recv_exact_blocking(s, &wh, sizeof wh, 3000) &&
-                wh.type == DP1_W_WELCOME &&
-                wh.payload_len >= sizeof(dp1_sdesc_t) + 4u &&
-                wh.payload_len <= DP1_WIRE_MAX) {
-                wbody = (uint8_t *)malloc(wh.payload_len);
-                if (wbody && recv_exact_blocking(s, wbody, wh.payload_len, 3000)) {
-                    hr = DP_OK;
-                } else {
-                    free(wbody);
-                    wbody = NULL;
+            uint8_t hello[16u + DP1_PASSWORDLEN];
+            memset(hello, 0, sizeof hello);
+            memcpy(hello, sd->guidSession, 16);
+            memcpy(hello + 16, sd->szPassword, DP1_PASSWORDLEN);
+            hello[16u + DP1_PASSWORDLEN - 1u] = 0;
+            if (send_frame(inst, s, DP1_W_HELLO, want_sess, 0, hello, (uint32_t)sizeof hello) &&
+                recv_exact_blocking(s, &wh, sizeof wh, 3000)) {
+                if (wh.type == DP1_W_REJECT) {
+                    hr = wh.from_id ? wh.from_id : DPERR_NOSESSIONS;
+                } else if (wh.type == DP1_W_WELCOME &&
+                           wh.payload_len >= sizeof(dp1_sdesc_t) + 4u &&
+                           wh.payload_len <= DP1_WIRE_MAX) {
+                    wbody = (uint8_t *)malloc(wh.payload_len);
+                    if (wbody && recv_exact_blocking(s, wbody, wh.payload_len, 3000)) {
+                        hr = DP_OK;
+                    } else {
+                        free(wbody);
+                        wbody = NULL;
+                    }
                 }
             }
         }
@@ -1646,6 +1809,7 @@ static uint32_t open_join(dp1_inst_t *inst, dp1_sdesc_t *sd) {
     uint32_t off = 0;
     memcpy(&inst->sdesc, wbody + off, sizeof(dp1_sdesc_t));
     off += (uint32_t)sizeof(dp1_sdesc_t);
+    sanitize_sdesc(&inst->sdesc);
     inst->sdesc.dwSize = DP1_SESSIONDESC_SIZE;
     inst->sdesc.dwCurrentPlayers = 0;
 
@@ -1654,10 +1818,9 @@ static uint32_t open_join(dp1_inst_t *inst, dp1_sdesc_t *sd) {
         dp1_wire_player_t wp;
         memcpy(&wp, wbody + off, sizeof wp);
         off += (uint32_t)sizeof wp;
-        wp.szShortName[DP1_SHORTNAMELEN - 1] = 0;
-        wp.szLongName[DP1_LONGNAMELEN - 1] = 0;
+        sanitize_wire_player(&wp);
         /* Queue DPSYS_ADDPLAYER for pre-existing players so joiner receives them */
-        add_player_locked(inst, &wp, 1);
+        add_player_locked(inst, &wp, node_of(wp.dpId), 1);
     }
     if (off + 4u <= wh.payload_len) {
         uint32_t nlinks = 0;
@@ -1690,6 +1853,7 @@ static void dp1_Open(void) {
     dp1_sdesc_t sd;
     memcpy(&sd, hle_ptr(sd_va), sizeof sd);
     if (sd.dwSize != DP1_SESSIONDESC_SIZE) RET(DPERR_INVALIDPARAMS, 3);
+    sanitize_sdesc(&sd);
 
     pthread_mutex_lock(&inst->lock);
     int already = inst->role != 0;

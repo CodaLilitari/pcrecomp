@@ -36,6 +36,7 @@
 #define DPERR_BUFFERTOOSMALL     0x8877001Eu
 #define DPERR_CANTCREATEPLAYER   0x8877003Cu
 #define DPERR_NOMESSAGES         0x887700BEu
+#define DPERR_INVALIDPASSWORD    0x88770154u
 #define DPOPEN_OPENSESSION       0x00000001u
 #define DPOPEN_CREATESESSION     0x00000002u
 #define DPESC_TIMEDOUT           0x00000001u
@@ -194,6 +195,8 @@ int main(void) {
     uint16_t port = pick_ephemeral_port();
     ok("picked ephemeral port pair", port != 0);
     if (!port) return 1;
+    unsetenv("HB_MP_BIND");
+    hle_dplay1_set_bind(NULL);
     hle_dplay1_set_config("127.0.0.1", port);
 
     /* 1. Verify synthetic module LoadLibraryA + GetProcAddress for dpwsock.dll and dpsocket.dll */
@@ -233,6 +236,12 @@ int main(void) {
     ok("Host Open(CREATE) == DP_OK", vcall(host, 17, 2, open_a, "Host Open") == DP_OK);
     uint32_t host_session_id = MEM32(host_sd_va + 0x14);
     ok("Host assigned non-zero dwSession", host_session_id != 0);
+    {
+        uint32_t listen_ip = 0; uint16_t listen_port = 0;
+        ok("Default listen socket binds 127.0.0.1 (getsockname == 127.0.0.1)",
+           hle_dplay1_get_listen_addr(&listen_ip, &listen_port) == 1 &&
+           listen_ip == htonl(INADDR_LOOPBACK) && listen_port == port);
+    }
 
     /* Verify Host GetCaps reports DPCAPS_ISHOST */
     uint8_t *caps = (uint8_t *)hle_alloc(0x1C);
@@ -456,6 +465,188 @@ int main(void) {
     ok("Joiner Close == DP_OK", vcall(joiner, 4, 1, &close_flag, "Joiner Close") == DP_OK);
     ok("Host Release == 0", vcall(host, 2, 0, NULL, "Host Release") == 0);
     ok("Joiner Release == 0", vcall(joiner, 2, 0, NULL, "Joiner Release") == 0);
+
+    /* 14. Security hardening verification:
+     *   (i)   DP1A discovery reply zeroes password; Open(JOIN) rejects bad/missing
+     *         password with DPERR_INVALIDPASSWORD (0x88770154) and accepts match;
+     *   (ii)  Host rejects spoofed from_id on DP1_W_DATA and DP1_W_DEL_PLAYER;
+     *   (iii) Non-NUL-terminated wire strings are safely NUL-terminated;
+     *   (iv)  Explicit opt-in hle_dplay1_set_bind("0.0.0.0") binds INADDR_ANY. */
+    {
+        uint16_t port2 = pick_ephemeral_port();
+        ok("picked ephemeral port pair for security tests", port2 != 0);
+        hle_dplay1_set_bind(NULL);
+        hle_dplay1_set_config("127.0.0.1", port2);
+
+        uint32_t shost   = call_check_pop(create_fn, 1, &guid_va, 0, "CreateNewDirectPlay(shost)");
+        uint32_t sjoiner = call_check_pop(create_fn, 1, &guid_va, 0, "CreateNewDirectPlay(sjoiner)");
+        ok("sec host and joiner created", shost != 0 && sjoiner != 0);
+
+        memset(host_sd, 0, 0x7C);
+        MEM32(host_sd_va + 0x00) = 0x7Cu;
+        memcpy(host_sd + 0x04, app_guid, 16);
+        MEM32(host_sd_va + 0x18) = 8u;
+        MEM32(host_sd_va + 0x20) = DPOPEN_CREATESESSION;
+        snprintf((char *)(host_sd + 0x24), 32, "Secured Arena");
+        snprintf((char *)(host_sd + 0x68), 16, "S3cr3t!");
+        ok("Secured Host Open(CREATE) == DP_OK", vcall(shost, 17, 2, open_a, "Sec Host Open") == DP_OK);
+
+        uint32_t sh_pid_va = hle_va(hle_alloc(4));
+        uint32_t sh_cp[5] = { sh_pid_va, s_vesp_s, s_vesp_l, 0, 1u };
+        ok("Secured Host CreatePlayer == DP_OK", vcall(shost, 5, 5, sh_cp, "Sec Host CreatePlayer") == DP_OK);
+        uint32_t sh_pid = MEM32(sh_pid_va);
+
+        /* (i-a) Raw UDP DP1Q -> DP1A must have ALL 16 bytes of szPassword zeroed! */
+        int ufd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        ok("raw UDP probe socket created", ufd >= 0);
+        if (ufd >= 0) {
+            struct timeval tv = { 1, 0 };
+            setsockopt(ufd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            uint8_t q[24];
+            memset(q, 0, sizeof q);
+            memcpy(q, "DP1Q", 4);
+            uint32_t ver = 1;
+            memcpy(q + 4, &ver, 4);
+            memcpy(q + 8, app_guid, 16);
+            struct sockaddr_in dst;
+            memset(&dst, 0, sizeof dst);
+            dst.sin_family = AF_INET;
+            dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            dst.sin_port = htons((uint16_t)(port2 + 1u));
+            (void)sendto(ufd, q, sizeof q, 0, (struct sockaddr *)&dst, sizeof dst);
+            uint8_t rep[136];
+            memset(rep, 0xAA, sizeof rep);
+            ssize_t rr = recvfrom(ufd, rep, sizeof rep, 0, NULL, NULL);
+            close(ufd);
+            int pw_zero = 1;
+            for (int k = 0; k < 16; k++) if (rep[12 + 0x68 + k] != 0) pw_zero = 0;
+            ok("DP1A UDP discovery reply does NOT leak szPassword",
+               rr == 136 && memcmp(rep, "DP1A", 4) == 0 && pw_zero);
+        }
+
+        /* (i-b) EnumSessions + wrong/empty password rejected with DPERR_INVALIDPASSWORD */
+        g_sess_count = 0; g_sess_timedout = 0;
+        memset(g_sess_desc, 0xCC, sizeof g_sess_desc);
+        ok("Secured EnumSessions == DP_OK", vcall(sjoiner, 11, 5, es_a, "Sec EnumSessions") == DP_OK);
+        ok("Secured EnumSessions discovered 1 session with empty password",
+           g_sess_count == 1 && g_sess_desc[0x68] == 0);
+
+        memcpy(join_sd, g_sess_desc, 0x7C);
+        MEM32(join_sd_va + 0x20) = DPOPEN_OPENSESSION;
+        memset(join_sd + 0x68, 0, 16);
+        ok("Join with empty password rejected with DPERR_INVALIDPASSWORD",
+           vcall(sjoiner, 17, 2, jopen_a, "Sec Join empty pw") == DPERR_INVALIDPASSWORD);
+
+        snprintf((char *)(join_sd + 0x68), 16, "WrongPass");
+        ok("Join with wrong password rejected with DPERR_INVALIDPASSWORD",
+           vcall(sjoiner, 17, 2, jopen_a, "Sec Join wrong pw") == DPERR_INVALIDPASSWORD);
+
+        /* (i-c) Right password succeeds */
+        snprintf((char *)(join_sd + 0x68), 16, "S3cr3t!");
+        ok("Join with matching password == DP_OK",
+           vcall(sjoiner, 17, 2, jopen_a, "Sec Join right pw") == DP_OK);
+        ok("Sec Joiner Close == DP_OK", vcall(sjoiner, 4, 1, &close_flag, "Sec Joiner Close") == DP_OK);
+
+        /* (ii) & (iii) Raw TCP peer: non-NUL-terminated player name + spoofed from_id */
+        int rfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        ok("raw TCP socket created", rfd >= 0);
+        if (rfd >= 0) {
+            struct sockaddr_in sa;
+            memset(&sa, 0, sizeof sa);
+            sa.sin_family = AF_INET;
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            sa.sin_port = htons(port2);
+            ok("raw TCP connected to secured host", connect(rfd, (struct sockaddr *)&sa, sizeof sa) == 0);
+
+            /* Send DP1_W_HELLO with valid password */
+            struct { uint32_t len, type, from, to; uint8_t guid[16]; char pw[16]; } hello;
+            memset(&hello, 0, sizeof hello);
+            hello.len = 32; hello.type = 1; hello.from = 0; hello.to = 0;
+            memcpy(hello.guid, app_guid, 16);
+            snprintf(hello.pw, sizeof hello.pw, "S3cr3t!");
+            ok("raw HELLO sent", send(rfd, &hello, sizeof hello, 0) == (ssize_t)sizeof hello);
+
+            uint32_t whdr[4] = { 0 };
+            ssize_t hr_n = recv(rfd, whdr, sizeof whdr, MSG_WAITALL);
+            ok("raw client received DP1_W_WELCOME", hr_n == 16 && whdr[1] == 2u && whdr[2] >= 2u);
+            uint32_t raw_node = whdr[2];
+            if (whdr[0] > 0 && whdr[0] <= 65536) {
+                uint8_t *dump = (uint8_t *)malloc(whdr[0]);
+                if (dump) { (void)recv(rfd, dump, whdr[0], MSG_WAITALL); free(dump); }
+            }
+
+            /* (iii) Send DP1_W_ADD_PLAYER with non-NUL-terminated 20-byte short & 52-byte long names */
+            struct { uint32_t len, type, from, to; uint32_t dpid, is_p; char sn[20]; char ln[52]; } addf;
+            uint32_t raw_pid = (raw_node << 16) | 1u;
+            addf.len = 80; addf.type = 3; addf.from = raw_pid; addf.to = 0;
+            addf.dpid = raw_pid; addf.is_p = 1;
+            memset(addf.sn, 'X', 20);  /* intentionally NO NUL terminator! */
+            memset(addf.ln, 'Y', 52);  /* intentionally NO NUL terminator! */
+            ok("raw unterminated ADD_PLAYER sent", send(rfd, &addf, sizeof addf, 0) == (ssize_t)sizeof addf);
+
+            uint32_t rhr = wait_recv(shost, from_va, sh_pid_va, DPRECEIVE_TOPLAYER, buf_va, sz_va, 256, 2000);
+            ok("Host NUL-terminated wire short/long player names safely",
+               rhr == DP_OK && MEM32(buf_va) == DPSYS_ADDPLAYER && MEM32(buf_va + 8) == raw_pid &&
+               buf[0x40 + 19] == 0 && strlen((const char *)(buf + 0x40)) == 19 &&
+               buf[0x0C + 51] == 0 && strlen((const char *)(buf + 0x0C)) == 51);
+
+            /* (ii-a) Spoofed DP1_W_DATA claiming from_id == sh_pid (host's player!) must be DROPPED */
+            struct { uint32_t len, type, from, to; char data[16]; } df;
+            memset(&df, 0, sizeof df);
+            df.len = 13; df.type = 8; df.from = sh_pid; df.to = 0;
+            memcpy(df.data, "SPOOFED_HOST", 13);
+            (void)send(rfd, &df, 16 + 13, 0);
+
+            /* Also spoofed DP1_W_DATA with bogus nonexistent player ID from another node */
+            df.from = 0x00090001u;
+            memcpy(df.data, "SPOOFED_FAKE", 13);
+            (void)send(rfd, &df, 16 + 13, 0);
+
+            /* (ii-b) Spoofed DP1_W_DEL_PLAYER attempting to delete sh_pid (host's player!) must be DROPPED */
+            uint32_t del_spoof[4] = { 0, 4u /* DP1_W_DEL_PLAYER */, sh_pid, 1u };
+            (void)send(rfd, del_spoof, sizeof del_spoof, 0);
+
+            /* Follow with legitimate DP1_W_DATA from raw_pid so we synchronize deterministically */
+            df.len = 15; df.type = 8; df.from = raw_pid; df.to = sh_pid;
+            memcpy(df.data, "LEGIT_SENTINEL", 15);
+            (void)send(rfd, &df, 16 + 15, 0);
+
+            rhr = wait_recv(shost, from_va, sh_pid_va, DPRECEIVE_TOPLAYER, buf_va, sz_va, 256, 2000);
+            ok("Host dropped spoofed DP1_W_DATA & DP1_W_DEL_PLAYER and delivered only LEGIT_SENTINEL",
+               rhr == DP_OK && MEM32(from_va) == raw_pid && strcmp((const char *)buf, "LEGIT_SENTINEL") == 0);
+
+            /* Confirm sh_pid is still alive on Host */
+            MEM32(flen_va) = 32u; MEM32(llen_va) = 64u;
+            uint32_t gpn_sh[5] = { sh_pid, fbuf_va, flen_va, lbuf_va, llen_va };
+            ok("Host player survived spoofed DP1_W_DEL_PLAYER",
+               vcall(shost, 15, 5, gpn_sh, "Host GetPlayerName after spoof") == DP_OK &&
+               strcmp((const char *)hle_ptr(fbuf_va), "Vespera") == 0);
+
+            close(rfd);
+        }
+
+        ok("Sec Host Close == DP_OK", vcall(shost, 4, 1, &close_flag, "Sec Host Close") == DP_OK);
+
+        /* (iv) Explicit opt-in hle_dplay1_set_bind("0.0.0.0") binds INADDR_ANY */
+        uint16_t port3 = pick_ephemeral_port();
+        hle_dplay1_set_bind("0.0.0.0");
+        hle_dplay1_set_config("127.0.0.1", port3);
+        memset(host_sd, 0, 0x7C);
+        MEM32(host_sd_va + 0x00) = 0x7Cu;
+        memcpy(host_sd + 0x04, app_guid, 16);
+        MEM32(host_sd_va + 0x18) = 8u;
+        MEM32(host_sd_va + 0x20) = DPOPEN_CREATESESSION;
+        ok("Opt-in 0.0.0.0 Host Open(CREATE) == DP_OK", vcall(shost, 17, 2, open_a, "Opt-in 0.0.0.0 Open") == DP_OK);
+        uint32_t lan_ip = 0xFFFFFFFFu; uint16_t lan_port = 0;
+        ok("hle_dplay1_set_bind(0.0.0.0) binds INADDR_ANY (getsockname == 0.0.0.0)",
+           hle_dplay1_get_listen_addr(&lan_ip, &lan_port) == 1 &&
+           lan_ip == htonl(INADDR_ANY) && lan_port == port3);
+        ok("Opt-in Host Close == DP_OK", vcall(shost, 4, 1, &close_flag, "Opt-in Host Close") == DP_OK);
+        hle_dplay1_set_bind(NULL);
+
+        ok("Sec Host Release == 0", vcall(shost, 2, 0, NULL, "Sec Host Release") == 0);
+        ok("Sec Joiner Release == 0", vcall(sjoiner, 2, 0, NULL, "Sec Joiner Release") == 0);
+    }
 
     printf(fails ? "dplay1_selftest: %d failed\n" : "dplay1_selftest: ok\n", fails);
     return fails != 0;

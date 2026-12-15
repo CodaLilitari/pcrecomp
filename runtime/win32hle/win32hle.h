@@ -404,6 +404,8 @@ void hle_joy_set_provider(int (*present)(int id), int (*poll)(int id, hle_joy_st
 extern const win32hle_shim win32hle_dplay1[];
 void hle_dplay1_register(void);
 void hle_dplay1_set_config(const char *host, uint16_t port);
+void hle_dplay1_set_bind(const char *bind_addr);        /* default "127.0.0.1"; also honors HB_MP_BIND */
+int  hle_dplay1_get_listen_addr(uint32_t *ipv4_be, uint16_t *port); /* getsockname() of active host TCP listener */
 /* The SDL2 display and input for a DirectDraw game (screen.c): installs
  * itself as the pump hook. headless: no window (a script drives input). */
 int  hle_screen_open(const char *title, int fullscreen, int headless);

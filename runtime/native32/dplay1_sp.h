@@ -17,6 +17,7 @@ extern "C" {
 void *__cdecl dplay1_sp_create(const GUID *guid);
 int           dplay1_sp_is_dll(const char *name);
 void          dplay1_sp_set_config(const char *host, uint16_t port);
+void          dplay1_sp_set_bind(const char *bind_addr);
 #ifdef __cplusplus
 }
 #endif
