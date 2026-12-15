@@ -1749,7 +1749,7 @@ static void dp1_Receive(void) {
             if (m->size) memcpy(hle_ptr(data_va), m->data, m->size);
             MEM32(size_va) = m->size;
             if (from_va) MEM32(from_va) = m->from;
-            if (to_va) MEM32(to_va) = m->to;
+            if (to_va) MEM32(to_va) = m->to ? m->to : want_to;
             if (!(flags & DPRECEIVE_PEEK)) {
                 if (prev) prev->next = m->next;
                 else inst->msg_head = m->next;

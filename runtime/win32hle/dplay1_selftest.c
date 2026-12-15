@@ -284,17 +284,19 @@ int main(void) {
     uint32_t join_pid = MEM32(join_pid_va);
     ok("Joiner player id distinct from Host", join_pid != 0 && join_pid != host_pid);
 
-    /* 8. Both Host and Joiner receive DPSYS_ADDPLAYER */
+    /* 8. Both Host and Joiner receive DPSYS_ADDPLAYER.
+     * Pass host_pid_va / join_pid_va directly as lpidTo (matching Hellbender's
+     * &g_myPlayerId pattern at 0x49b1e1) to verify system messages (m->to == 0)
+     * NEVER clobber the caller's player ID! */
     uint32_t from_va = hle_va(hle_alloc(4));
-    uint32_t to_va   = hle_va(hle_alloc(4));
     uint32_t sz_va   = hle_va(hle_alloc(4));
     uint8_t *buf     = (uint8_t *)hle_alloc(256);
     uint32_t buf_va  = hle_va(buf);
 
-    /* Host receives DPSYS_ADDPLAYER for Pilot2 */
-    MEM32(to_va) = host_pid;
-    uint32_t hr = wait_recv(host, from_va, to_va, DPRECEIVE_TOPLAYER, buf_va, sz_va, 256, 2000);
+    /* Host receives DPSYS_ADDPLAYER for Pilot2 using &host_pid directly */
+    uint32_t hr = wait_recv(host, from_va, host_pid_va, DPRECEIVE_TOPLAYER, buf_va, sz_va, 256, 2000);
     ok("Host received DPSYS_ADDPLAYER", hr == DP_OK);
+    ok("Host ADDPLAYER preserved &host_pid (not clobbered to 0)", MEM32(host_pid_va) == host_pid);
     ok("Host ADDPLAYER from==0, size==0x58", MEM32(from_va) == 0 && MEM32(sz_va) == 0x58u);
     ok("Host ADDPLAYER dwType==3, playerType==1, id==join_pid",
        MEM32(buf_va) == DPSYS_ADDPLAYER && MEM32(buf_va + 4) == 1u && MEM32(buf_va + 8) == join_pid);
@@ -308,30 +310,30 @@ int main(void) {
     ok("Joiner GetMessageCount == DP_OK", vcall(joiner, 13, 2, mc_a, "GetMessageCount") == DP_OK);
     ok("Joiner has >= 1 queued message", MEM32(cnt_va) >= 1u);
 
-    MEM32(to_va) = join_pid;
     MEM32(sz_va) = 4u;
-    uint32_t small_a[5] = { from_va, to_va, DPRECEIVE_TOPLAYER, buf_va, sz_va };
+    uint32_t small_a[5] = { from_va, join_pid_va, DPRECEIVE_TOPLAYER, buf_va, sz_va };
     ok("Receive too-small returns DPERR_BUFFERTOOSMALL + required size",
        vcall(joiner, 18, 5, small_a, "Receive small") == DPERR_BUFFERTOOSMALL && MEM32(sz_va) == 0x58u);
+    ok("Receive too-small preserved &join_pid", MEM32(join_pid_va) == join_pid);
 
-    MEM32(to_va) = join_pid;
     MEM32(sz_va) = 256u;
-    uint32_t peek_a[5] = { from_va, to_va, DPRECEIVE_TOPLAYER | DPRECEIVE_PEEK, buf_va, sz_va };
+    uint32_t peek_a[5] = { from_va, join_pid_va, DPRECEIVE_TOPLAYER | DPRECEIVE_PEEK, buf_va, sz_va };
     ok("Receive PEEK succeeds", vcall(joiner, 18, 5, peek_a, "Receive peek") == DP_OK);
+    ok("PEEK preserved &join_pid (not clobbered to 0)", MEM32(join_pid_va) == join_pid);
     ok("PEEK saw DPSYS_ADDPLAYER for Vespera",
        MEM32(buf_va) == DPSYS_ADDPLAYER && MEM32(buf_va + 8) == host_pid);
 
-    /* Real consume after PEEK */
-    MEM32(to_va) = join_pid;
-    hr = wait_recv(joiner, from_va, to_va, DPRECEIVE_TOPLAYER, buf_va, sz_va, 256, 2000);
+    /* Real consume after PEEK using &join_pid directly */
+    hr = wait_recv(joiner, from_va, join_pid_va, DPRECEIVE_TOPLAYER, buf_va, sz_va, 256, 2000);
     ok("Joiner consumed DPSYS_ADDPLAYER after PEEK", hr == DP_OK);
+    ok("Joiner ADDPLAYER preserved &join_pid (not clobbered to 0)", MEM32(join_pid_va) == join_pid);
     ok("Joiner ADDPLAYER shortName==Vespera, longName==Vespera Commander",
        strcmp((const char *)(buf + 0x40), "Vespera") == 0 &&
        strcmp((const char *)(buf + 0x0C), "Vespera Commander") == 0);
 
     /* Queue is now empty -> DPERR_NOMESSAGES */
     MEM32(sz_va) = 256u;
-    uint32_t empty_a[5] = { from_va, to_va, DPRECEIVE_ALL, buf_va, sz_va };
+    uint32_t empty_a[5] = { from_va, join_pid_va, DPRECEIVE_ALL, buf_va, sz_va };
     ok("Joiner Receive empty == DPERR_NOMESSAGES",
        vcall(joiner, 18, 5, empty_a, "Receive empty") == DPERR_NOMESSAGES);
 
@@ -354,51 +356,51 @@ int main(void) {
        strcmp((const char *)hle_ptr(fbuf_va), "Vespera") == 0 &&
        strcmp((const char *)hle_ptr(lbuf_va), "Vespera Commander") == 0);
 
-    /* 10. Bidirectional Send/Receive: Unicast Host -> Joiner */
+    /* 10. Bidirectional Send/Receive using MEM32(host_pid_va) & MEM32(join_pid_va) directly
+     * without restoring them (Hellbender regression check!). */
     const char *msg1 = "HELLO_FROM_VESPERA";
     uint32_t m1_va = hle_guest_strdup(msg1);
-    uint32_t s1_a[5] = { host_pid, join_pid, 1u, m1_va, (uint32_t)strlen(msg1) + 1u };
+    uint32_t s1_a[5] = { MEM32(host_pid_va), MEM32(join_pid_va), 1u, m1_va, (uint32_t)strlen(msg1) + 1u };
     ok("Host unicast Send == DP_OK", vcall(host, 22, 5, s1_a, "Host Send unicast") == DP_OK);
-    MEM32(to_va) = join_pid;
-    hr = wait_recv(joiner, from_va, to_va, DPRECEIVE_TOPLAYER, buf_va, sz_va, 256, 2000);
+    hr = wait_recv(joiner, from_va, join_pid_va, DPRECEIVE_TOPLAYER, buf_va, sz_va, 256, 2000);
     ok("Joiner received Host unicast",
-       hr == DP_OK && MEM32(from_va) == host_pid && MEM32(to_va) == join_pid &&
+       hr == DP_OK && MEM32(from_va) == host_pid && MEM32(join_pid_va) == join_pid &&
        strcmp((const char *)buf, msg1) == 0);
 
     /* Unicast Joiner -> Host */
     const char *msg2 = "ACK_FROM_PILOT2";
     uint32_t m2_va = hle_guest_strdup(msg2);
-    uint32_t s2_a[5] = { join_pid, host_pid, 1u, m2_va, (uint32_t)strlen(msg2) + 1u };
+    uint32_t s2_a[5] = { MEM32(join_pid_va), MEM32(host_pid_va), 1u, m2_va, (uint32_t)strlen(msg2) + 1u };
     ok("Joiner unicast Send == DP_OK", vcall(joiner, 22, 5, s2_a, "Joiner Send unicast") == DP_OK);
-    MEM32(to_va) = host_pid;
-    hr = wait_recv(host, from_va, to_va, DPRECEIVE_TOPLAYER, buf_va, sz_va, 256, 2000);
+    hr = wait_recv(host, from_va, host_pid_va, DPRECEIVE_TOPLAYER, buf_va, sz_va, 256, 2000);
     ok("Host received Joiner unicast",
-       hr == DP_OK && MEM32(from_va) == join_pid && MEM32(to_va) == host_pid &&
+       hr == DP_OK && MEM32(from_va) == join_pid && MEM32(host_pid_va) == host_pid &&
        strcmp((const char *)buf, msg2) == 0);
 
     /* Broadcast Host -> DPID_ALLPLAYERS (0) */
     const char *msg3 = "BROADCAST_HOST_LAUNCH";
     uint32_t m3_va = hle_guest_strdup(msg3);
-    uint32_t s3_a[5] = { host_pid, 0u, 4u, m3_va, (uint32_t)strlen(msg3) + 1u };
+    uint32_t s3_a[5] = { MEM32(host_pid_va), 0u, 4u, m3_va, (uint32_t)strlen(msg3) + 1u };
     ok("Host broadcast Send == DP_OK", vcall(host, 22, 5, s3_a, "Host Send bcast") == DP_OK);
-    MEM32(to_va) = join_pid;
-    hr = wait_recv(joiner, from_va, to_va, DPRECEIVE_TOPLAYER, buf_va, sz_va, 256, 2000);
+    hr = wait_recv(joiner, from_va, join_pid_va, DPRECEIVE_TOPLAYER, buf_va, sz_va, 256, 2000);
     ok("Joiner received Host broadcast",
-       hr == DP_OK && MEM32(from_va) == host_pid && strcmp((const char *)buf, msg3) == 0);
+       hr == DP_OK && MEM32(from_va) == host_pid && MEM32(join_pid_va) == join_pid &&
+       strcmp((const char *)buf, msg3) == 0);
     /* Host should NOT receive its own broadcast */
     MEM32(sz_va) = 256u;
+    uint32_t host_empty_a[5] = { from_va, host_pid_va, DPRECEIVE_ALL, buf_va, sz_va };
     ok("Host does not self-echo broadcast",
-       vcall(host, 18, 5, empty_a, "Host no self-echo") == DPERR_NOMESSAGES);
+       vcall(host, 18, 5, host_empty_a, "Host no self-echo") == DPERR_NOMESSAGES);
 
     /* Broadcast Joiner -> DPID_ALLPLAYERS (0) */
     const char *msg4 = "BROADCAST_PILOT2_READY";
     uint32_t m4_va = hle_guest_strdup(msg4);
-    uint32_t s4_a[5] = { join_pid, 0u, 4u, m4_va, (uint32_t)strlen(msg4) + 1u };
+    uint32_t s4_a[5] = { MEM32(join_pid_va), 0u, 4u, m4_va, (uint32_t)strlen(msg4) + 1u };
     ok("Joiner broadcast Send == DP_OK", vcall(joiner, 22, 5, s4_a, "Joiner Send bcast") == DP_OK);
-    MEM32(to_va) = host_pid;
-    hr = wait_recv(host, from_va, to_va, DPRECEIVE_TOPLAYER, buf_va, sz_va, 256, 2000);
+    hr = wait_recv(host, from_va, host_pid_va, DPRECEIVE_TOPLAYER, buf_va, sz_va, 256, 2000);
     ok("Host received Joiner broadcast",
-       hr == DP_OK && MEM32(from_va) == join_pid && strcmp((const char *)buf, msg4) == 0);
+       hr == DP_OK && MEM32(from_va) == join_pid && MEM32(host_pid_va) == host_pid &&
+       strcmp((const char *)buf, msg4) == 0);
 
     /* 11. SetPlayerName + EnableNewPlayers */
     uint32_t s_new_s = hle_guest_strdup("Ace2");
@@ -427,22 +429,23 @@ int main(void) {
        vcall(host, 5, 5, cp_deny, "CreatePlayer disabled") == DPERR_CANTCREATEPLAYER);
     ok("Host EnableNewPlayers(1) == DP_OK", vcall(host, 8, 1, &en_on, "EnableNewPlayers(1)") == DP_OK);
 
-    /* 12. DestroyPlayer -> Host receives DPSYS_DELETEPLAYER */
+    /* 12. DestroyPlayer -> Host receives DPSYS_DELETEPLAYER (preserving &host_pid!) */
     uint32_t dp_a[2] = { join_pid, 1u };
     ok("Joiner DestroyPlayer == DP_OK", vcall(joiner, 7, 2, dp_a, "Joiner DestroyPlayer") == DP_OK);
-    MEM32(to_va) = host_pid;
-    hr = wait_recv(host, from_va, to_va, DPRECEIVE_TOPLAYER, buf_va, sz_va, 256, 2000);
+    hr = wait_recv(host, from_va, host_pid_va, DPRECEIVE_TOPLAYER, buf_va, sz_va, 256, 2000);
     ok("Host received DPSYS_DELETEPLAYER",
        hr == DP_OK && MEM32(from_va) == 0 && MEM32(sz_va) == 8u &&
        MEM32(buf_va) == DPSYS_DELETEPLAYER && MEM32(buf_va + 4) == join_pid);
+    ok("Host DELETEPLAYER preserved &host_pid", MEM32(host_pid_va) == host_pid);
 
-    /* 13. Host Close -> Joiner receives DPSYS_SESSIONLOST (after any Host DEL_PLAYER) -> Close & Release */
+    /* 13. Host Close -> Joiner receives DPSYS_SESSIONLOST (preserving &join_pid even under DPRECEIVE_ALL!) */
     uint32_t close_flag = 0u;
     ok("Host Close == DP_OK", vcall(host, 4, 1, &close_flag, "Host Close") == DP_OK);
     int got_lost = 0;
     for (int step = 0; step < 4; step++) {
-        hr = wait_recv(joiner, from_va, to_va, DPRECEIVE_ALL, buf_va, sz_va, 256, 2000);
+        hr = wait_recv(joiner, from_va, join_pid_va, DPRECEIVE_ALL, buf_va, sz_va, 256, 2000);
         if (hr != DP_OK) break;
+        ok("Joiner DPRECEIVE_ALL preserved &join_pid", MEM32(join_pid_va) == join_pid);
         if (MEM32(from_va) == 0 && MEM32(buf_va) == DPSYS_SESSIONLOST) {
             got_lost = 1;
             break;

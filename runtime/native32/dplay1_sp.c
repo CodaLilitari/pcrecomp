@@ -1633,7 +1633,7 @@ static HRESULT WINAPI dp1_Receive(dp1_inst_t *self, DWORD *lpidFrom, DWORD *lpid
             if (m->size) memcpy(lpData, m->data, m->size);
             *lpdwSize = m->size;
             if (lpidFrom) *lpidFrom = m->from;
-            if (lpidTo) *lpidTo = m->to;
+            if (lpidTo) *lpidTo = m->to ? m->to : want_to;
             if (!(dwFlags & DPRECEIVE_PEEK)) {
                 if (prev) prev->next = m->next;
                 else self->msg_head = m->next;
