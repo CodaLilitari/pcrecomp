@@ -131,6 +131,7 @@ typedef struct {
     int used, cls, kind, destroying;
     uint32_t hwnd, proc, parent, owner, style, exstyle, id, user, hinst, font, menu;
     uint32_t thread;                     /* the thread that made it: its messages run there */
+    int owner_hid;                       /* hidden by its owner's ShowOwnedPopups(FALSE): its TRUE shows it */
     int x, y, w, h;                      /* relative to the parent's client area; a top-level's to the screen */
     uint32_t dlgproc, msgresult, dlguser;
     int dlg_ended; uint32_t dlg_result;
@@ -856,6 +857,7 @@ uint8_t hle_input_vk(uint32_t vk) { return g_keys[vk & 0xFF]; }
 void hle_input_key_state(uint32_t vk, int down) { if (down) g_keys[vk & 0xFF] |= 0x80; else g_keys[vk & 0xFF] &= 1; }
 
 /* ---- DefWindowProc ---- */
+static uint32_t show_window(uint32_t h, uint32_t cmd);
 static uint32_t def_proc(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
     win_t *x = W(h);
     if (!x) return 0;
@@ -864,6 +866,11 @@ static uint32_t def_proc(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
     case WM_PAINT: x->inval = 0; return 0;
     case WM_ERASEBKGND: return 1;
     case WM_CLOSE: destroy(h); return 0;
+    case WM_SHOWWINDOW:                                  /* lParam set: ShowOwnedPopups's, not ShowWindow's */
+        if (!l || !x->owner || (w != 0) == ((x->style & WS_VISIBLE) != 0) || (w && !x->owner_hid)) return 0;
+        x->owner_hid = !w;
+        show_window(h, w ? 4u /*SW_SHOWNOACTIVATE*/ : 0u /*SW_HIDE*/);
+        return 0;
     case WM_NCHITTEST: return 1;                         /* HTCLIENT */
     case WM_SETTEXT:
         snprintf(x->text, sizeof x->text, "%s", l ? (const char *)hle_ptr(l) : "");
@@ -904,6 +911,27 @@ static void p_MDIClient(void) {
             (int)MEM32(cs + 12), (int)MEM32(cs + 16), (int)MEM32(cs + 20), (int)MEM32(cs + 24),
             h, 0, MEM32(cs + 8), cs);
         RET(child, 4);
+    }
+    /* WM_MDIDESTROY: the child in wParam. MFC closes a document's frame this
+     * way (CMDIChildWnd::DestroyWindow), and CDocument::OnCloseDocument sends
+     * it again for as long as the view is still there. */
+    if (m == 0x0221u) {
+        win_t *c = W(w);
+        if (c && c->parent == h) {
+            win_t *x = W(h);
+            int was_active = (x && x->extra[0] == w);
+            if (was_active) x->extra[0] = 0;
+            destroy(w);
+            if (was_active) {
+                uint32_t next = 0;
+                for (int i = 1; i < MAX_WIN; i++)
+                    if (g_win[i].used && g_win[i].parent == h) { next = g_win[i].hwnd; break; }
+                x = W(h);
+                if (x) x->extra[0] = next;
+                if (next && W(next)) hle_send(next, 0x0222u, 0, next);
+            }
+        }
+        RET(0, 4);
     }
     if (m == 0x0222u) {                                  /* WM_MDIACTIVATE: w=hwndChildToActivate */
         win_t *x = W(h);
@@ -1890,18 +1918,18 @@ static void u_EnableWindow(void) {
     if (!A32(1) && g_focus == A32(0)) g_focus = 0;
     RET((uint32_t)was_disabled, 2);
 }
-static void u_ShowWindow(void) {
-    win_t *x = W(A32(0));
-    if (!x) RET(0, 2);
-    int was = (x->style & WS_VISIBLE) != 0, show = A32(1) != 0;   /* SW_HIDE is 0 */
+static uint32_t show_window(uint32_t h, uint32_t cmd) {
+    win_t *x = W(h);
+    if (!x) return 0;
+    int was = (x->style & WS_VISIBLE) != 0, show = cmd != 0;   /* SW_HIDE is 0 */
     if (was && !show) uncover(x);
     if (show) x->style |= WS_VISIBLE; else x->style &= ~WS_VISIBLE;
     if (show != was) {
         hle_send(x->hwnd, WM_SHOWWINDOW, (uint32_t)show, 0);
-        if ((x = W(A32(0))) && show) invalidate(x, 1);
+        if ((x = W(h)) && show) invalidate(x, 1);
         if (hle_ui_paint_enabled()) hle_ui_paint_invalidate();
     }
-    if (x && show && !x->parent && A32(1) != 4 && A32(1) != 8) {   /* not SHOWNOACTIVATE / SHOWNA */
+    if (x && show && !x->parent && cmd != 4 && cmd != 8) {   /* not SHOWNOACTIVATE / SHOWNA */
         uint32_t old = g_active;
         g_active = x->hwnd;
         if (old != x->hwnd) {
@@ -1911,7 +1939,20 @@ static void u_ShowWindow(void) {
             if (!g_focus || !is_descendant(g_focus, x->hwnd)) set_focus(x->hwnd);
         }
     }
-    RET((uint32_t)was, 2);
+    return (uint32_t)was;
+}
+static void u_ShowWindow(void) { RET(show_window(A32(0), A32(1)), 2); }
+/* ShowOwnedPopups(owner, show): each shown window it owns told to hide
+ * (WM_SHOWWINDOW, lParam SW_PARENTCLOSING), or each so hidden told to come
+ * back (SW_PARENTOPENING); DefWindowProc does it, as on Windows. MFC's way
+ * out, CWinApp::HideApplication, calls it. */
+static void u_ShowOwnedPopups(void) {
+    uint32_t h = A32(0), show = A32(1) != 0;
+    if (!W(h)) RET(0, 2);
+    for (int i = 0; i < MAX_WIN; i++)
+        if (g_win[i].used && g_win[i].owner == h && (show ? g_win[i].owner_hid : (g_win[i].style & WS_VISIBLE) != 0))
+            hle_send(g_win[i].hwnd, WM_SHOWWINDOW, show, show ? 3u /*SW_PARENTOPENING*/ : 1u /*SW_PARENTCLOSING*/);
+    RET(1, 2);
 }
 static void u_UpdateWindow(void) {
     win_t *x = W(A32(0));
@@ -2859,6 +2900,7 @@ const win32hle_shim win32hle_user32[] = {
     { "SetActiveWindow", u_SetActiveWindow }, { "SetForegroundWindow", u_SetForegroundWindow },
     { "BringWindowToTop", u_BringWindowToTop }, { "EnableWindow", u_EnableWindow },
     { "IsWindowEnabled", u_IsWindowEnabled }, { "IsWindowVisible", u_IsWindowVisible }, { "IsWindow", u_IsWindow },
+    { "ShowOwnedPopups", u_ShowOwnedPopups },
     { "SetWindowPos", u_SetWindowPos }, { "MoveWindow", u_MoveWindow },
     { "BeginDeferWindowPos", u_BeginDeferWindowPos }, { "DeferWindowPos", u_DeferWindowPos },
     { "EndDeferWindowPos", u_EndDeferWindowPos },
