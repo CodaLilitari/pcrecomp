@@ -4,7 +4,9 @@
  * was found the hard way; the comments say which.
  */
 #define WIN32_LEAN_AND_MEAN
+#ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
+#endif
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -656,6 +658,48 @@ static native32_shim_t* g_shims;
 static int g_nshims;
 #define IS_SHIM_VA(va) (g_shim_page && (va) >= g_shim_page && (va) < g_shim_page + 0x10000u)
 
+static int is_code_ptr(uint32_t p, uint32_t stk_lo, uint32_t stk_hi) {
+    if (p < 0x00400000u || (p >= stk_lo && p < stk_hi)) return 0;
+    if (native32_in_guest(p)) return 1;
+    MEMORY_BASIC_INFORMATION mi;
+    if (!VirtualQuery((void*)(uintptr_t)p, &mi, sizeof mi) || mi.State != MEM_COMMIT || mi.Type != MEM_IMAGE)
+        return 0;
+    return (mi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+}
+
+/* Detect a by-value argument containing an inline self-pointer (MSVC's
+ * std::function keeps its small callable inline and stores a pointer back to
+ * it at the end of the buffer). Scanning every slot in [src, src+BRIDGE_SLOTS*4)
+ * false-positives on caller stack frames (saved ebp, stack out-params, SEH
+ * saved esp), eating IN_PLACE_ROOM on every nested Win32 callback until the
+ * 4 MB guest stack overflows. Require a backward-pointing 4-byte-aligned
+ * self-pointer (0x10..0x38 bytes back) whose target begins with a readable
+ * vtable pointer whose first 3 slots are valid code pointers. */
+static int is_in_place_arg(const uint32_t* src, uint32_t stk_lo, uint32_t stk_hi) {
+    uint32_t s = (uint32_t)(uintptr_t)src;
+    for (int k = 4; k < BRIDGE_SLOTS; k++) {
+        uint32_t v = src[k];
+        uint32_t slot = s + (uint32_t)k * 4u;
+        if ((v & 3u) || v < s || v >= slot) continue;
+        uint32_t dist = slot - v;
+        if (dist < 0x10u || dist > 0x38u) continue;
+        uint32_t vptr = *(const uint32_t*)(uintptr_t)v;
+        if ((vptr & 3u) || vptr < 0x00400000u || (vptr >= stk_lo && vptr < stk_hi)) continue;
+        if (!native32_in_guest(vptr) || !native32_in_guest(vptr + 8u)) {
+            MEMORY_BASIC_INFORMATION mi;
+            if (!VirtualQuery((void*)(uintptr_t)vptr, &mi, sizeof mi) || mi.State != MEM_COMMIT ||
+                mi.Type != MEM_IMAGE || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+                continue;
+            if ((uintptr_t)vptr + 12u > (uintptr_t)mi.BaseAddress + mi.RegionSize) continue;
+        }
+        const uint32_t* vt = (const uint32_t*)(uintptr_t)vptr;
+        if (is_code_ptr(vt[0], stk_lo, stk_hi) && is_code_ptr(vt[1], stk_lo, stk_hi) &&
+            is_code_ptr(vt[2], stk_lo, stk_hi))
+            return 1;
+    }
+    return 0;
+}
+
 static void native_bridge(void) {
     /* The guest's last error, as the previous native call left it: the trace
      * below and mach_leave's TlsGetValue would reset it before this call. */
@@ -685,12 +729,18 @@ static void native_bridge(void) {
     }
     g_cur_import = native32_name(fn);
     if (!g_cur_import) g_cur_import = "(native)";
-    /* Told by its mark: an argument word pointing back into the argument
-     * block (see the in-place call below). */
-    int in_place_call = 0;
-    for (int k = 0; k < BRIDGE_SLOTS && !in_place_call; k++)
-        in_place_call = src[k] - (uint32_t)(uintptr_t)src < BRIDGE_SLOTS * 4u;
-    if (in_place_call) g_esp -= IN_PLACE_ROOM;
+    /* Told by its mark: a by-value argument holding a self-pointer back into
+     * its inline callable (see the in-place call below). */
+    uint32_t stk_hi = g_fs_base ? MEM32(g_fs_base + 4) : 0;
+    uint32_t stk_lo = g_fs_base ? MEM32(g_fs_base + 8) : 0;
+    int in_place_call = is_in_place_arg(src, stk_lo, stk_hi);
+    uint32_t in_place_room = 0;
+    if (in_place_call) {
+        uint32_t avail = (stk_lo && g_esp > stk_lo + 0x20000u) ? (g_esp - stk_lo - 0x10000u) : 0;
+        in_place_room = avail >= IN_PLACE_ROOM ? IN_PLACE_ROOM : (avail / 2u) & ~0xFu;
+        if (!in_place_room) in_place_call = 0;
+        else g_esp -= in_place_room;
+    }
     mach_leave();
     SetLastError(guest_error);
     /* The locals are reached through whatever base register the compiler
@@ -730,6 +780,7 @@ static void native_bridge(void) {
         tib->StackLimit = mbi.AllocationBase;
         tib->StackBase = (char*)mbi.BaseAddress + mbi.RegionSize;
         __asm {
+            fnstcw cw0
             fnstsw ax
             mov  sw0, ax
             mov  edx, src
@@ -752,6 +803,7 @@ static void native_bridge(void) {
             mov  r_eax, eax
             mov  r_edx, edx
             mov  after, ecx
+            fldcw cw0
             fxam
             fnstsw ax
             mov  sw1, ax
@@ -817,7 +869,7 @@ static void native_bridge(void) {
      * itself and back out of FindNextFileA. */
     DWORD last_error = GetLastError();
     mach_enter();
-    if (in_place_call) g_esp += IN_PLACE_ROOM;
+    if (in_place_call) g_esp += in_place_room;
     if (st_ret) fp_push_impl(g_st, &g_fp_top, r_st);
     g_cur_import = saved_import;
     g_eax = r_eax;
@@ -2470,6 +2522,7 @@ int native32_headless(void) {
     si.lpDesktop = name;
     if (!CreateProcessA(NULL, GetCommandLineA(), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
         fprintf(stderr, "[headless] CreateProcess failed (%lu)\n", GetLastError());
+        SetEnvironmentVariableA("NATIVE32_HEADLESS", NULL);
         CloseDesktop(desk);
         return -1;
     }
@@ -2478,6 +2531,11 @@ int native32_headless(void) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     CloseDesktop(desk);
+    /* Callers test `(rc = native32_headless()) >= 0` to distinguish parent from
+     * child (-1). Never return < 0 after running the child (e.g. -1 / 0xFFFFFFFF
+     * from an MFC app's Game -> Exit, or an NTSTATUS fault 0xC0000005), or the
+     * parent falls through and launches the game a second time on the real desktop. */
+    if ((int)rc < 0) return (int)((rc & 0xFFu) ? (rc & 0xFFu) : 1u);
     return (int)rc;
 }
 
