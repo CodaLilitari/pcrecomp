@@ -17,7 +17,7 @@ enum {
 
 /* Snapshot of a window/control for ui_paint.c */
 typedef struct {
-    uint32_t hwnd, parent, owner, style, exstyle, id, font, menu, hinst;
+    uint32_t hwnd, parent, owner, style, exstyle, id, font, menu, hinst, proc;
     int      kind;
     int      x, y, w, h;           /* relative to parent client (or screen for top-level) */
     int      ox, oy;               /* client origin in screen coords */
@@ -66,5 +66,7 @@ uint32_t hle_ui_send_notify(uint32_t hwnd, uint32_t from_hwnd, uint32_t from_id,
 uint32_t hle_ui_get_msgresult(uint32_t dlg);
 void     hle_ui_set_msgresult(uint32_t dlg, uint32_t v);
 uint32_t hle_ui_load_bitmap_res(uint32_t hinst, uint32_t id);
+int      hle_ui_static_paint_dispatch(uint32_t hwnd);    /* 1 if subclass handled WM_PAINT, 0 if fell through to hle.Static */
+int      hle_smack_active(void);                         /* smack.c: 1 while any Smacker movie handle is open */
 
 #endif /* WIN32HLE_UI_INTERNAL_H */

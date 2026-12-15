@@ -18,6 +18,7 @@
 #define DLGPROC_VA    0x00401200u
 #define PS0PROC_VA    0x00401300u
 #define PS1PROC_VA    0x00401400u
+#define SUBSTAT_VA    0x00401500u
 
 #define WS_CHILD      0x40000000u
 #define WS_VISIBLE    0x10000000u
@@ -64,7 +65,9 @@ static uint32_t VA_PeekMessageA, VA_DispatchMessageA, VA_CreateSolidBrush, VA_Fi
 static uint32_t VA_DrawTextA, VA_ExtTextOutA, VA_SetBkColor;
 static uint32_t VA_CreateMenu, VA_CreatePopupMenu, VA_AppendMenuA, VA_SetMenu, VA_TrackPopupMenu;
 static uint32_t VA_CreatePropertySheetPageA, VA_PropertySheetA;
-static uint32_t VA_DefWindowProcA;
+static uint32_t VA_DefWindowProcA, VA_GetStockObject, VA_SelectObject, VA_CreateBitmap;
+static uint32_t VA_SetWindowLongA, VA_ShowWindow, VA_GetMenu, VA_SetTextColor;
+static uint32_t VA_BeginPaint, VA_EndPaint;
 
 /* Observed guest events */
 static int      g_od_calls;
@@ -74,6 +77,7 @@ static uint32_t g_last_cmd;
 static int      g_ps0_init, g_ps0_setact, g_ps0_killact, g_ps0_apply;
 static int      g_ps1_init, g_ps1_setact, g_ps1_apply;
 static int      g_dlg_closed;
+static int      g_substat_paints;
 
 static void guest_call(void) {
     GUEST_PROLOGUE(ENTRY_VA);
@@ -144,14 +148,44 @@ static void ps1_dlgproc(void) {
     esp += 4 + 16;
 }
 
+static void substat_wndproc(void) {
+    GUEST_PROLOGUE(SUBSTAT_VA);
+    uint32_t hwnd = MEM32(esp + 4), msg = MEM32(esp + 8), wp = MEM32(esp + 12), lp = MEM32(esp + 16);
+    if (msg == 0x000Fu /* WM_PAINT */) {
+        g_substat_paints++;
+        uint32_t ps = hle_va(hle_alloc(64));
+        PUSH32(esp, ps); PUSH32(esp, hwnd);
+        RECOMP_ICALL(VA_BeginPaint);
+        uint32_t hdc = eax;
+        uint32_t r = hle_va(hle_alloc(16));
+        MEM32(r) = 0; MEM32(r + 4) = 0; MEM32(r + 8) = 80; MEM32(r + 12) = 18;
+        /* Paint pure cyan (COLORREF 0x00FFFF00 -> RGB 0x00FFFF) so default black text would be caught */
+        PUSH32(esp, 0x00FFFF00u);
+        RECOMP_ICALL(VA_CreateSolidBrush);
+        uint32_t br = eax;
+        PUSH32(esp, br); PUSH32(esp, r); PUSH32(esp, hdc);
+        RECOMP_ICALL(VA_FillRect);
+        PUSH32(esp, br);
+        RECOMP_ICALL(VA_DeleteObject);
+        PUSH32(esp, ps); PUSH32(esp, hwnd);
+        RECOMP_ICALL(VA_EndPaint);
+        eax = 0;
+    } else {
+        PUSH32(esp, lp); PUSH32(esp, wp); PUSH32(esp, msg); PUSH32(esp, hwnd);
+        RECOMP_ICALL(VA_DefWindowProcA);
+    }
+    esp += 4 + 16;
+}
+
 const recomp_dispatch_entry_t recomp_dispatch_table[] = {
     { ENTRY_VA,    guest_call },
     { MAINPROC_VA, main_wndproc },
     { DLGPROC_VA,  dlg_wndproc },
     { PS0PROC_VA,  ps0_dlgproc },
     { PS1PROC_VA,  ps1_dlgproc },
+    { SUBSTAT_VA,  substat_wndproc },
 };
-const uint32_t recomp_dispatch_count = 5;
+const uint32_t recomp_dispatch_count = 6;
 
 static uint32_t call(uint32_t fn, int n, const uint32_t *a) {
     for (int i = 0; i < n; i++) g_args[i] = a[i];
@@ -248,6 +282,15 @@ int main(void) {
     VA_CreatePropertySheetPageA = hle_resolve("CreatePropertySheetPageA");
     VA_PropertySheetA           = hle_resolve("PropertySheetA");
     VA_DefWindowProcA           = hle_resolve("DefWindowProcA");
+    VA_GetStockObject           = hle_resolve("GetStockObject");
+    VA_SelectObject             = hle_resolve("SelectObject");
+    VA_CreateBitmap             = hle_resolve("CreateBitmap");
+    VA_SetWindowLongA           = hle_resolve("SetWindowLongA");
+    VA_ShowWindow               = hle_resolve("ShowWindow");
+    VA_GetMenu                  = hle_resolve("GetMenu");
+    VA_SetTextColor             = hle_resolve("SetTextColor");
+    VA_BeginPaint               = hle_resolve("BeginPaint");
+    VA_EndPaint                 = hle_resolve("EndPaint");
     ok("all required shims resolve", VA_DrawTextA && VA_ExtTextOutA && VA_PropertySheetA && VA_TrackPopupMenu);
 
     /* 1. Scoped window DC origin & clip + ExtTextOutA(ETO_OPAQUE) + DrawTextA */
@@ -467,6 +510,97 @@ int main(void) {
     call(VA_SendMessageA, 4, (uint32_t[]){ sheet, WM_COMMAND, 1u /* IDOK */, 0 });
     ok("PropertySheet OK sent PSN_APPLY to both pages", g_ps0_apply == 1 && g_ps1_apply == 1);
     call(VA_DestroyWindow, 1, (uint32_t[]){ sheet });
+
+    /* 7. Regression tests for live shakeout Defects #1-#6 */
+    /* Defect #1: WM_MDISETMENU & WM_MDIREFRESHMENU update parent frame's menu */
+    uint32_t mdi = call(VA_CreateWindowExA, 12, (uint32_t[]){
+        0, hle_guest_strdup("MDICLIENT"), hle_guest_strdup(""),
+        WS_CHILD | WS_VISIBLE, 0, 20, W, H - 20, main_hwnd, 0, 0, 0 });
+    uint32_t hbar2 = call(VA_CreateMenu, 0, NULL);
+    call(VA_AppendMenuA, 4, (uint32_t[]){ hbar2, MF_POPUP, hgame, hle_guest_strdup("&Options") });
+    uint32_t old_menu = call(VA_SendMessageA, 4, (uint32_t[]){ mdi, 0x0230u /* WM_MDISETMENU */, hbar2, 0 });
+    ok("WM_MDISETMENU returned previous menu & switched frame menu",
+       old_menu == hbar && call(VA_GetMenu, 1, (uint32_t[]){ main_hwnd }) == hbar2);
+    ok("WM_MDIREFRESHMENU returns active frame menu",
+       call(VA_SendMessageA, 4, (uint32_t[]){ mdi, 0x0234u /* WM_MDIREFRESHMENU */, 0, 0 }) == hbar2);
+    call(VA_DestroyWindow, 1, (uint32_t[]){ mdi });
+
+    /* Defect #2: Edit and ListBox do NOT return DLGC_WANTTAB (0x2), allowing Tab nav */
+    uint32_t d2 = call(VA_CreateWindowExA, 12, (uint32_t[]){
+        0, hle_guest_strdup("#32770"), hle_guest_strdup("TabTest"),
+        WS_POPUP | WS_VISIBLE | WS_CAPTION, 100, 100, 260, 140, main_hwnd, 0, 0, 0 });
+    uint32_t e2 = call(VA_CreateWindowExA, 12, (uint32_t[]){
+        0, hle_guest_strdup("Edit"), hle_guest_strdup("abc"),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 10, 10, 100, 22, d2, 701, 0, 0 });
+    uint32_t l2 = call(VA_CreateWindowExA, 12, (uint32_t[]){
+        0, hle_guest_strdup("ListBox"), hle_guest_strdup(""),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 10, 40, 100, 60, d2, 702, 0, 0 });
+    uint32_t ec = call(VA_SendMessageA, 4, (uint32_t[]){ e2, 0x0087u /* WM_GETDLGCODE */, 0x09u, 0 });
+    uint32_t lc = call(VA_SendMessageA, 4, (uint32_t[]){ l2, 0x0087u /* WM_GETDLGCODE */, 0x09u, 0 });
+    ok("Edit & ListBox WM_GETDLGCODE omit DLGC_WANTTAB (0x2)", (ec & 2u) == 0 && (lc & 2u) == 0);
+
+    /* Defect #4: Subclassed Static dispatches custom WM_PAINT and does NOT overdraw raw text */
+    uint32_t st2 = call(VA_CreateWindowExA, 12, (uint32_t[]){
+        0, hle_guest_strdup("Static"), hle_guest_strdup("&Difficulty#15,290,150,305"),
+        WS_CHILD | WS_VISIBLE, 120, 10, 80, 18, d2, 703, 0, 0 });
+    call(VA_SetWindowLongA, 3, (uint32_t[]){ st2, (uint32_t)-4 /* GWL_WNDPROC */, SUBSTAT_VA });
+    g_substat_paints = 0;
+    hle_ui_paint_invalidate();
+    hle_ui_paint_flush();
+    int black_leak = 0;
+    for (int y = 100 + 10; y < 100 + 28; y++)
+        for (int x = 100 + 120; x < 100 + 200; x++)
+            if ((g_fb[y * W + x] & 0xFFFFFFu) == 0x00000000u) black_leak++;
+    ok("Subclassed Static ran custom WM_PAINT without leaking raw text",
+       g_substat_paints >= 1 && (g_fb[(100 + 18) * W + (100 + 150)] & 0xFFFFFFu) == 0x0000FFFFu && black_leak == 0);
+    call(VA_DestroyWindow, 1, (uint32_t[]){ d2 });
+
+    /* Defect #3: Stock objects are immortal against DeleteObject, and window DCs reject GO_BITMAP SelectObject */
+    uint32_t wb = call(VA_GetStockObject, 1, (uint32_t[]){ 0 /* WHITE_BRUSH */ });
+    call(VA_DeleteObject, 1, (uint32_t[]){ wb });
+    uint32_t bmp8 = call(VA_CreateBitmap, 5, (uint32_t[]){ 16, 16, 1, 8, 0 });
+    ok("DeleteObject(WHITE_BRUSH) did not free stock handle for reuse", bmp8 != wb);
+    uint32_t wdc = hle_gdi_window_dc_for(40, 260, 140, 24);
+    uint32_t custom_br = call(VA_CreateSolidBrush, 1, (uint32_t[]){ 0x00FFFFFFu });
+    uint32_t prev_br = call(VA_SelectObject, 2, (uint32_t[]){ wdc, custom_br });
+    call(VA_SelectObject, 2, (uint32_t[]){ wdc, prev_br });
+    uint32_t bad_bmp_sel = call(VA_SelectObject, 2, (uint32_t[]){ wdc, bmp8 });
+    ok("SelectObject(windowDC, hBitmap) rejected cleanly", bad_bmp_sel == 0);
+    MEM32(rc) = 0; MEM32(rc + 4) = 0; MEM32(rc + 8) = 140; MEM32(rc + 12) = 24;
+    call(VA_FillRect, 3, (uint32_t[]){ wdc, rc, custom_br });
+    call(VA_SetTextColor, 2, (uint32_t[]){ wdc, 0x00FF0000u }); /* blue */
+    call(VA_SetBkColor, 2, (uint32_t[]){ wdc, 0x00FFFFFFu });
+    call(VA_DrawTextA, 5, (uint32_t[]){ wdc, hle_guest_strdup("Keyboard"), 8, rc, 0x34u });
+    int blue_px = 0;
+    for (int y = 260; y < 284; y++)
+        for (int x = 40; x < 180; x++)
+            if ((g_fb[y * W + x] & 0x0000FFu) > 0xA0u && (g_fb[y * W + x] & 0xFF0000u) < 0x400000u) blue_px++;
+    ok("Owner-draw ComboBox blue text renders after stock brush restore", blue_px > 20);
+    call(VA_DeleteObject, 1, (uint32_t[]){ custom_br });
+    call(VA_DeleteObject, 1, (uint32_t[]){ bmp8 });
+    hle_gdi_window_dc_release(wdc);
+
+    /* Defect #5: Menu Bar hidden when main frame is hidden */
+    call(VA_ShowWindow, 2, (uint32_t[]){ main_hwnd, 0 /* SW_HIDE */ });
+    ok("Menu Bar height is 0 when main frame is hidden", hle_ui_paint_menu_bar_height() == 0);
+    call(VA_ShowWindow, 2, (uint32_t[]){ main_hwnd, 5 /* SW_SHOW */ });
+    ok("Menu Bar height is 20 when main frame is visible", hle_ui_paint_menu_bar_height() == 20);
+
+    /* Defect #6: '\\t' expands to spaces (no tofu box pixels in trailing tab area) */
+    uint32_t tdc = hle_gdi_window_dc_for(40, 300, 180, 22);
+    uint32_t wbr = call(VA_CreateSolidBrush, 1, (uint32_t[]){ 0x00FFFFFFu });
+    MEM32(rc) = 0; MEM32(rc + 4) = 0; MEM32(rc + 8) = 180; MEM32(rc + 12) = 22;
+    call(VA_FillRect, 3, (uint32_t[]){ tdc, rc, wbr });
+    call(VA_SetTextColor, 2, (uint32_t[]){ tdc, 0x00000000u });
+    call(VA_SetBkColor, 2, (uint32_t[]){ tdc, 0x00FFFFFFu });
+    call(VA_DrawTextA, 5, (uint32_t[]){ tdc, hle_guest_strdup("\t\t"), 2, rc, 0x0824u /* SINGLELINE|VCENTER|NOPREFIX */ });
+    int tofu_px = 0;
+    for (int y = 300; y < 322; y++)
+        for (int x = 40; x < 220; x++)
+            if ((g_fb[y * W + x] & 0xFFFFFFu) != 0x00FFFFFFu) tofu_px++;
+    ok("Tab characters expand to spaces with zero tofu-box pixels", tofu_px == 0);
+    call(VA_DeleteObject, 1, (uint32_t[]){ wbr });
+    hle_gdi_window_dc_release(tdc);
 
     if (fails == 0) printf("ui_paint_selftest: all checks passed\n");
     return fails != 0;

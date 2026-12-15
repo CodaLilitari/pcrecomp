@@ -1404,3 +1404,8 @@ void hle_smack_register(void) {
     done = 1;
     win32hle_register(win32hle_smack);
 }
+
+int hle_smack_active(void) {
+    for (int i = 0; i < MAX_SMK; i++) if (g_smk[i].used) return 1;
+    return 0;
+}

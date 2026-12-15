@@ -909,6 +909,20 @@ static void p_MDIClient(void) {
         for (int i = 1; i < MAX_WIN; i++) if (g_win[i].used && g_win[i].parent == h) RET(g_win[i].hwnd, 4);
         RET(0, 4);
     }
+    if (m == 0x0230u) {                                  /* WM_MDISETMENU: w=hmenuFrame, l=hmenuWindow */
+        win_t *x = W(h), *p = x ? W(x->parent) : NULL;
+        uint32_t old = p ? p->menu : 0;
+        if (p && w) {
+            p->menu = w;
+            if (hle_ui_paint_enabled()) hle_ui_paint_invalidate();
+        }
+        RET(old, 4);
+    }
+    if (m == 0x0234u) {                                  /* WM_MDIREFRESHMENU */
+        win_t *x = W(h), *p = x ? W(x->parent) : NULL;
+        if (hle_ui_paint_enabled()) hle_ui_paint_invalidate();
+        RET(p ? p->menu : 0u, 4);
+    }
     RET(def_proc(h, m, w, l), 4);
 }
 static void u_DefWindowProcA(void) { RET(def_proc(A32(0), A32(1), A32(2), A32(3)), 4); }
@@ -1019,6 +1033,9 @@ static uint32_t button_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
     }
 }
 
+static uint32_t g_static_paint_probe_hwnd;
+static int      g_static_paint_hit_builtin;
+
 static uint32_t static_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
     switch (m) {
     case WM_NCHITTEST: return x->style & 0x100u ? 1u : 0xFFFFFFFFu;   /* SS_NOTIFY, else HTTRANSPARENT */
@@ -1026,6 +1043,7 @@ static uint32_t static_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
     case 0x0172u: { uint32_t o = x->extra[0]; x->extra[0] = l; return o; }   /* STM_SETIMAGE */
     case 0x0173u: return x->extra[0];                    /* STM_GETIMAGE */
     case WM_PAINT:
+        if (x->hwnd == g_static_paint_probe_hwnd) g_static_paint_hit_builtin = 1;
         if ((x->style & 0x1Fu) == 0xDu) owner_draw(x, 5 /* ODT_STATIC */, 0, 0, 0, 0, x->w, x->h);   /* SS_OWNERDRAW */
         if ((x = W(x->hwnd))) x->inval = 0;
         return 0;
@@ -1036,7 +1054,7 @@ static uint32_t static_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
 static uint32_t edit_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
     uint32_t h = x->hwnd;
     switch (m) {
-    case WM_GETDLGCODE: return 0x1u | 0x2u | 0x80u | (x->style & 4u ? 0x4u : 0);   /* WANTARROWS|WANTTAB? no: CHARS|HASSETSEL */
+    case WM_GETDLGCODE: return 0x1u | 0x8u | 0x80u | (x->style & 4u ? 0x4u : 0);   /* WANTARROWS|HASSETSEL|WANTCHARS (no WANTTAB) */
     case WM_SETTEXT:
         def_proc(h, m, w, l);
         x->sel0 = x->sel1 = (int)strlen(x->text);
@@ -1209,7 +1227,7 @@ static uint32_t listbox_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
     uint32_t r = list_msg(x, m, w, l, &handled);
     if (handled) return r;
     switch (m) {
-    case WM_GETDLGCODE: return 0x1u | 0x2u;              /* DLGC_WANTARROWS | WANTCHARS... near enough */
+    case WM_GETDLGCODE: return 0x1u | 0x80u;             /* DLGC_WANTARROWS | DLGC_WANTCHARS (no WANTTAB) */
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
         int i = x->top + (int16_t)(l >> 16) / (x->item_h ? x->item_h : 1);
         set_focus(x->hwnd);
@@ -2938,7 +2956,7 @@ int hle_ui_get_win_info(uint32_t hwnd, hle_ui_win_info_t *out) {
     if (!x || !out) return 0;
     out->hwnd = x->hwnd; out->parent = x->parent; out->owner = x->owner;
     out->style = x->style; out->exstyle = x->exstyle; out->id = x->id;
-    out->font = x->font; out->menu = x->menu; out->hinst = x->hinst;
+    out->font = x->font; out->menu = x->menu; out->hinst = x->hinst; out->proc = x->proc;
     out->kind = x->kind;
     out->x = x->x; out->y = x->y; out->w = x->w; out->h = x->h;
     origin(x, &out->ox, &out->oy);
@@ -3007,7 +3025,7 @@ int hle_ui_is_popup_dialog(uint32_t hwnd) {
 uint32_t hle_ui_main_menu_hwnd(void) {
     for (int i = 1; i < MAX_WIN; i++) {
         win_t *x = &g_win[i];
-        if (x->used && !x->parent && x->menu && MENU(x->menu)) return x->hwnd;
+        if (x->used && !x->parent && (x->style & WS_VISIBLE) && x->menu && MENU(x->menu)) return x->hwnd;
     }
     return 0;
 }
@@ -3079,3 +3097,16 @@ uint32_t hle_ui_send_notify(uint32_t hwnd, uint32_t from_hwnd, uint32_t from_id,
 uint32_t hle_ui_get_msgresult(uint32_t dlg) { win_t *d = W(dlg); return d ? d->msgresult : 0; }
 void hle_ui_set_msgresult(uint32_t dlg, uint32_t v) { win_t *d = W(dlg); if (d) d->msgresult = v; }
 uint32_t hle_ui_load_bitmap_res(uint32_t hinst, uint32_t id) { return load_bitmap(hinst, id, 0); }
+int hle_ui_static_paint_dispatch(uint32_t hwnd) {
+    win_t *x = W(hwnd);
+    if (!x) return 0;
+    uint32_t prev_probe = g_static_paint_probe_hwnd;
+    int prev_hit = g_static_paint_hit_builtin;
+    g_static_paint_probe_hwnd = hwnd;
+    g_static_paint_hit_builtin = 0;
+    hle_send(hwnd, WM_PAINT, 0, 0);
+    int handled = !g_static_paint_hit_builtin;
+    g_static_paint_probe_hwnd = prev_probe;
+    g_static_paint_hit_builtin = prev_hit;
+    return handled;
+}

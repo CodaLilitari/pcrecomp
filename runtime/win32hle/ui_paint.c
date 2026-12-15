@@ -198,12 +198,11 @@ static void px_text_disabled(int ox, int oy, int w, int h, const char *txt, uint
 
 /* ---- menu bar geometry helpers ---- */
 static int menu_bar_shown(uint32_t *out_owner, uint32_t *out_hmenu) {
-    if (!g_enabled || g_menu_bar_vis == 0) return 0;
+    if (!g_enabled || g_menu_bar_vis == 0 || hle_smack_active()) return 0;
     uint32_t owner = hle_ui_main_menu_hwnd();
     if (!owner) return 0;
     hle_ui_win_info_t wi;
-    if (!hle_ui_get_win_info(owner, &wi) || !wi.menu) return 0;
-    if (g_menu_bar_vis < 0 && !(wi.style & WS_VISIBLE)) return 0;
+    if (!hle_ui_get_win_info(owner, &wi) || !wi.menu || !(wi.style & WS_VISIBLE)) return 0;
     if (out_owner) *out_owner = owner;
     if (out_hmenu) *out_hmenu = wi.menu;
     return hle_ui_menu_count(wi.menu) > 0;
@@ -409,6 +408,11 @@ static void paint_static(const hle_ui_win_info_t *c, int disabled) {
     if (ss == 0xDu) {                                    /* SS_OWNERDRAW */
         hle_ui_owner_draw_item(c->hwnd, 5 /* ODT_STATIC */, 0, 0, ox, oy, w, h, 0, 0, w, h);
         return;
+    }
+    /* Subclassed Static (e.g., Hellbender CQuickStatic): let custom OnPaint draw;
+     * only fall through to default Static text/bitmap if it chains to hle.Static. */
+    if (c->proc && c->proc != hle_resolve("hle.Static")) {
+        if (hle_ui_static_paint_dispatch(c->hwnd)) return;
     }
     if (ss == 0xEu) {                                    /* SS_BITMAP */
         uint32_t hb = c->extra0;

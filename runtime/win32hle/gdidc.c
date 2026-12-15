@@ -337,7 +337,7 @@ enum { GO_BRUSH = 1, GO_PEN, GO_BITMAP, GO_PALETTE, GO_REGION };
 #define PS_NULL 5
 #define HS_HOLLOW 5
 typedef struct {
-    int used, type;
+    int used, type, immortal;
     uint32_t color; int style, width;
     uint8_t *px; int w, h, pitch, bpp, owns;             /* bitmap */
     uint32_t *pal; int paln;                             /* palette: paln COLORREFs; a DIB's colour table, 0x00RRGGBB */
@@ -361,7 +361,8 @@ static uint32_t g_stock[20];
 static uint32_t stock(int i) {
     if (i == 13 || i == 17 || i == 12 || i == 10) return SYSTEM_FONT;       /* font stocks: one font */
     if (i < 0 || i >= 20) return 0;
-    if (!g_stock[i]) switch (i) {
+    if (!g_stock[i]) {
+        switch (i) {
         case 0: g_stock[i] = make_brush(0xFFFFFF, 0); break;               /* WHITE_BRUSH */
         case 1: g_stock[i] = make_brush(0xC0C0C0, 0); break;               /* LTGRAY_BRUSH */
         case 2: g_stock[i] = make_brush(0x808080, 0); break;               /* GRAY_BRUSH */
@@ -372,6 +373,9 @@ static uint32_t stock(int i) {
         case 7: g_stock[i] = make_pen(0, 1, 0x000000); break;              /* BLACK_PEN */
         case 8: g_stock[i] = make_pen(PS_NULL, 1, 0); break;               /* NULL_PEN */
         default: g_stock[i] = make_brush(0xC0C0C0, 0); break;              /* DC_BRUSH etc.: a plausible one */
+        }
+        gobj_t *so = GOBJ(g_stock[i]);
+        if (so) so->immortal = 1;
     }
     return g_stock[i];
 }
@@ -391,7 +395,11 @@ static void g_CreateSolidBrush(void)    { RET(make_brush(A32(0), 0), 1); }
 static void g_GetSysColorBrush(void) {
     static uint32_t made[32];
     uint32_t i = A32(0) & 31;
-    if (!made[i]) made[i] = make_brush(hle_call_guest(hle_resolve("GetSysColor"), 1, &i), 0);
+    if (!made[i]) {
+        made[i] = make_brush(hle_call_guest(hle_resolve("GetSysColor"), 1, &i), 0);
+        gobj_t *so = GOBJ(made[i]);
+        if (so) so->immortal = 1;
+    }
     RET(made[i], 1);
 }
 static void g_CreateHatchBrush(void)    { RET(make_brush(A32(1), 0), 2); }     /* hatch drawn as solid */
@@ -463,7 +471,13 @@ static void g_DeleteObject(void) {
         RET(1, 1);
     }
     gobj_t *o = GOBJ(h);
-    if (o) { if (o->owns) free(o->px); else hle_gdi_dib_delete(h); free(o->pal); o->used = 0; RET(1, 1); }
+    if (o) {
+        if (o->immortal) RET(1, 1);                      /* Win32: stock & sys-color objects are never deleted */
+        if (o->owns) free(o->px); else hle_gdi_dib_delete(h);
+        free(o->pal);
+        o->used = 0;
+        RET(1, 1);
+    }
     RET(hle_gdi_dib_delete(h) || 1, 1);
 }
 static void g_GetStockObject(void) { RET(stock((int)A32(0)), 1); }
@@ -477,7 +491,8 @@ static void g_SelectObject(void) {                       /* (hdc, obj) -> the pr
     gobj_t *g = GOBJ(o);
     if (d && g && g->type == GO_BRUSH) { old = d->brush ? d->brush : stock(0); d->brush = o; RET(old, 2); }
     if (d && g && g->type == GO_PEN)   { old = d->pen ? d->pen : stock(7);   d->pen = o;   RET(old, 2); }
-    if (d && g && g->type == GO_BITMAP) {                /* select a bitmap into a memory DC */
+    if (d && g && g->type == GO_BITMAP) {                /* select a bitmap into a memory DC only (Win32) */
+        if (d->win) RET(0, 2);
         old = d->bmp ? d->bmp : stock(0);
         d->px = g->px, d->w = g->w, d->h = g->h, d->pitch = g->pitch, d->bpp = g->bpp;
         d->is555 = g->is555, d->ctab = g->pal, d->bmp = o, d->win = 0;
@@ -727,6 +742,29 @@ static float hscale(const font_t *f, TTF_Font *t) {
 }
 static int scaled(int w, float sx) { return sx == 1.0f ? w : (int)((float)w * sx + 0.5f); }
 
+/* Expand '\t' to 4-column spaces and sanitize non-printable control chars (< 0x20)
+ * so SDL_ttf never draws missing-glyph tofu boxes in LBS_USETABSTOPS rows. */
+static int expand_tabs_clean(const char *s, int n, char *out, size_t outsz, int *under_idx) {
+    size_t k = 0;
+    int col = 0, orig_u = under_idx ? *under_idx : -1, new_u = -1;
+    for (int i = 0; i < n && k + 1 < outsz; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (i == orig_u) new_u = (int)k;
+        if (ch == '\t') {
+            int sp = 4 - (col & 3);
+            while (sp-- > 0 && k + 1 < outsz) { out[k++] = ' '; col++; }
+        } else if (ch < 0x20u) {
+            /* skip raw control bytes (CR/LF handled by caller) */
+        } else {
+            out[k++] = (char)ch;
+            col++;
+        }
+    }
+    out[k] = 0;
+    if (under_idx) *under_idx = new_u;
+    return (int)k;
+}
+
 void hle_gdi_measure_text(uint32_t hfont, const char *s, int n, int *ow, int *oh) {
     font_t *f = FONT(hfont >= FONT_BASE && hfont <= SYSTEM_FONT ? hfont : SYSTEM_FONT);
     TTF_Font *t = ttf_of(f);
@@ -734,11 +772,14 @@ void hle_gdi_measure_text(uint32_t hfont, const char *s, int n, int *ow, int *oh
     int w = 6 * n, h = 13;
     if (t && n > 0) {
         char buf[1024];
-        if (n >= (int)sizeof buf) n = (int)sizeof buf - 1;
-        memcpy(buf, s, (size_t)n); buf[n] = 0;
-        TTF_SizeText(t, buf, &w, &h);
-        w = scaled(w, hscale(f, t));
-        if (f->synth_bold) w += n;
+        int clen = expand_tabs_clean(s, n, buf, sizeof buf, NULL);
+        if (clen > 0) {
+            TTF_SizeText(t, buf, &w, &h);
+            w = scaled(w, hscale(f, t));
+            if (f->synth_bold) w += clen;
+        } else {
+            w = 0; h = TTF_FontHeight(t);
+        }
     } else if (t) {
         w = 0; h = TTF_FontHeight(t);
     }
@@ -894,8 +935,10 @@ static void draw_text_at(dc_t *d, int lx, int ly, const char *s, int n, int unde
     TTF_Font *t = ttf_of(f);
     if (!t) return;
     char buf[1024];
-    if (n >= (int)sizeof buf) n = (int)sizeof buf - 1;
-    memcpy(buf, s, (size_t)n); buf[n] = 0;
+    int u_mapped = under_idx;
+    n = expand_tabs_clean(s, n, buf, sizeof buf, &u_mapped);
+    under_idx = u_mapped;
+    if (n <= 0) return;
     int iw, ih;
     uint8_t *ink = text_ink(f, t, buf, n, &iw, &ih);
     if (!ink) return;
