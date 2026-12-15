@@ -112,9 +112,10 @@ static int audio_open_once(void) { return audio_open(); }
 /* Host streams: PCM a host pushes (a movie's sound), mixed with the
  * buffers. A ring of interleaved s16 at the stream's rate, played at that
  * rate. */
-#define MAX_STREAMS 4
+#define MAX_STREAMS 8
 #define STREAM_FRAMES (1 << 17)
 static struct { int used, channels, rate; float gain; int16_t *ring; uint32_t rd, wr; double pos; } g_stream[MAX_STREAMS];
+void (*hle_audio_stream_tap)(int id, int rate, int channels, const int16_t *pcm, int frames);
 int hle_audio_stream_open(int rate, int channels) {
     if (!audio_open_once()) return -1;
     pthread_mutex_lock(&g_mix);
@@ -131,13 +132,19 @@ int hle_audio_stream_open(int rate, int channels) {
 }
 void hle_audio_stream_push(int id, const int16_t *pcm, int frames) {
     if (id < 0 || id >= MAX_STREAMS) return;
+    int rate = 0, ch = 0;
     pthread_mutex_lock(&g_mix);
-    for (int f = 0; f < frames && g_stream[id].wr - g_stream[id].rd < STREAM_FRAMES - 1; f++, g_stream[id].wr++) {
-        uint32_t k = g_stream[id].wr % STREAM_FRAMES;
-        g_stream[id].ring[2 * k] = pcm[f * g_stream[id].channels];
-        g_stream[id].ring[2 * k + 1] = pcm[f * g_stream[id].channels + (g_stream[id].channels > 1)];
+    if (g_stream[id].used) {
+        rate = g_stream[id].rate, ch = g_stream[id].channels;
+        for (int f = 0; f < frames && g_stream[id].wr - g_stream[id].rd < STREAM_FRAMES - 1; f++, g_stream[id].wr++) {
+            uint32_t k = g_stream[id].wr % STREAM_FRAMES;
+            g_stream[id].ring[2 * k] = pcm[f * g_stream[id].channels];
+            g_stream[id].ring[2 * k + 1] = pcm[f * g_stream[id].channels + (g_stream[id].channels > 1)];
+        }
     }
     pthread_mutex_unlock(&g_mix);
+    if (hle_audio_stream_tap && rate > 0 && frames > 0)
+        hle_audio_stream_tap(id, rate, ch, pcm, frames);
 }
 int hle_audio_stream_queued(int id) {                    /* frames not yet played */
     if (id < 0 || id >= MAX_STREAMS) return 0;

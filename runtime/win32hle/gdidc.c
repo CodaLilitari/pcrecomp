@@ -88,6 +88,16 @@ uint32_t hle_gdi_window_dc(void) {
     if (x && g_win_px) x->px = g_win_px, x->w = g_win_w, x->h = g_win_h, x->pitch = g_win_pitch, x->bpp = g_win_bpp, x->win = 1;
     return d;
 }
+/* Phase 2 Slice A stubs: replaced by full origin+clip window DC & DrawTextA. */
+uint32_t hle_gdi_window_dc_for(int ox, int oy, int cw, int ch) {
+    (void)ox; (void)oy; (void)cw; (void)ch;
+    return hle_gdi_window_dc();
+}
+void hle_gdi_window_dc_release(uint32_t hdc) { hle_gdi_release_dc(hdc); }
+int hle_gdi_draw_text_rect(uint32_t hdc, const char *s, int n, int *l, int *t, int *r, int *b, uint32_t fmt) {
+    (void)hdc; (void)s; (void)n; (void)l; (void)t; (void)r; (void)b; (void)fmt;
+    return 0;
+}
 void (*hle_gdi_window_hook)(void);                     /* the presenter: a blit reached the window */
 void hle_gdi_window_touched(void) { g_win_seq++; if (hle_gdi_window_hook) hle_gdi_window_hook(); }   /* a host drew into it directly */
 int hle_gdi_window_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, unsigned *seq) {

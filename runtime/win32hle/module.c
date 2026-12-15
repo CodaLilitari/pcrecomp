@@ -41,6 +41,27 @@ static const char *const g_system[] = {
     "ntdll", "msvcrt", "imm32", "mpr", "rpcrt4", "uuid", "dplayx", "d3dim", "dmusic", "dsound3d",
 };
 
+#define MAX_SYNTH 16
+static char g_synth[MAX_SYNTH][48];
+static int  g_nsynth;
+
+int hle_module_register_synth(const char *dll_name) {
+    if (!dll_name || !*dll_name) return 0;
+    char b[48];
+    const char *p = dll_name + strlen(dll_name);
+    while (p > dll_name && p[-1] != '\\' && p[-1] != '/' && p[-1] != ':') p--;
+    size_t k = 0;
+    for (; p[k] && k + 1 < sizeof b; k++)
+        b[k] = (char)(p[k] >= 'A' && p[k] <= 'Z' ? p[k] + 32 : p[k]);
+    b[k] = 0;
+    char *dot = strrchr(b, '.');
+    if (dot && !strcmp(dot, ".dll")) *dot = 0;
+    for (int i = 0; i < g_nsynth; i++) if (!strcmp(g_synth[i], b)) return 1;
+    if (g_nsynth >= MAX_SYNTH) return 0;
+    snprintf(g_synth[g_nsynth++], sizeof g_synth[0], "%s", b);
+    return 1;
+}
+
 static void base_of(const char *path, char *out, size_t n) {
     const char *b = path + strlen(path);
     while (b > path && b[-1] != '\\' && b[-1] != '/' && b[-1] != ':') b--;
@@ -91,6 +112,16 @@ static uint32_t system_module(const char *name) {
             int i = find_by_name(name);
             if (i < 0) {
                 i = hle_module_add(name, 0x7E000000u + 0x10000u * (uint32_t)k, 0, 0, 0);
+                if (i < 0) return 0;
+                g_mod[i].system = 1;
+            }
+            return g_mod[i].base;
+        }
+    for (int k = 0; k < g_nsynth; k++)
+        if (!strcmp(b, g_synth[k])) {
+            int i = find_by_name(name);
+            if (i < 0) {
+                i = hle_module_add(name, 0x7E800000u + 0x10000u * (uint32_t)k, 0, 0, 0);
                 if (i < 0) return 0;
                 g_mod[i].system = 1;
             }

@@ -55,7 +55,7 @@ else
        fi ;;
   esac
 fi
-CFLAGS="$ARCH -O1 -Wall -Wno-unused-function -Wno-unused-but-set-variable -I../recomp32 -I."
+CFLAGS="$ARCH -O1 -Wall -Wno-unused-function -Wno-unused-but-set-variable -D_FILE_OFFSET_BITS=64 -I../recomp32 -I../cdda -I."
 # The layer is compiled once, in parallel, and each test is linked against it.
 # Each run has its own object folder, so two runs at once cannot mix them.
 OBJ=$(mktemp -d "$TMP/hle-obj.XXXXXX") || exit 1
@@ -63,9 +63,10 @@ trap 'rm -rf "$OBJ"' EXIT
 # Compiling takes SDL's compiler flags only: clang warns about each -L and -l.
 SDLC=
 for f in $LIBS; do case $f in -L*|-l*|-Wl,*) ;; *) SDLC="$SDLC $f" ;; esac; done
-for c in $CORE; do
+for c in $CORE ../cdda/cdda.c; do
+  base=$(basename "$c" .c)
   # shellcheck disable=SC2086  # CFLAGS and SDLC are lists
-  { $CC $CFLAGS $SDLC -c "$c" -o "$OBJ/${c%.c}.o" || echo "BUILD FAIL  $c" > "$OBJ/${c%.c}.fail"; } &
+  { $CC $CFLAGS $SDLC -c "$c" -o "$OBJ/$base.o" || echo "BUILD FAIL  $c" > "$OBJ/$base.fail"; } &
 done
 wait
 if ls "$OBJ"/*.fail > /dev/null 2>&1; then cat "$OBJ"/*.fail; exit 1; fi

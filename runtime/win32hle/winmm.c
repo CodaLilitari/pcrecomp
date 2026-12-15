@@ -102,6 +102,15 @@ static void m_joyGetDevCapsA(void)  { RET(JOYERR_UNPLUGGED, 3); }
 static void m_joyGetPos(void)       { RET(JOYERR_UNPLUGGED, 2); }
 static void m_joyGetPosEx(void)     { RET(JOYERR_UNPLUGGED, 2); }
 
+/* Phase 2 Slice B stubs: replaced by runtime/cdda MCI + host joystick provider. */
+int  hle_cdda_open(const char *cue_path) { (void)cue_path; return 0; }
+int  hle_cdda_find(const char *dir)      { (void)dir; return 0; }
+void hle_cdda_close(void)                { }
+void hle_cdda_tick(void)                 { }
+void hle_joy_set_provider(int (*present)(int id), int (*poll)(int id, hle_joy_state_t *out)) {
+    (void)present; (void)poll;
+}
+
 /* --- waveOut: the wave device, on dsound.c's host streams ---
  * A game that mixes its own sound streams it here: waveOutOpen takes its
  * format, waveOutWrite a buffer of it at a time, and each buffer's header is

@@ -284,6 +284,10 @@ int   hle_exe_path(char *out, size_t n);           /* this program's own path (t
  * The host adds its main image (main_image 1); LoadLibraryA adds DLLs. A
  * NULL module is the main image. */
 int      hle_module_add(const char *guest_path, uint32_t base, uint32_t rsrc_rva, uint32_t rsrc_size, int main_image);
+/* Register an extra DLL base name (e.g. "dpwsock", "dpsocket") as a synthetic
+ * pseudo-module so LoadLibraryA returns a module whose GetProcAddress answers
+ * from the shim registry (hle_resolve). Returns 1 on success, 0 if full. */
+int      hle_module_register_synth(const char *dll_name);
 uint32_t hle_find_resource(uint32_t hmod, uint32_t name, uint32_t type);   /* HRSRC, or 0 */
 uint32_t hle_first_resource(uint32_t hmod, uint32_t type);                /* the first of a type: HRSRC, or 0 */
 /* The main EXE's own icon, from its first icon group: the largest DIB image
@@ -314,6 +318,29 @@ uint32_t hle_gdi_window_dc(void);
 int      hle_gdi_window_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, unsigned *seq);
 void     hle_gdi_window_touched(void);                /* drawn into directly (a movie): show it */
 extern void (*hle_gdi_window_hook)(void);              /* called after a blit to it: screen.c presents */
+/* Window-scoped client DCs (origin + clip rect in window surface coordinates)
+ * and DrawTextA rendering helper (gdidc.c, used by user32.c / ui_paint.c). */
+uint32_t hle_gdi_window_dc_for(int ox, int oy, int cw, int ch);
+void     hle_gdi_window_dc_release(uint32_t hdc);
+int      hle_gdi_draw_text_rect(uint32_t hdc, const char *s, int n, int *l, int *t, int *r, int *b, uint32_t fmt);
+
+/* ---- opt-in Win95 dialog, control and menu-bar compositor (ui_paint.c) ----
+ * Off by default so DirectDraw games and existing selftests are unaffected.
+ * A GDI-window host enables it after hle_gdi_window_surface(). */
+void     hle_ui_paint_enable(int on);
+int      hle_ui_paint_enabled(void);
+void     hle_ui_paint_invalidate(void);
+void     hle_ui_paint_flush(void);
+void     hle_ui_paint_menu_bar_visible(int on);       /* -1 auto (default), 0 hide, 1 show */
+int      hle_ui_paint_menu_bar_height(void);          /* 0 when hidden, bar height in px when shown */
+int      hle_ui_paint_has_dialog(void);               /* 1 when a visible popup/dialog is up */
+int      hle_ui_paint_handle_mouse(uint32_t msg, int sx, int sy);   /* 1 if consumed */
+int      hle_ui_paint_handle_key(int down, uint32_t vk);            /* 1 if consumed */
+int      hle_ui_paint_popup_menu(uint32_t hmenu, int sx, int sy, uint32_t flags, uint32_t owner_hwnd);
+
+/* ---- COMCTL32 property sheets (comctl32_ps.c) ---- */
+extern const win32hle_shim win32hle_comctl32_ps[];
+void     hle_comctl32_ps_register(void);
 /* A DIB section's bitmap (gdi32.c's CreateDIBSection): bottom-up unless topdown. */
 uint32_t hle_gdi_dib_section(const uint8_t *bmi, uint32_t **bits);   /* CreateDIBSection from the host side */
 uint32_t hle_gdi_make_dib(int w, int h, int bpp, uint8_t *bits, int topdown, const uint32_t *ctab, int ncolors, int is555);
@@ -353,9 +380,29 @@ void hle_audio_stream_push(int id, const int16_t *pcm, int frames);
 int  hle_audio_stream_queued(int id);                 /* frames pushed and not yet played */
 void hle_audio_stream_gain(int id, float gain);
 void hle_audio_stream_close(int id);
+extern void (*hle_audio_stream_tap)(int id, int rate, int channels, const int16_t *pcm, int frames);
 int  hle_file_fd(uint32_t handle);                    /* a file HANDLE's descriptor, or -1 */
 extern const win32hle_shim win32hle_mss[];            /* Miles: file helpers, an MP3 ASI codec on ffmpeg (mss.c) */
 extern const win32hle_shim win32hle_bink[];           /* binkw32 on ffmpeg (bink.c; stubs without HLE_WITH_FFMPEG) */
+/* Clean-room pure-C Smacker (SMK2) video + audio decoder for SMACKW32.DLL (smack.c). */
+extern const win32hle_shim win32hle_smack[];
+void hle_smack_register(void);
+/* Redbook CD audio via BIN/CUE MCI cdaudio (winmm.c + runtime/cdda). */
+int  hle_cdda_open(const char *cue_path);             /* 1 if >= 1 audio track */
+int  hle_cdda_find(const char *dir);                  /* 1 if a *.cue with audio opened */
+void hle_cdda_close(void);
+void hle_cdda_tick(void);                             /* feed audio stream + post MM_MCINOTIFY */
+/* Host-supplied joystick / gamepad state for WINMM joyGet* (winmm.c). */
+typedef struct {
+    uint32_t x, y, z, r, u, v;
+    uint32_t buttons;
+    uint32_t pov;
+} hle_joy_state_t;
+void hle_joy_set_provider(int (*present)(int id), int (*poll)(int id, hle_joy_state_t *out));
+/* DirectPlay 1.0 Service Provider: dpwsock.dll / dpsocket.dll CreateNewDirectPlay (dplay1_sp.c). */
+extern const win32hle_shim win32hle_dplay1[];
+void hle_dplay1_register(void);
+void hle_dplay1_set_config(const char *host, uint16_t port);
 /* The SDL2 display and input for a DirectDraw game (screen.c): installs
  * itself as the pump hook. headless: no window (a script drives input). */
 int  hle_screen_open(const char *title, int fullscreen, int headless);
