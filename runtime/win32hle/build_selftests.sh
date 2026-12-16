@@ -11,7 +11,28 @@ set -u
 cd "$(dirname "$0")"
 CORE=$(ls *.c | grep -v _selftest.c)
 TMP=${TMPDIR:-/tmp}
-if [ "$(uname -s)" = Darwin ] || [ "${HLE_BASED:-0}" = 1 ]; then
+UNAME=$(uname -s)
+IS_WIN=0
+case "$UNAME" in
+  MINGW*|MSYS*|CYGWIN*) IS_WIN=1 ;;
+esac
+EXTRA_CFLAGS=
+EXTRA_LDFLAGS=
+EXE_EXT=
+if [ "$IS_WIN" = 1 ]; then
+  CC=${CC:-gcc}
+  ARCH=${HLE_MEM_BASE:+-DRECOMP_MEM_BASE=$HLE_MEM_BASE}
+  RAW_LIBS=$(pkg-config --cflags --libs sdl2 SDL2_ttf)
+  LIBS=
+  for f in $RAW_LIBS; do
+    case $f in -Dmain=SDL_main|-lSDL2main|-mwindows) ;; *) LIBS="$LIBS $f" ;; esac
+  done
+  EXTRA_CFLAGS="-DSDL_MAIN_HANDLED -Iwin -include win/posix.h"
+  EXTRA_LDFLAGS="-lws2_32 -lwinmm"
+  EXE_EXT=".exe"
+  TMP=$TMP/hle-win
+  mkdir -p "$TMP"
+elif [ "$UNAME" = Darwin ] || [ "${HLE_BASED:-0}" = 1 ]; then
   CC=${CC:-cc}
   ARCH=${HLE_MEM_BASE:+-DRECOMP_MEM_BASE=$HLE_MEM_BASE}
   LIBS=$(pkg-config --cflags --libs sdl2 SDL2_ttf)
@@ -49,7 +70,7 @@ else
     exit 1
   fi
 fi
-CFLAGS="$ARCH -O1 -Wall -Wno-unused-function -Wno-unused-but-set-variable -I../recomp32 -I."
+CFLAGS="$ARCH -O1 -Wall -Wno-unused-function -Wno-unused-but-set-variable -I../recomp32 -I. $EXTRA_CFLAGS"
 # The layer is compiled once, in parallel, and each test is linked against it.
 # Each run has its own object folder, so two runs at once cannot mix them.
 OBJ=$(mktemp -d "$TMP/hle-obj.XXXXXX") || exit 1
@@ -61,13 +82,17 @@ for c in $CORE; do
   # shellcheck disable=SC2086  # CFLAGS and SDLC are lists
   { $CC $CFLAGS $SDLC -c "$c" -o "$OBJ/${c%.c}.o" || echo "BUILD FAIL  $c" > "$OBJ/${c%.c}.fail"; } &
 done
+if [ "$IS_WIN" = 1 ]; then
+  # shellcheck disable=SC2086
+  { $CC $CFLAGS $SDLC -c win/posix.c -o "$OBJ/posix.o" || echo "BUILD FAIL  win/posix.c" > "$OBJ/posix.fail"; } &
+fi
 wait
 if ls "$OBJ"/*.fail > /dev/null 2>&1; then cat "$OBJ"/*.fail; exit 1; fi
 fail=0
 for t in *_selftest.c; do
-  exe=$TMP/${t%.c}
-  # shellcheck disable=SC2086  # CFLAGS and LIBS are lists
-  if $CC $CFLAGS "$OBJ"/*.o "$t" $LIBS -lpthread -lm -o "$exe"; then
+  exe=$TMP/${t%.c}$EXE_EXT
+  # shellcheck disable=SC2086  # CFLAGS, LIBS and EXTRA_LDFLAGS are lists
+  if $CC $CFLAGS "$OBJ"/*.o "$t" $LIBS -lpthread -lm $EXTRA_LDFLAGS -o "$exe"; then
     if SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy "$exe" > "$exe.out" 2>&1; then echo "ok    $t"; else echo "FAIL  $t"; tail -5 "$exe.out"; fail=1; fi
   else
     echo "BUILD FAIL  $t"; fail=1

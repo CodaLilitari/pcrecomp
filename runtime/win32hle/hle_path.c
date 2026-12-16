@@ -49,7 +49,7 @@ static const char *drive_root(int i) {
 static int at_or_under(const char *path, const char *root) {
     size_t len = strlen(root);
     if (strncmp(path, root, len)) return 0;
-    if (len == 1 && root[0] == '/') return path[0] == '/';
+    if (len > 0 && root[len - 1] == '/') return 1;
     return path[len] == '/' || path[len] == 0;
 }
 
@@ -197,16 +197,36 @@ static void absolute(const char *host, char *out, size_t n) {
 
 static int under(const char *path, const char *dir) {
     size_t l = strlen(dir);
-    if (l == 1 && dir[0] == '/') return path[0] == '/';
+    if (l > 0 && dir[l - 1] == '/') return !strncmp(path, dir, l);
     return !strncmp(path, dir, l) && (path[l] == '/' || !path[l]);
 }
 
-/* Lexically canonicalize an absolute POSIX path without resolving symlinks.
- * This is used for overlay prefix classification, not filesystem isolation. */
+/* Lexically canonicalize an absolute host path (POSIX '/' or Windows 'X:/' / '//server/share')
+ * without resolving symlinks. Used for overlay prefix classification, not filesystem isolation. */
 static int normalize_absolute(const char *path, char *out, size_t n) {
-    if (!path || path[0] != '/' || !n) return 0;
-    if (snprintf(out, n, "/") >= (int)n) return 0;
+    if (!path || !HLE_HOST_ABS(path) || !n) return 0;
     const char *p = path;
+    size_t root_len = 1;
+    if (p[0] != '/' && p[1] == ':') {
+        if (snprintf(out, n, "%c:/", p[0]) >= (int)n) return 0;
+        root_len = 3;
+        p += 2;
+    } else if (p[0] == '/' && p[1] == '/') {
+        /* UNC prefix //server/share (leave two leading components fixed as root) */
+        const char *q = p + 2;
+        while (*q && *q != '/') q++;
+        if (*q == '/') {
+            q++;
+            while (*q && *q != '/') q++;
+        }
+        size_t plen = (size_t)(q - p);
+        if (plen + 1 >= n) return 0;
+        memcpy(out, p, plen), out[plen] = 0;
+        root_len = plen;
+        p = q;
+    } else {
+        if (snprintf(out, n, "/") >= (int)n) return 0;
+    }
     while (*p == '/') p++;
     while (*p) {
         const char *e = p;
@@ -215,14 +235,16 @@ static int normalize_absolute(const char *path, char *out, size_t n) {
         if (len == 1 && p[0] == '.') {
             /* skip */
         } else if (len == 2 && p[0] == '.' && p[1] == '.') {
-            if (strcmp(out, "/")) {
+            size_t used = strlen(out);
+            if (used > root_len) {
                 char *slash = strrchr(out, '/');
-                if (!slash || slash == out) snprintf(out, n, "/");
+                if (!slash || (size_t)(slash - out) < root_len) out[root_len] = 0;
                 else *slash = 0;
             }
         } else if (len) {
             size_t used = strlen(out);
-            int wrote = snprintf(out + used, n - used, "%s%.*s", used > 1 ? "/" : "", (int)len, p);
+            const char *sep = (used > 0 && out[used - 1] != '/') ? "/" : "";
+            int wrote = snprintf(out + used, n - used, "%s%.*s", sep, (int)len, p);
             if (wrote < 0 || (size_t)wrote >= n - used) return 0;
         }
         p = e;
@@ -349,7 +371,12 @@ void hle_guest_path(const char *host, char *out, size_t n) {
         if (r && !strncmp(h, r, l) && (h[l] == '/' || !h[l]) && l >= best_len) best = i, best_len = l;
     }
     const char *rest = best >= 0 ? h + best_len : h;
-    snprintf(out, n, "%c:%s", best >= 0 ? 'A' + best : 'Z', *rest ? "" : "\\");
+    if (best < 0 && ((h[0] | 0x20) >= 'a' && (h[0] | 0x20) <= 'z') && h[1] == ':') {
+        snprintf(out, n, "%c:%s", h[0], h[2] ? "" : "\\");
+        rest = h + 2;
+    } else {
+        snprintf(out, n, "%c:%s", best >= 0 ? 'A' + best : 'Z', *rest ? "" : "\\");
+    }
     size_t k = strlen(out);
     for (; *rest && k + 1 < n; rest++) out[k++] = *rest == '/' ? '\\' : *rest;
     out[k] = 0;

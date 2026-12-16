@@ -15,8 +15,20 @@ static uint32_t call(const char *name, int n, const uint32_t *args) {
     uint32_t va = hle_resolve(name); if (!va) { ++failures; return 0; }
     return hle_call_guest(va, n, args);
 }
+static const char *tmp_base(char *buf, size_t n) {
+    const char *d = getenv("TMPDIR");
+    if (!d || !*d) d = getenv("TEMP");
+    if (!d || !*d) d = getenv("TMP");
+    if (!d || !*d) d = "/tmp";
+    snprintf(buf, n, "%s", d);
+    for (char *c = buf; *c; c++) if (*c == '\\') *c = '/';
+    size_t l = strlen(buf);
+    while (l > 1 && buf[l - 1] == '/') buf[--l] = 0;
+    return buf;
+}
 int main(void) {
-    char tmp[] = "/tmp/pcrecomp-disk-integration-XXXXXX";
+    char tb[256], tmp[320];
+    snprintf(tmp, sizeof tmp, "%s/pcrecomp-disk-integration-XXXXXX", tmp_base(tb, sizeof tb));
     if (!mkdtemp(tmp)) return 1;
     hle_set_drive('Q', tmp); win32hle_register(win32hle_kernel32_ext); mach_enter();
     struct { char path[80]; unsigned char outputs[32]; } *g = hle_alloc(sizeof *g);

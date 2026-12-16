@@ -37,4 +37,8 @@ int futimens(int fd, const struct timespec ts[2]);   /* access, write */
 /* struct stat's times as timespecs (kernel32_ext.c): mingw has seconds only. */
 #define HLE_ST_MTIM(st) (st).st_mtime, 0
 #define HLE_ST_ATIM(st) (st).st_atime, 0
+
+int setenv(const char *name, const char *val, int overwrite);
+char *mkdtemp(char *tmpl);
+char *strcasestr(const char *hay, const char *needle);
 #endif

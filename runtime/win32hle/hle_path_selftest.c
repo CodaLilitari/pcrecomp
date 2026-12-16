@@ -24,11 +24,20 @@ static int put_file(const char *path, const char *text) {
 }
 
 int main(void) {
-    char tmp[] = "/tmp/hle-path-root-XXXXXX";
+    const char *td = getenv("TMPDIR");
+    if (!td || !*td) td = getenv("TEMP");
+    if (!td || !*td) td = getenv("TMP");
+    if (!td || !*td) td = "/tmp";
+    char tb[256], tmp[320];
+    snprintf(tb, sizeof tb, "%s", td);
+    for (char *c = tb; *c; c++) if (*c == '\\') *c = '/';
+    size_t tbl = strlen(tb);
+    while (tbl > 1 && tb[tbl - 1] == '/') tb[--tbl] = 0;
+    snprintf(tmp, sizeof tmp, "%s/hle-path-root-XXXXXX", tb);
     char *base = mkdtemp(tmp);
     if (!base) { perror("mkdtemp"); return 2; }
-    char game[512], dir[512], mod[512], outside[512];
-    char game_file[600], mod_file[600], child_file[600], outside_file[600];
+    char game[512], dir[600], mod[512], outside[512];
+    char game_file[700], mod_file[700], child_file[700], outside_file[700];
     snprintf(game, sizeof game, "%s/game", base);
     snprintf(dir, sizeof dir, "%s/dir", game);
     snprintf(mod, sizeof mod, "%s/mod", base);
@@ -89,7 +98,7 @@ int main(void) {
         CHECK("undriven relative parent remains relative to cwd",
               hle_host_path_base("..\\file.txt", mapped, sizeof mapped) &&
               !strcmp(mapped, "../file.txt"));
-        chdir(cwd);
+        CHECK("restore cwd after relative-path case", chdir(cwd) == 0);
     }
 
     hle_set_overlay(NULL, NULL);
