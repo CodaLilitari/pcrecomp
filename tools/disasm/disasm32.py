@@ -277,7 +277,7 @@ def table_entries(read, table, is_code, limit=256):
 # 0xBFF55BDA, hand-written: `jmp cs:[edx + 0xBFF55BE1]`, capstone prints
 # the displacement negative; so it does for a table above 2 GB, comctl32 0xBFE9B664
 # `jmp [eax*4 - 0x401644B9]`).
-_TABLE_JMP = re.compile(r"dword ptr (?:\[\w+\*4 ([+-]) (0x[0-9a-f]+)\]|cs:\[\w+ ([+-]) (0x[0-9a-f]+)\])$")
+_TABLE_JMP = re.compile(r"dword ptr (?:(?:cs:)?\[\w+\*4 ([+-]) (0x[0-9a-f]+)\]|cs:\[\w+ ([+-]) (0x[0-9a-f]+)\])$")
 
 
 def table_va(m):

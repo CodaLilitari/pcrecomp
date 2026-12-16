@@ -53,6 +53,16 @@ versions follow [SemVer](https://semver.org/).
   parameters keep their `int (__cdecl *)(...)` form.
 
 ### Fixed
+- tools/lift (`drive32.py`, `generate.py`, `lift32.py`), `tools/disasm/disasm32.py`, and
+  `recomp_types.h`: general coroutine stack save/restore lifting for streaming decoders and fibers
+  that suspend by saving their inner guest call stack and resume later by pushing it back onto
+  `esp`. `disasm32._TABLE_JMP` now matches `cs:[reg*4 +/- table]` jump tables, `stack_loop_kind()`
+  and `coroutine_cluster_plan()` detect dynamic stack save/restore helpers and their enclosing
+  coroutine cluster, direct calls inside the cluster push their real return VA (`RECOMP_CALL_CORO`)
+  and expose continuation labels as dispatchable aliases, `ret` dispatches to the restored guest
+  return VA whenever `ret_esp != g_coro_ret_esp`, and stack-switching helpers return cleanly to
+  their C caller when jumping back to their saved entry return address. Unit test:
+  `tools/lift/test_coroutine_stack.py`.
 - win32hle: standard Win32 `Edit` child controls now paint onto the active screen surface (DirectDraw primary
   or GDI window surface) via `WM_CTLCOLOREDIT`, stay overlaid across primary blits while visible (with text,
   selection highlight, and focus caret), and synthesize `WM_LBUTTONDBLCLK`/`WM_RBUTTONDBLCLK`/`WM_MBUTTONDBLCLK`

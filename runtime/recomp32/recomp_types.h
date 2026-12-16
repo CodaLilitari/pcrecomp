@@ -1451,6 +1451,27 @@ static inline recomp_func_t recomp_resolve(uint32_t va) {
     g_cur_func = _caller;  /* the callee RECOMP_ENTER clobbered it */ \
 } while(0)
 
+/* Guest esp at which the active C caller expects a coroutine-cluster callee to
+ * return. Inside a coroutine that saves and restores its guest stack across
+ * yields (e.g. streaming inflate), calls push their real return VA so that a
+ * `ret` after stack restoration (where ret_esp != g_coro_ret_esp) dispatches
+ * to the restored guest return address instead of returning prematurely. */
+RECOMP_WEAK uint32_t g_coro_ret_esp RECOMP_WEAK_INIT(0);
+#define RECOMP_CALL_CORO(func, ret_va) RECOMP_CALL_CORO_P(func, ret_va, PUSH32)
+#define RECOMP_CALL_CORO_SS(func, ret_va) RECOMP_CALL_CORO_P(func, ret_va, PUSH32_SS)
+#define RECOMP_CALL_CORO_P(func, ret_va, PUSHM) do { \
+    uint32_t _caller = g_cur_func; \
+    uint32_t _prev_coro_esp = g_coro_ret_esp; \
+    PUSHM(esp, (uint32_t)(ret_va)); \
+    g_coro_ret_esp = esp; \
+    RECOMP_FLAGS_OUT(); \
+    RECOMP_REGS_OUT(); \
+    func(); \
+    RECOMP_REGS_IN(); \
+    g_coro_ret_esp = _prev_coro_esp; \
+    g_cur_func = _caller; \
+} while(0)
+
 /* RECOMP_CALL_K(func, k): a direct call to a callee that keeps the
  * callee-saved registers in k (1 ebx, 2 esi, 4 edi, 8 ebp; generate.py
  * LIFT32_ABI proves it). Those are not reloaded: the caller's locals still
@@ -1654,6 +1675,16 @@ void recomp_eh_resume(recomp_ehframe_t* f, uint32_t resume);
     _ehf.resume_at = NULL;                                                    \
     recomp_eh_push(&_ehf);                                                    \
     if (setjmp(_ehf.jb)) { RECOMP_EH_LEAVE(); return; }
+#define RECOMP_CORO_EH_FRAME()                                                \
+    uint32_t _saved_coro_esp = g_coro_ret_esp;                                \
+    g_coro_ret_esp = g_esp;                                                   \
+    recomp_ehframe_t _ehf;                                                    \
+    _ehf.entry_esp = g_esp;                                                   \
+    _ehf.func = g_cur_func;                                                   \
+    _ehf.off = 1u;                                                            \
+    _ehf.resume_at = NULL;                                                    \
+    recomp_eh_push(&_ehf);                                                    \
+    if (setjmp(_ehf.jb)) { g_coro_ret_esp = _saved_coro_esp; RECOMP_EH_LEAVE(); return; }
 #define RECOMP_EH_LEAVE() recomp_eh_pop(&_ehf)
 /* Shared-epilogue non-local return: check whether the guest esp right BEFORE
  * popping the return address (`ret_esp_`) matches an active ancestor landing

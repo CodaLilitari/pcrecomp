@@ -43,7 +43,8 @@ from capstone import Cs, CS_ARCH_X86, CS_MODE_32
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM
 import pefile
 
-from generate import (EXTENT_REACH, alias_stub, find_splits, true_extent,
+from generate import (EXTENT_REACH, alias_stub, coroutine_cluster_plan,
+                      find_splits, true_extent,
                       linear_disassemble_function, lift_function_linear,
                       shared_epilogue_plan, stack_profile, write_chunk)
 from lift32 import Lifter
@@ -188,9 +189,12 @@ def lift_image(img, catalog, out, seeds=(), split=400, log=print, precise_carry=
         except Exception as e:                      # noqa: BLE001 -- counted, not hidden
             prepared[addr] = (None, None, None, None, None, aliases, e)
 
-    def emit(addr, eh_ret=False, unwind_ret=False):
+    def emit(addr, eh_ret=False, unwind_ret=False, coro=False, coro_dispatcher=False,
+             stack_switcher=False, extra_aliases=None):
         name = 'sub_%08X' % addr
         insns, leaders, ind, eh, off, aliases, err = prepared[addr]
+        if extra_aliases:
+            aliases = sorted(set(aliases or ()) | set(extra_aliases))
         if err is not None:
             body = '/* ERROR %s: %s */\nvoid %s(void) { }\n' % (name, err, name)
             st['errors'] += 1
@@ -198,7 +202,9 @@ def lift_image(img, catalog, out, seeds=(), split=400, log=print, precise_carry=
             try:
                 body = (lift_function_linear(lifter, name, insns, leaders, addr, eh_resume=eh, eh_off=off,
                                              alias_entries=aliases, indirect_targets=ind,
-                                             eh_ret=eh_ret, unwind_ret=unwind_ret) if insns
+                                             eh_ret=eh_ret, unwind_ret=unwind_ret,
+                                             coro=coro, coro_dispatcher=coro_dispatcher,
+                                             stack_switcher=stack_switcher) if insns
                         else 'void %s(void) { }\n' % name)
             except Exception as e:                  # noqa: BLE001 -- counted, not hidden
                 body = '/* ERROR %s: %s */\nvoid %s(void) { }\n' % (name, e, name)
@@ -256,12 +262,24 @@ def lift_image(img, catalog, out, seeds=(), split=400, log=print, precise_carry=
         outside |= arms_out
         todo = sorted(t for t in outside if cs <= t < ce and t not in prepared and t not in alias_candidates)
 
-    # Identify shared epilogues and ancestor frame owners across the whole
-    # image before emitting C so non-local jumps into shared epilogues unwind
-    # cleanly across intermediate lifted frames.
+    # Identify shared epilogues, ancestor frame owners, and coroutine clusters
+    # that save/restore their inner guest call stack across yields.
     epilogues, eh_owners = shared_epilogue_plan(profiles, owner)
+    prepared_insns = {a: v[0] for a, v in prepared.items() if v[0]}
+    ind_targets = {a: v[2] for a, v in prepared.items() if v[2]}
+    coro_bodies, coro_dispatchers, stack_switchers, coro_ret_aliases = coroutine_cluster_plan(
+        prepared_insns, profiles, eh_owners, ind_targets, owner
+    )
+    eh_owners -= stack_switchers
+    for b, raddrs in coro_ret_aliases.items():
+        for ra in raddrs:
+            if ra not in prepared and ra not in alias_candidates:
+                alias_candidates[ra] = b
     for addr in sorted(prepared):
-        emit(addr, eh_ret=(addr in eh_owners), unwind_ret=(addr in epilogues))
+        emit(addr, eh_ret=(addr in eh_owners), unwind_ret=(addr in epilogues),
+             coro=(addr in coro_bodies), coro_dispatcher=(addr in coro_dispatchers),
+             stack_switcher=(addr in stack_switchers),
+             extra_aliases=coro_ret_aliases.get(addr))
     for a, h in sorted(alias_candidates.items()):
         if 'case 0x%08Xu:' % a in bodies.get(h, ''):
             bodies[a] = alias_stub('sub_%08X' % a, a, 'sub_%08X' % h)
@@ -269,7 +287,9 @@ def lift_image(img, catalog, out, seeds=(), split=400, log=print, precise_carry=
         else:
             w = walk(a)
             prepare(a, w)
-            emit(a, eh_ret=(a in eh_owners), unwind_ret=(a in epilogues))
+            emit(addr=a, eh_ret=(a in eh_owners), unwind_ret=(a in epilogues),
+                 coro=(a in coro_bodies), coro_dispatcher=(a in coro_dispatchers),
+                 stack_switcher=(a in stack_switchers))
     prepared.clear()
 
     entries = sorted(bodies)

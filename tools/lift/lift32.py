@@ -335,6 +335,7 @@ class Lifter:
         self._seg_fn = False       # LIFT32_W9X: this function reloads ds/es
         self._ss_fn = False        # LIFT32_W9X: this function reloads ss
         self._unwind_ret = False   # generate.py: shared epilogue checking ancestor landing pads
+        self._coro = False         # generate.py: coroutine cluster with guest stack save/restore
         self._jump_targets = None  # arms its switch tables dispatch to
         self._flag_state = None  # (setter_mnemonic, operands_str)
         self._flag_seq = 0       # bumped whenever the flags are written
@@ -1656,6 +1657,8 @@ class Lifter:
                     lines.append(f"RECOMP_CALL(recomp_{self.func_names[target]}); {comment}")
                 elif self.lifted is not None and target not in self.lifted:
                     lines.append(f"RECOMP_ICALL(0x{target:08X}u); {comment} /* not lifted */")
+                elif self._coro:
+                    lines.append(f"RECOMP_CALL_CORO(sub_{target:08X}, 0x{insn.address + insn.size:08X}u); {comment}")
                 elif self.abi_keep.get(target) and not self._ss_fn:
                     # generate.py LIFT32_ABI: the callee keeps these for us
                     lines.append(f"RECOMP_CALL_K(sub_{target:08X}, 0x{self.abi_keep[target]:X}u); {comment}")
@@ -1726,13 +1729,21 @@ class Lifter:
                              f" /* push; ret: a jump */ {comment}")
             elif ops and ops[0].type == X86_OP_IMM:
                 n = ops[0].imm
-                if self._unwind_ret:
+                if self._coro:
+                    at = "SS_BASE + _re" if self._ss_fn else "_re"
+                    lines.append(f"{{ uint32_t _re = esp, _ra = MEM32({at}); RECOMP_FLAGS_OUT(); esp += {4 + n}; "
+                                 f"RECOMP_EH_RET_CHECK(_re); if (_re != g_coro_ret_esp) {{ RECOMP_ITAIL_CALL(_ra); }} return; }} {comment}")
+                elif self._unwind_ret:
                     lines.append(f"{{ uint32_t _re = esp; RECOMP_FLAGS_OUT(); esp += {4 + n}; "
                                  f"RECOMP_EH_RET_CHECK(_re); return; }} {comment}")
                 else:
                     lines.append(f"RECOMP_FLAGS_OUT(); esp += {4 + n}; return; {comment}")
             else:
-                if self._unwind_ret:
+                if self._coro:
+                    at = "SS_BASE + _re" if self._ss_fn else "_re"
+                    lines.append(f"{{ uint32_t _re = esp, _ra = MEM32({at}); RECOMP_FLAGS_OUT(); esp += 4; "
+                                 f"RECOMP_EH_RET_CHECK(_re); if (_re != g_coro_ret_esp) {{ RECOMP_ITAIL_CALL(_ra); }} return; }} {comment}")
+                elif self._unwind_ret:
                     lines.append(f"{{ uint32_t _re = esp; RECOMP_FLAGS_OUT(); esp += 4; "
                                  f"RECOMP_EH_RET_CHECK(_re); return; }} {comment}")
                 else:

@@ -419,6 +419,52 @@ def abi_scan(instructions, va, leaders=()):
     return [own, sorted(set(calls)), sorted(tails), h]
 
 
+def _step_esp_delta(ins, d, has_mov_ebp_esp=False):
+    m = ins.mnemonic
+    ops = ins.operands
+    if d == 'restore':
+        return 'restore'
+    if m == 'push':
+        return d - (2 if ops and ops[0].size == 2 else 4)
+    if m == 'pop':
+        return d + (2 if ops and ops[0].size == 2 else 4)
+    if m in ('pushad', 'pushal'):
+        return d - 32
+    if m in ('popad', 'popal'):
+        return d + 32
+    if m in ('pushaw', 'pusha'):
+        return d - 16
+    if m in ('popaw', 'popa'):
+        return d + 16
+    if m in ('pushfd', 'pushf'):
+        return d - 4
+    if m in ('popfd', 'popf'):
+        return d + 4
+    if m == 'sub' and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ESP:
+        if ops[1].type == X86_OP_IMM:
+            val = ops[1].imm & 0xFFFFFFFF
+            if val >= 0x80000000:
+                val -= 0x100000000
+            return d - val
+        return 'restore'
+    if m == 'add' and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ESP:
+        if ops[1].type == X86_OP_IMM:
+            val = ops[1].imm & 0xFFFFFFFF
+            if val >= 0x80000000:
+                val -= 0x100000000
+            return d + val
+        return 'restore'
+    if m == 'lea' and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ESP:
+        if ops[1].type == X86_OP_MEM and ops[1].mem.base == X86_REG_ESP and ops[1].mem.index == 0:
+            return d + ops[1].mem.disp
+        return 'restore'
+    if m == 'leave':
+        return 0 if has_mov_ebp_esp else 'restore'
+    if m in ('mov', 'and', 'xchg') and ops and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ESP:
+        return 'restore'
+    return d
+
+
 def stack_profile(instructions, entry):
     """Lightweight intra-body stack-delta summary for shared-epilogue detection.
 
@@ -444,51 +490,6 @@ def stack_profile(instructions, entry):
         for i in instructions
     )
 
-    def step(ins, d):
-        m = ins.mnemonic
-        ops = ins.operands
-        if d == 'restore':
-            return 'restore'
-        if m == 'push':
-            return d - (2 if ops and ops[0].size == 2 else 4)
-        if m == 'pop':
-            return d + (2 if ops and ops[0].size == 2 else 4)
-        if m in ('pushad', 'pushal'):
-            return d - 32
-        if m in ('popad', 'popal'):
-            return d + 32
-        if m in ('pushaw', 'pusha'):
-            return d - 16
-        if m in ('popaw', 'popa'):
-            return d + 16
-        if m in ('pushfd', 'pushf'):
-            return d - 4
-        if m in ('popfd', 'popf'):
-            return d + 4
-        if m == 'sub' and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ESP:
-            if ops[1].type == X86_OP_IMM:
-                val = ops[1].imm & 0xFFFFFFFF
-                if val >= 0x80000000:
-                    val -= 0x100000000
-                return d - val
-            return 'restore'
-        if m == 'add' and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ESP:
-            if ops[1].type == X86_OP_IMM:
-                val = ops[1].imm & 0xFFFFFFFF
-                if val >= 0x80000000:
-                    val -= 0x100000000
-                return d + val
-            return 'restore'
-        if m == 'lea' and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ESP:
-            if ops[1].type == X86_OP_MEM and ops[1].mem.base == X86_REG_ESP and ops[1].mem.index == 0:
-                return d + ops[1].mem.disp
-            return 'restore'
-        if m == 'leave':
-            return 0 if has_mov_ebp_esp else 'restore'
-        if m in ('mov', 'and', 'xchg') and ops and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ESP:
-            return 'restore'
-        return d
-
     visited = {}
     work = [(by_va[entry], 0)]
     ret_deltas = set()
@@ -509,7 +510,7 @@ def stack_profile(instructions, entry):
         if ins.is_ret:
             ret_deltas.add(d)
             continue
-        nd = step(ins, d)
+        nd = _step_esp_delta(ins, d, has_mov_ebp_esp)
         if isinstance(nd, int) and isinstance(d, int) and nd < d:
             has_push = True
         if ins.is_uncond_jump:
@@ -629,9 +630,139 @@ def shared_epilogue_plan(profiles, owner=None):
     return epilogues, eh_owners
 
 
+def _is_table_jump_insn(ins):
+    if not (ins.is_uncond_jump and ins.get_branch_target() is None):
+        return False
+    if not ins.operands or ins.operands[0].type != X86_OP_MEM:
+        return False
+    mem = ins.operands[0].mem
+    cs_bytes = mem.segment == X86_REG_CS and mem.base and not mem.index
+    return bool(cs_bytes or (not mem.base and mem.index and mem.scale == 4))
+
+
+def stack_loop_kind(instructions, entry):
+    """Detect a dynamic stack save/restore helper: no `ret`, a non-table
+    indirect jump exit (jumping back to its popped return address), and a CFG
+    cycle that monotonically pushes (`'push_loop'`) or pops (`'pop_loop'`)
+    words on `esp`."""
+    if not instructions or any(i.is_ret for i in instructions):
+        return None
+    if not any(i.is_uncond_jump and i.get_branch_target() is None
+               and not _is_table_jump_insn(i) for i in instructions):
+        return None
+    by_va = {i.address: idx for idx, i in enumerate(instructions)}
+    if entry not in by_va:
+        return None
+    seen = {}
+    work = [(by_va[entry], 0)]
+    kinds = set()
+    while work:
+        idx, d = work.pop()
+        if idx in seen:
+            if isinstance(d, int) and isinstance(seen[idx], int) and seen[idx] != d:
+                kinds.add('push_loop' if d < seen[idx] else 'pop_loop')
+            continue
+        seen[idx] = d
+        ins = instructions[idx]
+        nd = _step_esp_delta(ins, d, False)
+        if ins.is_uncond_jump:
+            t = ins.get_branch_target()
+            if t in by_va:
+                work.append((by_va[t], nd))
+            continue
+        if ins.is_cond_jump:
+            t = ins.get_branch_target()
+            if t in by_va:
+                work.append((by_va[t], nd))
+        if ins.end_address in by_va:
+            work.append((by_va[ins.end_address], nd))
+    return kinds or None
+
+
+def coroutine_cluster_plan(prepared_insns, profiles, eh_owners, ind_targets=None, owner=None):
+    """Detect coroutine clusters that save and later restore their inner guest
+    call stack across yields (e.g. streaming inflate).
+
+    When a coroutine restores a saved guest stack onto `esp` and resumes a
+    suspended leaf, the restored caller frames are on the guest stack only --
+    not on the host C call stack. Every body in the cluster therefore:
+      * pushes the real return VA on direct calls and records `g_coro_ret_esp`
+      * exposes every internal call's continuation VA as a dispatchable alias
+      * dispatches `ret` to the popped return VA whenever `ret_esp != g_coro_ret_esp`
+      * returns cleanly to its C caller from stack-save/restore helpers when
+        jumping back to their saved entry return address.
+
+    Returns `(coro_bodies, coro_dispatchers, stack_switchers, coro_ret_aliases)`.
+    """
+    own = owner or {}
+    ind = ind_targets or {}
+    loop_kinds = {}
+    for a, insns in prepared_insns.items():
+        lk = stack_loop_kind(insns, a)
+        if lk:
+            loop_kinds[a] = lk
+
+    push_loops = {a for a, lk in loop_kinds.items() if 'push_loop' in lk}
+    if not push_loops:
+        return set(), set(), set(), {}
+
+    fwd, rev = {}, {}
+    for a, (_rd, out_j, dcalls, _hp) in profiles.items():
+        outs = set()
+        for c in dcalls:
+            outs.add(own.get(c, c))
+        for t, _d in out_j:
+            if t is not None:
+                outs.add(own.get(t, t))
+        for t in (ind.get(a) or ()):
+            outs.add(own.get(t, t))
+        fwd[a] = {x for x in outs if x in prepared_insns}
+        for x in fwd[a]:
+            rev.setdefault(x, set()).add(a)
+
+    dispatchers = set()
+    for r in push_loops:
+        seen = {r}
+        q = [r]
+        while q:
+            cur = q.pop()
+            for p in rev.get(cur, ()):
+                if p in seen:
+                    continue
+                seen.add(p)
+                if p in eh_owners and p not in loop_kinds:
+                    dispatchers.add(p)
+                else:
+                    q.append(p)
+    if not dispatchers:
+        return set(), set(), set(), {}
+
+    coro_bodies = set(dispatchers)
+    q = list(dispatchers)
+    while q:
+        cur = q.pop()
+        for nxt in fwd.get(cur, ()):
+            if nxt not in coro_bodies:
+                coro_bodies.add(nxt)
+                q.append(nxt)
+
+    stack_switchers = coro_bodies & set(loop_kinds)
+    ret_aliases = {}
+    for b in coro_bodies:
+        insns = prepared_insns.get(b) or ()
+        addrs = {i.address for i in insns}
+        rs = sorted({i.end_address for i in insns
+                     if i.is_call and i.get_branch_target() is not None
+                     and i.end_address in addrs})
+        if rs:
+            ret_aliases[b] = rs
+    return coro_bodies, dispatchers, stack_switchers, ret_aliases
+
+
 def lift_function_linear(lifter, name, instructions, leaders, func_start,
                          indirect_targets=None, eh_resume=None, alias_entries=None,
-                         eh_off=None, eh_ret=False, unwind_ret=False):
+                         eh_off=None, eh_ret=False, unwind_ret=False,
+                         coro=False, coro_dispatcher=False, stack_switcher=False):
     """Lift a linearly-disassembled function to C code.
 
     The preamble comes from `lift32.FUNCTION_LOCALS`, not from a list written
@@ -676,13 +807,17 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     if entry_reads_flags(instructions):
         lines.append('    RECOMP_FLAGS_IN();   /* the entry reads flags its caller or jumper set */')
     eh = sorted(a for a in (eh_resume or ()) if a in {i.address for i in instructions})
-    has_pad = bool(eh or eh_ret)
+    has_pad = bool(eh or eh_ret or coro_dispatcher)
+    if stack_switcher:
+        lines.append('    uint32_t _entry_esp = esp, _entry_ra = MEM32(esp);')
     if eh and eh_off is not None:
         lines.append('    static const uint32_t _eh_at[] = { %s, 0 };'
                      % ', '.join('0x%08Xu' % a for a in eh))
         lines.append('    RECOMP_EH_FRAME(%du, _eh_at);' % eh_off)
     elif eh:
         lines.append('    RECOMP_EH_ENTER();')
+    elif coro_dispatcher:
+        lines.append('    RECOMP_CORO_EH_FRAME();')
     elif eh_ret:
         lines.append('    RECOMP_EH_RET_FRAME();')
     if eh:
@@ -785,6 +920,7 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     lifter._branch_targets = targets | leaders
     lifter._body_addrs = addrs
     lifter._unwind_ret = bool(unwind_ret)
+    lifter._coro = bool(coro)
     skip = False
     try:
       for k, insn in enumerate(instructions):
@@ -823,7 +959,8 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
                 line = (line.replace('PUSH32(esp,', 'PUSH32_SS(esp,').replace('PUSH16(esp,', 'PUSH16_SS(esp,')
                         .replace('POP32(esp,', 'POP32_SS(esp,').replace('POP32_VAL(esp)', 'POP32_SS_VAL(esp)')
                         .replace('POP16_VAL(esp)', 'POP16_SS_VAL(esp)')
-                        .replace('RECOMP_CALL(', 'RECOMP_CALL_SS(').replace('RECOMP_ICALL(', 'RECOMP_ICALL_SS('))
+                        .replace('RECOMP_CALL(', 'RECOMP_CALL_SS(').replace('RECOMP_CALL_CORO(', 'RECOMP_CALL_CORO_SS(')
+                        .replace('RECOMP_ICALL(', 'RECOMP_ICALL_SS('))
             lines.append(f'    {line}')
         if k in gaps:
             t = gaps[k]
@@ -831,6 +968,7 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
                          f'    RECOMP_ITAIL(0x{t:08X}u); return; /* falls through past a gap */')
     finally:
       lifter._unwind_ret = False
+      lifter._coro = False
 
     # A body that runs off its end falls through into whatever the catalog
     # starts there -- typically an epilogue MSVC shares between two paths and
@@ -868,7 +1006,10 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
         cases = sorted(set(cases) | {f'L_{a:08X}' for a in eh} | {f'L_{a:08X}' for a in aliases})
         for lbl in cases:
             lines.append(f'      case 0x{int(lbl[2:], 16):08X}u: goto {lbl};')
-        lines.append('      default: RECOMP_ITAIL(_itail_tgt); return;')
+        if stack_switcher:
+            lines.append('      default: if (_itail_tgt == _entry_ra && _entry_esp == g_coro_ret_esp) { RECOMP_FLAGS_OUT(); return; } RECOMP_ITAIL(_itail_tgt); return;')
+        else:
+            lines.append('      default: RECOMP_ITAIL(_itail_tgt); return;')
         lines.append('    }')
 
     # A `goto L_x` whose label is outside this body (the disassembly split a
@@ -879,7 +1020,12 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
 
     # With RECOMP_LOCAL_REGS every exit writes the registers back (the macro
     # is empty otherwise), including a body that runs off its closing brace.
-    leave = 'RECOMP_EH_LEAVE(); ' if has_pad else ''
+    if coro_dispatcher:
+        leave = 'g_coro_ret_esp = _saved_coro_esp; RECOMP_EH_LEAVE(); '
+    elif has_pad:
+        leave = 'RECOMP_EH_LEAVE(); '
+    else:
+        leave = ''
     lines.append(f'    {leave}RECOMP_REGS_OUT();')
     lines.append('}')
     out = re.sub(r'\breturn;', '{ %sRECOMP_REGS_OUT(); return; }' % leave, '\n'.join(lines))
