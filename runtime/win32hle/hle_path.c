@@ -366,10 +366,17 @@ static const char *default_c_root(char *buf, size_t n) {
         for (char *q = buf; *q; q++) if (*q == '\\') *q = '/';
         return buf;
     }
+#ifdef _WIN32
+    const char *tmp = getenv("TEMP");
+    if (!tmp || !*tmp) tmp = getenv("TMP");
+    if (!tmp || !*tmp) tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = ".";
+#else
     const char *tmp = getenv("TMPDIR");
     if (!tmp || !*tmp) tmp = getenv("TEMP");
     if (!tmp || !*tmp) tmp = getenv("TMP");
     if (!tmp || !*tmp) tmp = "/tmp";
+#endif
     snprintf(buf, n, "%s", tmp);
     for (char *q = buf; *q; q++) if (*q == '\\') *q = '/';
     return buf;

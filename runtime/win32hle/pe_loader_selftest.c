@@ -109,9 +109,16 @@ static void build_pe(const char *path) {
 
 int main(void) {
     win32hle_register(win32hle_kernel32);           /* so hle_resolve answers */
-    const char *td = getenv("TMPDIR");
+    const char *td =
+#ifdef _WIN32
+        getenv("TEMP");
+    if (!td || !*td) td = getenv("TMP");
+    if (!td || !*td) td = getenv("TMPDIR");
+#else
+        getenv("TMPDIR");
     if (!td || !*td) td = getenv("TEMP");
     if (!td || !*td) td = getenv("TMP");
+#endif
     if (!td || !*td) td = "/tmp";
     char path[384];
     snprintf(path, sizeof path, "%s/win32hle_mini_pe.bin", td);

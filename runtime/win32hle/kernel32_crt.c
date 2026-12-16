@@ -510,12 +510,15 @@ static void k_GetLogicalDrives(void) { RET(hle_drive_mask(), 0); }
 static void k_GetWindowsDirectoryA(void) { snprintf(ASTR(0), A32(1), "C:\\WINDOWS"); RET(10, 2); }
 static void k_GetSystemDirectoryA(void)  { snprintf(ASTR(0), A32(1), "C:\\WINDOWS\\SYSTEM32"); RET(19, 2); }
 static void k_GetTempPathA(void) {                       /* (nBufferLength, lpBuffer) */
+#ifdef _WIN32
+    const char *t = getenv("TEMP");
+    if (!t || !*t) t = getenv("TMP");
+    if (!t || !*t) t = getenv("TMPDIR");
+    if (!t || !*t) t = ".";
+#else
     const char *t = getenv("TMPDIR");
     if (!t || !*t) t = getenv("TEMP");
     if (!t || !*t) t = getenv("TMP");
-#ifdef _WIN32
-    if (!t || !*t) t = ".";
-#else
     if (!t || !*t) t = "/tmp";
 #endif
     char g[1024];

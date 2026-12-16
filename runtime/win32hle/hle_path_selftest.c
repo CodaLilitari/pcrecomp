@@ -24,9 +24,16 @@ static int put_file(const char *path, const char *text) {
 }
 
 int main(void) {
-    const char *td = getenv("TMPDIR");
+    const char *td =
+#ifdef _WIN32
+        getenv("TEMP");
+    if (!td || !*td) td = getenv("TMP");
+    if (!td || !*td) td = getenv("TMPDIR");
+#else
+        getenv("TMPDIR");
     if (!td || !*td) td = getenv("TEMP");
     if (!td || !*td) td = getenv("TMP");
+#endif
     if (!td || !*td) td = "/tmp";
     char tb[256], tmp[320];
     snprintf(tb, sizeof tb, "%s", td);

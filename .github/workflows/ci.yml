@@ -72,7 +72,7 @@ jobs:
         run: HLE_BASED=1 HLE_MEM_BASE=0x100000000000ull sh runtime/win32hle/build_selftests.sh
 
   win32hle-windows:
-    name: win32hle selftests (Windows x86_64 MinGW64)
+    name: win32hle selftests (Windows x86_64 UCRT64)
     runs-on: windows-latest
     defaults:
       run:
@@ -82,13 +82,13 @@ jobs:
 
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-SDL2
-            mingw-w64-x86_64-SDL2_ttf
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-sdl2
+            mingw-w64-ucrt-x86_64-sdl2-ttf
 
       - name: Run win32hle selftests (Windows 64-bit based)
         run: sh runtime/win32hle/build_selftests.sh

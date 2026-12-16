@@ -16,9 +16,16 @@ static uint32_t call(const char *name, int n, const uint32_t *args) {
     return hle_call_guest(va, n, args);
 }
 static const char *tmp_base(char *buf, size_t n) {
-    const char *d = getenv("TMPDIR");
+    const char *d =
+#ifdef _WIN32
+        getenv("TEMP");
+    if (!d || !*d) d = getenv("TMP");
+    if (!d || !*d) d = getenv("TMPDIR");
+#else
+        getenv("TMPDIR");
     if (!d || !*d) d = getenv("TEMP");
     if (!d || !*d) d = getenv("TMP");
+#endif
     if (!d || !*d) d = "/tmp";
     snprintf(buf, n, "%s", d);
     for (char *c = buf; *c; c++) if (*c == '\\') *c = '/';

@@ -51,7 +51,7 @@ versions follow [SemVer](https://semver.org/).
   `ImmGetOpenStatus`, `ImmGetDefaultIMEWnd`, `CreateICA`, `WinExec`). Selftest: `menu_input_selftest.c`.
 - CI workflow (`.github/workflows/ci.yml`) running `tools/audit_repo.py`, `tools/pef` selftests,
   `tools/lift` unit tests, and `runtime/win32hle` selftests on Linux (32-bit flat, 64-bit based,
-  and 64-bit fixed `RECOMP_MEM_BASE`) and Windows (`x86_64` MinGW64), with an optional
+  and 64-bit fixed `RECOMP_MEM_BASE`) and Windows (`x86_64` MSYS2 UCRT64), with an optional
   `workflow_dispatch` macOS job.
 - tools/lift (`lift32.py`, `lift32_cpu.py`) and runtimes (`recomp_types.h`, `cpu.h`): protected-mode
   28-byte x87 FPU environment save/restore (`fnstenv`/`fstenv` and `fldenv`). `fnstenv` writes the
@@ -143,12 +143,15 @@ versions follow [SemVer](https://semver.org/).
   `RECOMP_WEAK` and `RECOMP_SHARED_DATA` on all `_WIN32` builds (both MSVC and MinGW-w64) instead of
   GNU `__attribute__((weak))`, which does not merge across PE/COFF object files and corrupted shared
   hooks (`recomp_is_import`, `g_flag_*`, `g_st_i64`) in multi-file Windows MinGW lifts.
-- win32hle Windows portability (`gdidc.c`, `hle_path.c`, `win/posix.{h,c}`, `build_selftests.sh`,
-  and the file/path selftests): resolve system TrueType fonts directly from `%WINDIR%/Fonts` on
-  Windows instead of spawning `fc-match` via `popen`; handle Windows drive (`X:/`) and UNC
-  (`//server/share`) roots in `hle_path.c` overlay normalization and guest-path mapping; add
-  `setenv`, `mkdtemp`, and `strcasestr` to `win/posix.{h,c}`; make the selftests use portable temp
-  directories with zero warnings, and support native Windows MSYS2/MinGW64 in `build_selftests.sh`.
+- win32hle Windows portability (`gdidc.c`, `hle_path.c`, `kernel32_crt.c`, `win/posix.{h,c}`,
+  `build_selftests.sh`, and the file/path/host/storage/MCI selftests): resolve system TrueType fonts
+  directly from `%WINDIR%/Fonts` on Windows instead of spawning `fc-match` via `popen`; handle
+  Windows drive (`X:/`) and UNC (`//server/share`) roots in `hle_path.c` overlay normalization and
+  guest-path mapping; prefer `TEMP`/`TMP` over MSYS2's virtual `TMPDIR` on `_WIN32` in `GetTempPathA`,
+  `default_c_root`, and all file-creating selftests (including `host_selftest.c` and
+  `storage_selftest.c`); add `setenv`, `mkdtemp`, and `strcasestr` to `win/posix.{h,c}`; make all 24
+  selftests build with zero warnings, and support native Windows MSYS2 UCRT64 (including `sdl2-compat`
+  subsystem flag filtering) in `build_selftests.sh`.
 - win32hle: GDI text on 8-bit surfaces. `TextOutA` drew only at 16 and 32 bits, and `DrawTextA` never drew,
   so a palettised game's menus came up without their text (Galactic Battlegrounds' main menu at
   800x600x8). An 8bpp surface's DC now takes its palette (its own, or the primary's for an offscreen

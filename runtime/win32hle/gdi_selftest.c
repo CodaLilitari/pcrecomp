@@ -72,9 +72,16 @@ int main(void) {
     /* RIFF: "RIFF" n "WAVE" "fmt " 4 [1 2 3 4] "data" 2 [9 9] */
     static const uint8_t riff[] = { 'R','I','F','F', 26,0,0,0, 'W','A','V','E', 'f','m','t',' ', 4,0,0,0, 1,2,3,4,
                                     'd','a','t','a', 2,0,0,0, 9,9 };
-    const char *td = getenv("TMPDIR");
+    const char *td =
+#ifdef _WIN32
+        getenv("TEMP");
+    if (!td || !*td) td = getenv("TMP");
+    if (!td || !*td) td = getenv("TMPDIR");
+#else
+        getenv("TMPDIR");
     if (!td || !*td) td = getenv("TEMP");
     if (!td || !*td) td = getenv("TMP");
+#endif
     if (!td || !*td) td = "/tmp";
     char wav_dir[384], wav_path[448];
     snprintf(wav_dir, sizeof wav_dir, "%s", td);

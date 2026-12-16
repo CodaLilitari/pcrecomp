@@ -181,7 +181,20 @@ int main(void) {
     VA_StretchDIBits    = hle_resolve("StretchDIBits");
     ok("user32/gdi32 shims resolve", VA_CreateWindowExA && VA_GetMessageA && VA_DispatchMessageA && VA_StretchDIBits);
 
-    const char *path = "/tmp/win32hle_host_pe.bin";
+    const char *td =
+#ifdef _WIN32
+        getenv("TEMP");
+    if (!td || !*td) td = getenv("TMP");
+    if (!td || !*td) td = getenv("TMPDIR");
+#else
+        getenv("TMPDIR");
+    if (!td || !*td) td = getenv("TEMP");
+    if (!td || !*td) td = getenv("TMP");
+#endif
+    if (!td || !*td) td = "/tmp";
+    char path[384];
+    snprintf(path, sizeof path, "%s/win32hle_host_pe.bin", td);
+    for (char *c = path; *c; c++) if (*c == '\\') *c = '/';
     build_pe(path);
     ok("host boot (map + bind) ok", recomp_host_boot(path) == 0);
     ok("entry VA is the image's",   recomp_host_entry() == ENTRY_VA);
@@ -194,6 +207,7 @@ int main(void) {
     for (int y = 0; y < FB_H; y++) for (int x = 0; x < FB_W; x++)
         if (fb[y * FB_W + x] != src_pixel(x / 2, y / 2)) painted = 0;
     ok("WM_PAINT blitted the DIB into the framebuffer", painted);
+    remove(path);
 
     if (fails == 0) printf("host_selftest: all checks passed\n");
     return fails != 0;

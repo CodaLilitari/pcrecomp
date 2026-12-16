@@ -467,11 +467,23 @@ static void test_mci_bincue(const char *cue_path) {
 int main(void) {
     recomp_host_init();
 
-    const char *tmpbase = getenv("TMPDIR");
+    const char *tmpbase =
+#ifdef _WIN32
+        getenv("TEMP");
+    if (!tmpbase || !*tmpbase) tmpbase = getenv("TMP");
+    if (!tmpbase || !*tmpbase) tmpbase = getenv("TMPDIR");
+#else
+        getenv("TMPDIR");
     if (!tmpbase || !*tmpbase) tmpbase = getenv("TEMP");
+    if (!tmpbase || !*tmpbase) tmpbase = getenv("TMP");
+#endif
     if (!tmpbase || !*tmpbase) tmpbase = "/tmp";
-    char tmpl[200];
-    snprintf(tmpl, sizeof tmpl, "%s/hle_mci_XXXXXX", tmpbase);
+    char tb[160], tmpl[200];
+    snprintf(tb, sizeof tb, "%s", tmpbase);
+    for (char *c = tb; *c; c++) if (*c == '\\') *c = '/';
+    size_t tbl = strlen(tb);
+    while (tbl > 1 && tb[tbl - 1] == '/') tb[--tbl] = 0;
+    snprintf(tmpl, sizeof tmpl, "%s/hle_mci_XXXXXX", tb);
     char *root = mkdtemp(tmpl);
     ok("mkdtemp", root != NULL);
     if (!root) return 1;

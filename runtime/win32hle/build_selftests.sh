@@ -25,7 +25,7 @@ if [ "$IS_WIN" = 1 ]; then
   RAW_LIBS=$(pkg-config --cflags --libs sdl2 SDL2_ttf)
   LIBS=
   for f in $RAW_LIBS; do
-    case $f in -Dmain=SDL_main|-lSDL2main|-mwindows) ;; *) LIBS="$LIBS $f" ;; esac
+    case $f in -Dmain=SDL_main|-lSDL2main|-mwindows|-Wl,-subsystem,windows|-Wl,--subsystem,windows) ;; *) LIBS="$LIBS $f" ;; esac
   done
   EXTRA_CFLAGS="-DSDL_MAIN_HANDLED -Iwin -include win/posix.h"
   EXTRA_LDFLAGS="-lws2_32 -lwinmm"
@@ -93,7 +93,9 @@ for t in *_selftest.c; do
   exe=$TMP/${t%.c}$EXE_EXT
   # shellcheck disable=SC2086  # CFLAGS, LIBS and EXTRA_LDFLAGS are lists
   if $CC $CFLAGS "$OBJ"/*.o "$t" $LIBS -lpthread -lm $EXTRA_LDFLAGS -o "$exe"; then
-    if SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy "$exe" > "$exe.out" 2>&1; then echo "ok    $t"; else echo "FAIL  $t"; tail -5 "$exe.out"; fail=1; fi
+    if [ "$IS_WIN" = 1 ]; then
+      if env -u TMPDIR SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy "$exe" > "$exe.out" 2>&1; then echo "ok    $t"; else echo "FAIL  $t"; tail -5 "$exe.out"; fail=1; fi
+    elif SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy "$exe" > "$exe.out" 2>&1; then echo "ok    $t"; else echo "FAIL  $t"; tail -5 "$exe.out"; fail=1; fi
   else
     echo "BUILD FAIL  $t"; fail=1
   fi

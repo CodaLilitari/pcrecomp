@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "win32hle.h"
 
@@ -28,7 +29,24 @@ int main(void) {
     win32hle_register(win32hle_kernel32);
     win32hle_register(win32hle_ole32);
     win32hle_register(win32hle_storage);
-    hle_set_drive('Z', "/");
+    const char *td =
+#ifdef _WIN32
+        getenv("TEMP");
+    if (!td || !*td) td = getenv("TMP");
+    if (!td || !*td) td = getenv("TMPDIR");
+#else
+        getenv("TMPDIR");
+    if (!td || !*td) td = getenv("TEMP");
+    if (!td || !*td) td = getenv("TMP");
+#endif
+    if (!td || !*td) td = "/tmp";
+    char tmpdir[384], sav_host[448];
+    snprintf(tmpdir, sizeof tmpdir, "%s", td);
+    for (char *c = tmpdir; *c; c++) if (*c == '\\') *c = '/';
+    size_t tl = strlen(tmpdir);
+    while (tl > 1 && tmpdir[tl - 1] == '/') tmpdir[--tl] = 0;
+    snprintf(sav_host, sizeof sav_host, "%s/win32hle_storage.sav", tmpdir);
+    hle_set_drive('T', tmpdir);
     mach_enter();
 
     struct {
@@ -37,7 +55,7 @@ int main(void) {
         char hello[18];
         uint32_t stg, s2, stm, n;
     } *g = hle_alloc(sizeof *g);
-    wide(g->file, "Z:\\tmp\\win32hle_storage.sav");
+    wide(g->file, "T:\\win32hle_storage.sav");
     wide(g->sub, "Scenario"), wide(g->small, "Header"), wide(g->big, "Data");
     for (int i = 0; i < (int)sizeof g->bigdata; i++) g->bigdata[i] = (uint8_t)(i * 7);
     strcpy(g->hello, "Tiberian Sun save");
@@ -103,7 +121,7 @@ int main(void) {
         for (int i = 0; i < 4; i++) e[68 + i] = e[72 + i] = e[76 + i] = 0xFF;
         *(uint32_t *)(e + 116) = 2, *(uint32_t *)(e + 120) = 5000;
         memcpy(f + 1536, g->bigdata, 5000);
-        FILE *fp = fopen("/tmp/win32hle_storage.sav", "wb");
+        FILE *fp = fopen(sav_host, "wb");
         ok("write the part-sector file", fp && fwrite(f, 1, sizeof f, fp) == sizeof f);
         if (fp) fclose(fp);
         ok("StgOpenStorage (part sector)", call("StgOpenStorage", 6, o) == 0 && g->stg);
@@ -117,6 +135,8 @@ int main(void) {
     }
 
     mach_leave();
+    remove(sav_host);
+    hle_set_drive('T', NULL);
     if (fails == 0) printf("storage_selftest: all checks passed\n");
     return fails != 0;
 }

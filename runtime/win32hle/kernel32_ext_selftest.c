@@ -86,9 +86,16 @@ const recomp_dispatch_entry_t recomp_dispatch_table[] = { { ENTRY_VA, guest } };
 const uint32_t recomp_dispatch_count = 1;
 
 int main(void) {
-    const char *td = getenv("TMPDIR");
+    const char *td =
+#ifdef _WIN32
+        getenv("TEMP");
+    if (!td || !*td) td = getenv("TMP");
+    if (!td || !*td) td = getenv("TMPDIR");
+#else
+        getenv("TMPDIR");
     if (!td || !*td) td = getenv("TEMP");
     if (!td || !*td) td = getenv("TMP");
+#endif
     if (!td || !*td) td = "/tmp";
     char tb[256], dat_host[320], ini_host[320];
     snprintf(tb, sizeof tb, "%s", td);
