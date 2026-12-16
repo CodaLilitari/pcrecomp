@@ -74,14 +74,16 @@ extern RECOMP_HOSTDATA uint16_t g_fpu_cw;
  * black). So every `ret` publishes the state and every call picks it back up;
  * where the caller overwrites the flags first, the compiler drops the loads.
  * Defined here, weakly, so no project's runtime has to. */
-#if defined(_MSC_VER) && defined(RECOMP_PART)
+#if defined(_WIN32) && defined(RECOMP_PART)
 /* A part DLL (pcrecomp_gen_parts): the host exe owns every global; the part
  * imports them (the exe exports all its symbols). */
 #define RECOMP_WEAK extern __declspec(dllimport)
 #define RECOMP_WEAK_INIT(v)
-#elif defined(_MSC_VER) && defined(RECOMP_PARTS)
+#elif defined(_WIN32) && defined(RECOMP_PARTS)
 #define RECOMP_WEAK __declspec(selectany) __declspec(dllexport)
-#elif defined(_MSC_VER)
+#elif defined(_WIN32)
+/* PE/COFF (both MSVC and MinGW-w64) merges header globals via COMDAT selectany;
+ * GNU __attribute__((weak)) on PE/COFF leaves separate per-TU weak copies. */
 #define RECOMP_WEAK __declspec(selectany)
 #else
 #define RECOMP_WEAK __attribute__((weak))
@@ -89,7 +91,8 @@ extern RECOMP_HOSTDATA uint16_t g_fpu_cw;
 #ifndef RECOMP_WEAK_INIT
 #define RECOMP_WEAK_INIT(v) = v
 #endif
-RECOMP_WEAK uint32_t g_flag_k, g_flag_a, g_flag_b, g_flag_cf;
+RECOMP_WEAK uint32_t g_flag_k RECOMP_WEAK_INIT(0), g_flag_a RECOMP_WEAK_INIT(0),
+                     g_flag_b RECOMP_WEAK_INIT(0), g_flag_cf RECOMP_WEAK_INIT(0);
 #define RECOMP_FLAGS_OUT() (g_flag_k = _flag_k, g_flag_a = _flag_a, g_flag_b = _flag_b, g_flag_cf = _cf)
 #define RECOMP_FLAGS_IN()  (_flag_k = g_flag_k, _flag_a = g_flag_a, _flag_b = g_flag_b, _cf = g_flag_cf)
 
@@ -1090,7 +1093,7 @@ static inline uint32_t sse_cmp_pred(double a, double b, int p) {
  *
  * selectany/weak: one shared instance, defined by the header itself, so no
  * project runtime has to grow a definition for it. */
-#if defined(_MSC_VER)
+#if defined(_WIN32)
 #define RECOMP_SHARED_DATA __declspec(selectany)
 #else
 #define RECOMP_SHARED_DATA __attribute__((weak))
@@ -1289,7 +1292,7 @@ extern RECOMP_HOSTDATA uint32_t g_cur_func;
  * alias_entries). Without it every alias is a second copy of the rest of its
  * parent. One instance is enough: it is set and read with no guest code in
  * between, under the machine lock. */
-RECOMP_WEAK uint32_t g_alias_entry;
+RECOMP_WEAK uint32_t g_alias_entry RECOMP_WEAK_INIT(0);
 
 /* ICALL trace ring buffer for crash diagnostics.
  *
@@ -1452,7 +1455,7 @@ void recomp_abi_violation(uint32_t caller, uint32_t mask);
  * guest exception handler continuing inside a body further up the host stack
  * (RECOMP_EH_FRAME). The hook longjmps there if a frame owns both the address
  * and the guest's ebp, and returns 0 otherwise. native32 sets it (eh32.c). */
-RECOMP_WEAK int (*recomp_eh_jump_hook)(uint32_t va);
+RECOMP_WEAK int (*recomp_eh_jump_hook)(uint32_t va) RECOMP_WEAK_INIT(0);
 #define RECOMP_EH_MISS(va_) (recomp_eh_jump_hook && \
     (RECOMP_FLAGS_OUT(), RECOMP_REGS_OUT(), recomp_eh_jump_hook(va_)))
 
@@ -1463,7 +1466,7 @@ RECOMP_WEAK int (*recomp_eh_jump_hook)(uint32_t va);
  * the guest's own SEH chain (seh32.c), whose handler normally unwinds and
  * jumps into the __except block, so it does not return; it returns if no
  * guest frame took it, or one asked to continue. native32 sets it. */
-RECOMP_WEAK void (*recomp_trap_hook)(uint32_t code, uint32_t va);
+RECOMP_WEAK void (*recomp_trap_hook)(uint32_t code, uint32_t va) RECOMP_WEAK_INIT(0);
 #define RECOMP_TRAP(code_, va_) do { if (recomp_trap_hook) { \
     RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT(); recomp_trap_hook(code_, va_); RECOMP_REGS_IN(); } } while (0)
 
@@ -1605,8 +1608,8 @@ void recomp_eh_resume(recomp_ehframe_t* f, uint32_t resume);
  * there. The registers go back to the globals around the hand-over, which is
  * all a native call does. The counter is global and unsynchronised on purpose:
  * only the thread holding the machine runs lifted code. */
-RECOMP_WEAK void (*recomp_yield_hook)(void);
-RECOMP_WEAK uint32_t g_backedges;
+RECOMP_WEAK void (*recomp_yield_hook)(void) RECOMP_WEAK_INIT(0);
+RECOMP_WEAK uint32_t g_backedges RECOMP_WEAK_INIT(0);
 #ifndef RECOMP_YIELD_EVERY
 #define RECOMP_YIELD_EVERY 0x10000u
 #endif

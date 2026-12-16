@@ -14,7 +14,9 @@
  */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "win32hle.h"
 #include "host.h"
 
@@ -70,11 +72,21 @@ int main(void) {
     /* RIFF: "RIFF" n "WAVE" "fmt " 4 [1 2 3 4] "data" 2 [9 9] */
     static const uint8_t riff[] = { 'R','I','F','F', 26,0,0,0, 'W','A','V','E', 'f','m','t',' ', 4,0,0,0, 1,2,3,4,
                                     'd','a','t','a', 2,0,0,0, 9,9 };
-    FILE *f = fopen("/tmp/hle_selftest.wav", "wb");
-    fwrite(riff, 1, sizeof riff, f);
-    fclose(f);
-    hle_set_drive('Z', "/");
-    uint32_t h = call("mmioOpenA", 3, (uint32_t[]){ hle_scratch_copy("Z:\\tmp\\hle_selftest.wav", 25), 0, 0 });
+    const char *td = getenv("TMPDIR");
+    if (!td || !*td) td = getenv("TEMP");
+    if (!td || !*td) td = getenv("TMP");
+    if (!td || !*td) td = "/tmp";
+    char wav_dir[384], wav_path[448];
+    snprintf(wav_dir, sizeof wav_dir, "%s", td);
+    for (char *c = wav_dir; *c; c++) if (*c == '\\') *c = '/';
+    size_t wdl = strlen(wav_dir);
+    while (wdl > 1 && wav_dir[wdl - 1] == '/') wav_dir[--wdl] = 0;
+    snprintf(wav_path, sizeof wav_path, "%s/hle_selftest.wav", wav_dir);
+    FILE *f = fopen(wav_path, "wb");
+    ok("create wav fixture", f != NULL);
+    if (f) { fwrite(riff, 1, sizeof riff, f); fclose(f); }
+    hle_set_drive('T', wav_dir);
+    uint32_t h = call("mmioOpenA", 3, (uint32_t[]){ hle_scratch_copy("T:\\hle_selftest.wav", 20), 0, 0 });
     ok("mmioOpenA", h != 0);
     uint32_t *form = (uint32_t *)hle_alloc(20), *ck = (uint32_t *)hle_alloc(20);
     form[2] = 0x45564157u;                               /* 'WAVE' */
@@ -84,6 +96,8 @@ int main(void) {
     uint8_t *got = (uint8_t *)hle_alloc(4);
     ok("read data", call("mmioRead", 3, (uint32_t[]){ h, A(got), 4 }) == 2 && got[0] == 9 && got[1] == 9);
     call("mmioClose", 2, (uint32_t[]){ h, 0 });
+    unlink(wav_path);
+    hle_set_drive('T', NULL);
 
     /* a font's width: CreateFontA's as LOGFONT's lfWidth */
     {

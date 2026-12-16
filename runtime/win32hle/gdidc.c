@@ -208,9 +208,31 @@ static void g_RemoveFontResourceA(void) { RET(1, 1); }
 const char *hle_font_file(const char *face, int bold, int italic) {
     static char path[512];
     for (int i = 0; i < g_nadded; i++) if (!strcasecmp(g_added[i].family, face)) return g_added[i].path;   /* ponytail: one file per face, its style whatever bold asks */
-    const char *family = "Liberation Sans", *style = bold && italic ? "Bold Italic" : bold ? "Bold" : italic ? "Italic" : "Regular";
+    const char *family = "Liberation Sans";
     if (!strncasecmp(face, "Times", 5) || !strcasecmp(face, "MS Serif") || !strcasecmp(face, "Georgia")) family = "Liberation Serif";
     else if (!strncasecmp(face, "Courier", 7) || !strcasecmp(face, "Fixedsys") || !strcasecmp(face, "Terminal")) family = "Liberation Mono";
+#ifdef _WIN32
+    /* Windows ships the faces Liberation stands in for under %WINDIR%/Fonts. */
+    char wdir[384];
+    const char *env = getenv("WINDIR");
+    snprintf(wdir, sizeof wdir, "%s", env && *env ? env : "C:/Windows");
+    for (char *c = wdir; *c; c++) if (*c == '\\') *c = '/';
+    size_t wl = strlen(wdir);
+    while (wl > 1 && wdir[wl - 1] == '/') wdir[--wl] = 0;
+    const char *base = strstr(family, "Serif") ? "times" : strstr(family, "Mono") ? "cour" : "arial";
+    const char *suf = bold && italic ? "bi" : bold ? "bd" : italic ? "i" : "";
+    const char *const fallbacks[] = { NULL, "arial.ttf", "tahoma.ttf", "segoeui.ttf" };
+    snprintf(path, sizeof path, "%s/Fonts/%s%s.ttf", wdir, base, suf);
+    if (access(path, R_OK) == 0) return path;
+    snprintf(path, sizeof path, "%s/Fonts/%s.ttf", wdir, base);
+    if (access(path, R_OK) == 0) return path;
+    for (size_t i = 1; i < sizeof fallbacks / sizeof *fallbacks; i++) {
+        snprintf(path, sizeof path, "%s/Fonts/%s", wdir, fallbacks[i]);
+        if (access(path, R_OK) == 0) return path;
+    }
+    return NULL;
+#else
+    const char *style = bold && italic ? "Bold Italic" : bold ? "Bold" : italic ? "Italic" : "Regular";
     char cmd[256];
     snprintf(cmd, sizeof cmd, "fc-match -f '%%{file}' '%s:style=%s' 2>/dev/null", family, style);
     FILE *p = popen(cmd, "r");
@@ -240,6 +262,7 @@ const char *hle_font_file(const char *face, int bold, int italic) {
              bold && italic ? " Bold Italic" : bold ? " Bold" : italic ? " Italic" : "");
     if (access(path, R_OK) == 0) return path;
     return NULL;
+#endif
 }
 static font_t *FONT(uint32_t h) {
     if (h == SYSTEM_FONT || h < FONT_BASE || h - FONT_BASE >= MAX_FONTS || !g_font[h - FONT_BASE].used) {

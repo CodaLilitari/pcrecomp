@@ -124,4 +124,35 @@ int statvfs(const char *path, struct statvfs *out) {
 void *dlopen(const char *name, int flags) { (void)flags; return (void *)LoadLibraryA(name); }
 void *dlsym(void *lib, const char *name) { return (void *)GetProcAddress((HMODULE)lib, name); }
 int dlclose(void *lib) { return FreeLibrary((HMODULE)lib) ? 0 : -1; }
+
+int setenv(const char *name, const char *val, int overwrite) {
+    if (!name || !*name || strchr(name, '=')) { errno = EINVAL; return -1; }
+    if (!overwrite && getenv(name)) return 0;
+    return _putenv_s(name, val ? val : "") == 0 ? 0 : -1;
+}
+
+char *mkdtemp(char *tmpl) {
+    size_t len = tmpl ? strlen(tmpl) : 0;
+    if (len < 6 || strcmp(tmpl + len - 6, "XXXXXX") != 0) { errno = EINVAL; return NULL; }
+    static uint32_t seq;
+    uint32_t seed = (uint32_t)GetCurrentProcessId() ^ (uint32_t)GetTickCount() ^ (++seq * 2654435761u);
+    static const char hex[] = "0123456789abcdef";
+    for (int tries = 0; tries < 256; tries++) {
+        uint32_t v = seed + (uint32_t)tries * 0x9E3779B9u;
+        for (int i = 0; i < 6; i++) tmpl[len - 6 + i] = hex[(v >> (i * 4)) & 0xFu];
+        if (_mkdir(tmpl) == 0) return tmpl;
+        if (errno != EEXIST) return NULL;
+    }
+    errno = EEXIST;
+    return NULL;
+}
+
+char *strcasestr(const char *hay, const char *needle) {
+    if (!needle || !*needle) return (char *)hay;
+    size_t nlen = strlen(needle);
+    for (; *hay; hay++) {
+        if (!_strnicmp(hay, needle, nlen)) return (char *)hay;
+    }
+    return NULL;
+}
 #endif

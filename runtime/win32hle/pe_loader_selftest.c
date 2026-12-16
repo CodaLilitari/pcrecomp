@@ -109,7 +109,13 @@ static void build_pe(const char *path) {
 
 int main(void) {
     win32hle_register(win32hle_kernel32);           /* so hle_resolve answers */
-    const char *path = "/tmp/win32hle_mini_pe.bin";
+    const char *td = getenv("TMPDIR");
+    if (!td || !*td) td = getenv("TEMP");
+    if (!td || !*td) td = getenv("TMP");
+    if (!td || !*td) td = "/tmp";
+    char path[384];
+    snprintf(path, sizeof path, "%s/win32hle_mini_pe.bin", td);
+    for (char *c = path; *c; c++) if (*c == '\\') *c = '/';
     build_pe(path);
 
     pe_image img;
@@ -131,6 +137,7 @@ int main(void) {
     uint32_t after = MEM32(img.base + RVA_RELTGT);
     ok("base reloc applied the delta", before == 0x00401000u && after == 0x00501000u);
 
+    remove(path);
     if (fails == 0) printf("pe_loader_selftest: all checks passed\n");
     return fails != 0;
 }

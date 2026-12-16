@@ -10,6 +10,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include "win32hle.h"
 
 #define ENTRY_VA 0x00401000u
@@ -27,7 +28,6 @@ static uint32_t V_Create, V_Read, V_Write, V_Close, V_GAlloc, V_GLock, V_GFree,
                 V_WriteIni, V_GetIni;
 
 /* scratch guest memory (VAs, made in main) */
-static const char g_ini_host[] = "/tmp/win32hle_k32ext.ini";
 static uint32_t g_path, g_ini, g_sec, g_key, g_val, g_payload, g_readbuf, g_inibuf;
 static uint32_t g_io;     /* bytes read/written out-param */
 
@@ -86,9 +86,21 @@ const recomp_dispatch_entry_t recomp_dispatch_table[] = { { ENTRY_VA, guest } };
 const uint32_t recomp_dispatch_count = 1;
 
 int main(void) {
-    remove(g_ini_host);   /* the append-writer starts clean */
+    const char *td = getenv("TMPDIR");
+    if (!td || !*td) td = getenv("TEMP");
+    if (!td || !*td) td = getenv("TMP");
+    if (!td || !*td) td = "/tmp";
+    char tb[256], dat_host[320], ini_host[320];
+    snprintf(tb, sizeof tb, "%s", td);
+    for (char *c = tb; *c; c++) if (*c == '\\') *c = '/';
+    size_t tbl = strlen(tb);
+    while (tbl > 1 && tb[tbl - 1] == '/') tb[--tbl] = 0;
+    snprintf(dat_host, sizeof dat_host, "%s/win32hle_k32ext.dat", tb);
+    snprintf(ini_host, sizeof ini_host, "%s/win32hle_k32ext.ini", tb);
+    remove(ini_host);   /* the append-writer starts clean */
     static const uint8_t payload[16] = { 1,2,3,4,5,6,7,8, 9,10,11,12,13,14,15,16 };
-    g_path = hle_guest_strdup("/tmp/win32hle_k32ext.dat"), g_ini = hle_guest_strdup(g_ini_host);
+    hle_set_drive('T', tb);
+    g_path = hle_guest_strdup("T:\\win32hle_k32ext.dat"), g_ini = hle_guest_strdup("T:\\win32hle_k32ext.ini");
     g_sec = hle_guest_strdup("video"), g_key = hle_guest_strdup("width"), g_val = hle_guest_strdup("1024");
     g_payload = hle_va(hle_alloc(16)), memcpy(hle_ptr(g_payload), payload, 16);
     g_readbuf = hle_va(hle_alloc(16)), g_inibuf = hle_va(hle_alloc(64)), g_io = hle_va(hle_alloc(4));
@@ -118,36 +130,65 @@ int main(void) {
      * it has none, writes into the overlay (the game's file copied first when
      * kept), and the game's files untouched. */
     {
-        char p[1024], q[1024];
+        char p[1024], q[1024], orig_cwd[1024];
+        int has_cwd = getcwd(orig_cwd, sizeof orig_cwd) != NULL;
         FILE *f;
-        system("rm -rf /tmp/hleov && mkdir -p /tmp/hleov/game/maps /tmp/hleov/mod");
+        char ov_tmpl[320];
+        snprintf(ov_tmpl, sizeof ov_tmpl, "%s/hleov-XXXXXX", tb);
+        char *ov_root = mkdtemp(ov_tmpl);
+        ok("overlay: temp dir created", ov_root != NULL);
+        char game_dir[400], maps_dir[420], mod_dir[400], mod_saves[420], mod_maps[420], game_saves[420];
+        char f_rules[440], f_map[440], f_mod_rules[440], f_mod_save[440], f_mod_map[440];
+        snprintf(game_dir, sizeof game_dir, "%s/game", ov_root ? ov_root : tb);
+        snprintf(maps_dir, sizeof maps_dir, "%s/maps", game_dir);
+        snprintf(mod_dir, sizeof mod_dir, "%s/mod", ov_root ? ov_root : tb);
+        snprintf(mod_saves, sizeof mod_saves, "%s/saves", mod_dir);
+        snprintf(mod_maps, sizeof mod_maps, "%s/maps", mod_dir);
+        snprintf(game_saves, sizeof game_saves, "%s/saves", game_dir);
+        snprintf(f_rules, sizeof f_rules, "%s/rules.ini", game_dir);
+        snprintf(f_map, sizeof f_map, "%s/a.map", maps_dir);
+        snprintf(f_mod_rules, sizeof f_mod_rules, "%s/RULES.INI", mod_dir);
+        snprintf(f_mod_save, sizeof f_mod_save, "%s/one.sav", mod_saves);
+        snprintf(f_mod_map, sizeof f_mod_map, "%s/a.map", mod_maps);
+        mkdir(game_dir, 0700);
+        mkdir(maps_dir, 0700);
+        mkdir(mod_dir, 0700);
         /* Paths come back resolved (macOS's /tmp is /private/tmp), and a
-         * case-insensitive disk (APFS) finds a file by the spelling asked. */
+         * case-insensitive disk (APFS/NTFS) finds a file by the spelling asked. */
         char root[4096], want[4200];                      /* realpath's buffer is PATH_MAX (fortified glibc checks) */
-        if (!realpath("/tmp/hleov", root)) snprintf(root, sizeof root, "/tmp/hleov");
-        f = fopen("/tmp/hleov/game/rules.ini", "w"); fputs("base", f); fclose(f);
-        f = fopen("/tmp/hleov/game/maps/a.map", "w"); fputs("map", f); fclose(f);
-        f = fopen("/tmp/hleov/mod/RULES.INI", "w"); fputs("mod", f); fclose(f);
-        hle_set_drive('C', "/tmp/hleov/game");
-        hle_set_overlay("/tmp/hleov/game", "/tmp/hleov/mod");
+        if (!ov_root || !realpath(ov_root, root)) snprintf(root, sizeof root, "%s", ov_root ? ov_root : tb);
+        f = fopen(f_rules, "w"); if (f) { fputs("base", f); fclose(f); }
+        f = fopen(f_map, "w"); if (f) { fputs("map", f); fclose(f); }
+        f = fopen(f_mod_rules, "w"); if (f) { fputs("mod", f); fclose(f); }
+        hle_set_drive('C', game_dir);
+        hle_set_overlay(game_dir, mod_dir);
         ok("overlay: the mod's file is read", hle_host_path("C:\\rules.ini", p, sizeof p) && strcasestr(p, "/mod/RULES.INI"));
         ok("overlay: the game's where the mod has none", hle_host_path("C:\\maps\\a.map", p, sizeof p) && strstr(p, "/game/maps/a.map"));
         hle_host_path_for_write("C:\\saves\\one.sav", p, sizeof p, 0);
         snprintf(want, sizeof want, "%s/mod/saves/one.sav", root);
         ok("overlay: a new file goes to the mod, its directory made", !strcmp(p, want) &&
-           access("/tmp/hleov/mod/saves", F_OK) == 0);
+           access(mod_saves, F_OK) == 0);
         hle_host_path_for_write("C:\\maps\\a.map", p, sizeof p, 1);
         f = fopen(p, "r");
         ok("overlay: a kept file is copied into the mod first", f && fgets(q, sizeof q, f) && !strcmp(q, "map") &&
            strstr(p, "/mod/maps/a.map"));
         if (f) fclose(f);
-        ok("overlay: the game's files untouched", access("/tmp/hleov/game/saves", F_OK) != 0);
+        ok("overlay: the game's files untouched", access(game_saves, F_OK) != 0);
         snprintf(want, sizeof want, "%s/game", root);
         ok("overlay: a directory stays the game's (the cwd)", hle_host_path("C:\\", p, sizeof p) && !strcmp(p, want));
-        chdir("/tmp/hleov/game");
+        ok("overlay: chdir into game dir", chdir(game_dir) == 0);
         ok("overlay: a name relative to the game's folder", hle_host_path("rules.ini", p, sizeof p) && strcasestr(p, "/mod/RULES.INI"));
         hle_set_overlay(NULL, NULL);
         ok("overlay off: the game's file again", hle_host_path("C:\\rules.ini", p, sizeof p) && strstr(p, "/game/rules.ini"));
+        if (has_cwd) ok("overlay: restore cwd", chdir(orig_cwd) == 0);
+        hle_set_drive('C', NULL);
+        hle_set_drive('T', NULL);
+        remove(f_mod_save); remove(f_mod_map); remove(f_mod_rules);
+        remove(f_map); remove(f_rules);
+        rmdir(mod_saves); rmdir(mod_maps); rmdir(mod_dir);
+        rmdir(maps_dir); rmdir(game_dir);
+        if (ov_root) rmdir(ov_root);
+        remove(dat_host); remove(ini_host);
     }
 
     /* The guest's printf: arguments read from guest memory, and a spec of 19

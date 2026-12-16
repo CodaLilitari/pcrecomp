@@ -6,6 +6,10 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- CI workflow (`.github/workflows/ci.yml`) running `tools/audit_repo.py`, `tools/pef` selftests,
+  `tools/lift` unit tests, and `runtime/win32hle` selftests on Linux (32-bit flat, 64-bit based,
+  and 64-bit fixed `RECOMP_MEM_BASE`) and Windows (`x86_64` MinGW64), with an optional
+  `workflow_dispatch` macOS job.
 - win32hle: Galactic Battlegrounds (2001, Genie engine) boots headless on Linux to its main menu:
   9,736 functions lifted with the recovered Mac names, an 800x600x8 menu frame as proof. What it
   needed: a local DirectPlay session (`runtime/win32hle/dplayx.c`, IDirectPlay/IDirectPlay4A and
@@ -38,6 +42,16 @@ versions follow [SemVer](https://semver.org/).
   parameters keep their `int (__cdecl *)(...)` form.
 
 ### Fixed
+- `runtime/recomp32/recomp_types.h`: use `__declspec(selectany)` with explicit zero initializers for
+  `RECOMP_WEAK` and `RECOMP_SHARED_DATA` on all `_WIN32` builds (both MSVC and MinGW-w64) instead of
+  GNU `__attribute__((weak))`, which does not merge across PE/COFF object files and corrupted shared
+  hooks (`recomp_is_import`, `g_flag_*`, `g_st_i64`) in multi-file Windows MinGW lifts.
+- win32hle Windows portability (`gdidc.c`, `hle_path.c`, `win/posix.{h,c}`, `build_selftests.sh`,
+  and the file/path selftests): resolve system TrueType fonts directly from `%WINDIR%/Fonts` on
+  Windows instead of spawning `fc-match` via `popen`; handle Windows drive (`X:/`) and UNC
+  (`//server/share`) roots in `hle_path.c` overlay normalization and guest-path mapping; add
+  `setenv`, `mkdtemp`, and `strcasestr` to `win/posix.{h,c}`; make the selftests use portable temp
+  directories with zero warnings, and support native Windows MSYS2/MinGW64 in `build_selftests.sh`.
 - win32hle: GDI text on 8-bit surfaces. `TextOutA` drew only at 16 and 32 bits, and `DrawTextA` never drew,
   so a palettised game's menus came up without their text (Galactic Battlegrounds' main menu at
   800x600x8). An 8bpp surface's DC now takes its palette (its own, or the primary's for an offscreen
