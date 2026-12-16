@@ -40,7 +40,7 @@ typedef struct {
     uint8_t *data;              /* the samples, guest-visible */
     int *data_refs;             /* shared with duplicates */
     uint32_t bytes, flags;
-    int channels, bits, rate, block;
+    int channels, bits, rate, orig_rate, block;
     int playing, looping, primary;
     double pos;                 /* where the mixer has read to, in frames */
     double pos0;                /* ...and where its last mix began */
@@ -55,14 +55,103 @@ typedef struct {
 static struct { float pos[3], front[3], top[3], rolloff, distf; } g_lis = { { 0, 0, 0 }, { 0, 0, 1 }, { 0, 1, 0 }, 1, 1 };
 
 static pthread_mutex_t g_mix = PTHREAD_MUTEX_INITIALIZER;
-#define MAX_BUFS 256
+#define MAX_BUFS 1024
 static dsbuf *g_buf[MAX_BUFS];
 static SDL_AudioDeviceID g_dev;
 static int g_audio_ok = -1;
 static float g_master = 1.0f;
+static float g_wave_gain = 1.0f;
 static uint64_t g_mix_at;       /* when the last mix ran (SDL's counter) */
 static int g_mix_frames;        /* ...and how many output frames it made */
-void hle_dsound_set_master(float gain) { g_master = gain; }
+static hle_dsound_stats_t g_stats;
+static int g_audio_trace = -1;
+static FILE *g_dump_fp;
+static uint32_t g_dump_bytes;
+static int g_atexit_reg;
+
+static int audio_trace(void) {
+    if (g_audio_trace < 0) {
+        const char *e = getenv("HLE_AUDIOTRACE");
+        g_audio_trace = (e && *e && strcmp(e, "0") != 0) ? 1 : 0;
+    }
+    return g_audio_trace;
+}
+
+static void put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static void put_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+}
+
+static void audio_atexit(void) {
+    pthread_mutex_lock(&g_mix);
+    if (g_dump_fp) {
+        uint8_t sz[4];
+        if (fseek(g_dump_fp, 4, SEEK_SET) == 0) { put_le32(sz, 36u + g_dump_bytes); fwrite(sz, 1, 4, g_dump_fp); }
+        if (fseek(g_dump_fp, 40, SEEK_SET) == 0) { put_le32(sz, g_dump_bytes); fwrite(sz, 1, 4, g_dump_fp); }
+        fclose(g_dump_fp);
+        g_dump_fp = NULL;
+    }
+    hle_dsound_stats_t st = g_stats;
+    pthread_mutex_unlock(&g_mix);
+    if (audio_trace()) {
+        double buf_rms = st.buf_nonzero_frames ? sqrt(st.buf_energy / (2.0 * (double)st.buf_nonzero_frames)) : 0.0;
+        double stm_rms = st.stream_nonzero_frames ? sqrt(st.stream_energy / (2.0 * (double)st.stream_nonzero_frames)) : 0.0;
+        fprintf(stderr,
+                "[dsound] summary: mix_frames=%llu bufs_created=%u plays=%u "
+                "buf_nz=%llu buf_peak=%.4f buf_rms=%.4f "
+                "stream_nz=%llu stream_peak=%.4f stream_rms=%.4f\n",
+                (unsigned long long)st.mix_frames, st.buffers_created, st.plays,
+                (unsigned long long)st.buf_nonzero_frames, st.buf_peak, buf_rms,
+                (unsigned long long)st.stream_nonzero_frames, st.stream_peak, stm_rms);
+    }
+}
+
+static void audio_init_diag(void) {
+    if (g_atexit_reg) return;
+    g_atexit_reg = 1;
+    const char *dump = getenv("HLE_AUDIO_DUMP");
+    if (dump && *dump) {
+        FILE *fp = fopen(dump, "wb");
+        if (fp) {
+            uint8_t hdr[44];
+            memcpy(hdr, "RIFF", 4); put_le32(hdr + 4, 36);
+            memcpy(hdr + 8, "WAVEfmt ", 8); put_le32(hdr + 16, 16);
+            put_le16(hdr + 20, 1); put_le16(hdr + 22, 2);
+            put_le32(hdr + 24, OUT_RATE); put_le32(hdr + 28, OUT_RATE * 4);
+            put_le16(hdr + 32, 4); put_le16(hdr + 34, 16);
+            memcpy(hdr + 36, "data", 4); put_le32(hdr + 40, 0);
+            fwrite(hdr, 1, 44, fp);
+            g_dump_fp = fp;
+            g_dump_bytes = 0;
+        }
+    }
+    atexit(audio_atexit);
+}
+
+void hle_dsound_set_master(float gain) {
+    pthread_mutex_lock(&g_mix);
+    g_master = gain < 0.0f ? 0.0f : gain;
+    pthread_mutex_unlock(&g_mix);
+}
+void hle_dsound_set_wave_gain(float gain) {
+    pthread_mutex_lock(&g_mix);
+    g_wave_gain = gain < 0.0f ? 0.0f : gain > 1.0f ? 1.0f : gain;
+    pthread_mutex_unlock(&g_mix);
+}
+float hle_dsound_get_wave_gain(void) {
+    pthread_mutex_lock(&g_mix);
+    float g = g_wave_gain;
+    pthread_mutex_unlock(&g_mix);
+    return g;
+}
+void hle_dsound_get_stats(hle_dsound_stats_t *out, int reset) {
+    pthread_mutex_lock(&g_mix);
+    if (out) *out = g_stats;
+    if (reset) memset(&g_stats, 0, sizeof g_stats);
+    pthread_mutex_unlock(&g_mix);
+}
 static dsbuf *buf_of(uint32_t self);
 int hle_dsound_buffer_gains(uint32_t buffer, float *l, float *r) {
     pthread_mutex_lock(&g_mix);
@@ -73,7 +162,8 @@ int hle_dsound_buffer_gains(uint32_t buffer, float *l, float *r) {
 }
 
 static void gains(dsbuf *b) {
-    float v = b->volume <= -10000 ? 0.0f : powf(10.0f, (float)b->volume / 2000.0f);
+    int vol = b->volume > 0 ? 0 : b->volume;
+    float v = vol <= -10000 ? 0.0f : powf(10.0f, (float)vol / 2000.0f);
     float l = 1.0f, r = 1.0f;
     if (b->is3d && b->mode3d != 2) {
         /* inverse distance past the minimum, held at the maximum; panned
@@ -146,7 +236,18 @@ int hle_audio_stream_queued(int id) {                    /* frames not yet playe
     pthread_mutex_unlock(&g_mix);
     return n;
 }
-void hle_audio_stream_gain(int id, float gain) { if (id >= 0 && id < MAX_STREAMS) g_stream[id].gain = gain; }
+void hle_audio_stream_clear(int id) {
+    if (id < 0 || id >= MAX_STREAMS) return;
+    pthread_mutex_lock(&g_mix);
+    if (g_stream[id].used) g_stream[id].rd = g_stream[id].wr = 0, g_stream[id].pos = 0;
+    pthread_mutex_unlock(&g_mix);
+}
+void hle_audio_stream_gain(int id, float gain) {
+    if (id < 0 || id >= MAX_STREAMS) return;
+    pthread_mutex_lock(&g_mix);
+    g_stream[id].gain = gain < 0.0f ? 0.0f : gain;
+    pthread_mutex_unlock(&g_mix);
+}
 void hle_audio_stream_close(int id) {
     if (id < 0 || id >= MAX_STREAMS) return;
     pthread_mutex_lock(&g_mix);
@@ -158,15 +259,20 @@ void hle_audio_stream_close(int id) {
 static void mix(void *ud, Uint8 *stream, int len) {
     (void)ud;
     int frames = len / 4;
-    static float acc[2 * 8192];
+    static float acc_buf[2 * 8192];
+    static float acc_stm[2 * 8192];
     if (frames > 8192) frames = 8192;
-    memset(acc, 0, sizeof(float) * 2 * (size_t)frames);
+    memset(acc_buf, 0, sizeof(float) * 2 * (size_t)frames);
+    memset(acc_stm, 0, sizeof(float) * 2 * (size_t)frames);
     pthread_mutex_lock(&g_mix);
+    float wg = g_wave_gain;
     for (int i = 0; i < MAX_BUFS; i++) {
         dsbuf *b = g_buf[i];
-        if (!b || !b->playing || b->primary || !b->block) continue;
+        if (!b || !b->playing || b->primary || !b->block || !b->bytes) continue;
         uint32_t nframes = b->bytes / (uint32_t)b->block;
+        if (!nframes) continue;
         double step = (double)b->rate / OUT_RATE;
+        float gl = b->gl * wg, gr = b->gr * wg;
         b->pos0 = b->pos, b->mixed = 1;
         for (int f = 0; f < frames && b->playing; f++) {
             uint32_t at = (uint32_t)b->pos;
@@ -174,9 +280,16 @@ static void mix(void *ud, Uint8 *stream, int len) {
                 if (b->looping) { b->pos -= nframes; at = (uint32_t)b->pos; if (at >= nframes) b->pos = 0, at = 0; }
                 else { b->playing = 0; b->pos = 0; break; }
             }
+            float frac = (float)(b->pos - (double)at);
+            uint32_t at1 = at + 1 < nframes ? at + 1 : (b->looping ? 0 : at);
             float l = sample(b, at, 0), r = b->channels > 1 ? sample(b, at, 1) : l;
-            acc[2 * f] += l * b->gl;
-            acc[2 * f + 1] += r * b->gr;
+            if (frac > 1e-6f && at1 != at) {
+                float l1 = sample(b, at1, 0), r1 = b->channels > 1 ? sample(b, at1, 1) : l1;
+                l += (l1 - l) * frac;
+                r += (r1 - r) * frac;
+            }
+            acc_buf[2 * f] += l * gl;
+            acc_buf[2 * f + 1] += r * gr;
             b->pos += step;
         }
     }
@@ -184,20 +297,53 @@ static void mix(void *ud, Uint8 *stream, int len) {
     for (int i = 0; i < MAX_STREAMS; i++) {
         if (!g_stream[i].used) continue;
         double step = (double)g_stream[i].rate / OUT_RATE;
+        float sg = g_stream[i].gain;
         for (int f = 0; f < frames && g_stream[i].rd < g_stream[i].wr; f++) {
             uint32_t k = g_stream[i].rd % STREAM_FRAMES;
-            acc[2 * f] += g_stream[i].ring[2 * k] / 32768.0f * g_stream[i].gain;
-            acc[2 * f + 1] += g_stream[i].ring[2 * k + 1] / 32768.0f * g_stream[i].gain;
+            float l = g_stream[i].ring[2 * k] / 32768.0f;
+            float r = g_stream[i].ring[2 * k + 1] / 32768.0f;
+            if (g_stream[i].pos > 1e-6 && g_stream[i].rd + 1 < g_stream[i].wr) {
+                uint32_t k1 = (g_stream[i].rd + 1) % STREAM_FRAMES;
+                float frac = (float)g_stream[i].pos;
+                l += (g_stream[i].ring[2 * k1] / 32768.0f - l) * frac;
+                r += (g_stream[i].ring[2 * k1 + 1] / 32768.0f - r) * frac;
+            }
+            acc_stm[2 * f] += l * sg;
+            acc_stm[2 * f + 1] += r * sg;
             g_stream[i].pos += step;
             while (g_stream[i].pos >= 1.0 && g_stream[i].rd < g_stream[i].wr) g_stream[i].pos -= 1.0, g_stream[i].rd++;
         }
     }
-    pthread_mutex_unlock(&g_mix);
+    g_stats.mix_frames += (uint64_t)frames;
+    float master = g_master;
+    for (int f = 0; f < frames; f++) {
+        float bl = acc_buf[2 * f], br = acc_buf[2 * f + 1];
+        float sl = acc_stm[2 * f], sr = acc_stm[2 * f + 1];
+        float abl = fabsf(bl), abr = fabsf(br);
+        float bp = abl > abr ? abl : abr;
+        if (bp > 1e-6f) {
+            g_stats.buf_nonzero_frames++;
+            if (bp > g_stats.buf_peak) g_stats.buf_peak = bp;
+            g_stats.buf_energy += (double)bl * (double)bl + (double)br * (double)br;
+        }
+        float asl = fabsf(sl), asr = fabsf(sr);
+        float sp = asl > asr ? asl : asr;
+        if (sp > 1e-6f) {
+            g_stats.stream_nonzero_frames++;
+            if (sp > g_stats.stream_peak) g_stats.stream_peak = sp;
+            g_stats.stream_energy += (double)sl * (double)sl + (double)sr * (double)sr;
+        }
+    }
     int16_t *out = (int16_t *)stream;
     for (int k = 0; k < 2 * frames; k++) {
-        float v = acc[k] * g_master * 32767.0f;
+        float v = (acc_buf[k] + acc_stm[k]) * master * 32767.0f;
         out[k] = (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);
     }
+    if (g_dump_fp && frames > 0) {
+        uint32_t nb = (uint32_t)frames * 4u;
+        if (fwrite(out, 1, nb, g_dump_fp) == nb) g_dump_bytes += nb;
+    }
+    pthread_mutex_unlock(&g_mix);
 }
 
 #ifdef __EMSCRIPTEN__
@@ -274,6 +420,7 @@ static void *audio_feeder(void *arg) {
 static int audio_open(void) {
     if (g_audio_ok >= 0) return g_audio_ok;
     g_audio_ok = 0;
+    audio_init_diag();
     pthread_t t;
     if (pthread_create(&t, NULL, audio_feeder, NULL) != 0) { fprintf(stderr, "[dsound] no feeder thread: silent\n"); return 0; }
     pthread_detach(t);
@@ -285,6 +432,7 @@ static int audio_open(void) {
 static int audio_open(void) {
     if (g_audio_ok >= 0) return g_audio_ok;
     g_audio_ok = 0;
+    audio_init_diag();
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");      /* SIGINT and SIGTERM end the process, not WM_CLOSE */
     SDL_AudioSpec want, have;
     SDL_zero(want);
@@ -375,11 +523,13 @@ static void b_GetCurrentPosition(void) {                 /* (this, &play, &write
     if (!b) RET(DSERR_INVALIDPARAM, 3);
     pthread_mutex_lock(&g_mix);
     uint32_t play = cursor(b);
+    uint32_t bytes = b->bytes;
+    int playing = b->playing;
     uint32_t lead = b->block ? (uint32_t)(b->rate / 100) * (uint32_t)b->block : 0;   /* 10 ms ahead */
     pthread_mutex_unlock(&g_mix);
-    if (b->bytes) play %= b->bytes;
+    if (bytes) play %= bytes;
     if (A32(1)) MEM32(A32(1)) = play;
-    if (A32(2)) MEM32(A32(2)) = b->bytes ? (play + (b->playing ? lead : 0)) % b->bytes : 0;
+    if (A32(2)) MEM32(A32(2)) = bytes ? (play + (playing ? lead : 0)) % bytes : 0;
     RET(DS_OK, 3);
 }
 static void b_GetFormat(void) {                          /* (this, &wfx, size, &written) */
@@ -410,11 +560,12 @@ static void b_Lock(void) {                               /* (this, offset, bytes
     if (fl & 2u) off = 0, n = b->bytes;                  /* DSBLOCK_ENTIREBUFFER */
     else if (fl & 1u) {                                  /* DSBLOCK_FROMWRITECURSOR */
         pthread_mutex_lock(&g_mix);
-        off = b->block ? (cursor(b) + (uint32_t)(b->rate / 100) * (uint32_t)b->block) % b->bytes : 0;
+        uint32_t lead = (b->playing && b->block) ? (uint32_t)(b->rate / 100) * (uint32_t)b->block : 0;
+        off = b->bytes ? (cursor(b) + lead) % b->bytes : 0;
         pthread_mutex_unlock(&g_mix);
     }
-    if (off >= b->bytes || n > b->bytes) RET(DSERR_INVALIDPARAM, 8);
-    uint32_t n1 = off + n <= b->bytes ? n : b->bytes - off;
+    if (!b->bytes || off >= b->bytes || n > b->bytes) RET(DSERR_INVALIDPARAM, 8);
+    uint32_t n1 = n <= b->bytes - off ? n : b->bytes - off;
     if (A32(3)) MEM32(A32(3)) = hle_va(b->data + off);
     if (A32(4)) MEM32(A32(4)) = n1;
     if (A32(5)) MEM32(A32(5)) = n1 < n ? hle_va(b->data) : 0;
@@ -428,6 +579,10 @@ static void b_Play(void) {                               /* (this, reserved, pri
     pthread_mutex_lock(&g_mix);
     if (!b->playing) b->mixed = 0;
     b->playing = 1, b->looping = (A32(3) & DSBPLAY_LOOPING) != 0;
+    if (!b->primary) g_stats.plays++;
+    if (audio_trace() && !b->primary)
+        fprintf(stderr, "[dsound] Play slot=%u bytes=%u %dHz/%db/%dch vol=%d pan=%d loop=%d\n",
+                SLOT(A32(0)), b->bytes, b->rate, b->bits, b->channels, b->volume, b->pan, b->looping);
     pthread_mutex_unlock(&g_mix);
     RET(DS_OK, 4);
 }
@@ -442,7 +597,15 @@ static void b_SetCurrentPosition(void) {
 static void b_SetFormat(void) {                          /* the primary's: the mix is at the device rate anyway */
     dsbuf *b = buf_of(A32(0));
     uint32_t w = A32(1);
-    if (b && w) b->channels = MEM16(w + 2), b->rate = (int)MEM32(w + 4), b->bits = MEM16(w + 14), b->block = MEM16(w + 12);
+    if (b && w) {
+        int ch = MEM16(w + 2), rate = (int)MEM32(w + 4), bits = MEM16(w + 14), blk = MEM16(w + 12);
+        if (ch >= 1 && ch <= 2 && (bits == 8 || bits == 16) && rate > 0) {
+            pthread_mutex_lock(&g_mix);
+            b->channels = ch, b->rate = rate, b->orig_rate = rate, b->bits = bits;
+            b->block = blk ? blk : ch * (bits / 8);
+            pthread_mutex_unlock(&g_mix);
+        }
+    }
     RET(DS_OK, 2);
 }
 static void b_SetVolume(void) {
@@ -466,8 +629,10 @@ static void b_SetPan(void) {
 static void b_SetFrequency(void) {
     dsbuf *b = buf_of(A32(0));
     if (!b) RET(DSERR_INVALIDPARAM, 2);
+    uint32_t f = A32(1);
     pthread_mutex_lock(&g_mix);
-    if (A32(1)) b->rate = (int)A32(1);
+    if (f == 0) b->rate = b->orig_rate;                  /* DSBFREQUENCY_ORIGINAL */
+    else if (f >= 100 && f <= 200000) b->rate = (int)f;
     pthread_mutex_unlock(&g_mix);
     RET(DS_OK, 2);
 }
@@ -661,24 +826,37 @@ static void d_CreateSoundBuffer(void) {                  /* (this, &DSBUFFERDESC
     uint32_t flags = MEM32(d + 4), bytes = MEM32(d + 8), wfx = MEM32(d + 16);
     dsbuf *b = (dsbuf *)calloc(1, sizeof *b);
     b->flags = flags, b->primary = (flags & DSBCAPS_PRIMARYBUFFER) != 0;
-    b->channels = 2, b->bits = 16, b->rate = 22050, b->block = 4;
+    b->channels = 2, b->bits = 16, b->rate = 22050, b->orig_rate = 22050, b->block = 4;
     if (wfx) {
         b->channels = MEM16(wfx + 2), b->rate = (int)MEM32(wfx + 4), b->block = MEM16(wfx + 12), b->bits = MEM16(wfx + 14);
-        if (MEM16(wfx) != 1 || (b->bits != 8 && b->bits != 16) || b->channels < 1 || b->channels > 2) {
-            fprintf(stderr, "[dsound] buffer format tag %u, %d bits, %d channels: not PCM this mixer plays\n", MEM16(wfx), b->bits, b->channels);
+        if (MEM16(wfx) != 1 || (b->bits != 8 && b->bits != 16) || b->channels < 1 || b->channels > 2 || b->rate <= 0) {
+            fprintf(stderr, "[dsound] buffer format tag %u, %d bits, %d channels, %d Hz: not PCM this mixer plays\n",
+                    MEM16(wfx), b->bits, b->channels, b->rate);
             free(b);
             RET(DSERR_INVALIDPARAM, 4);
         }
+        if (b->block <= 0) b->block = b->channels * (b->bits / 8);
+        b->orig_rate = b->rate;
     }
     if (b->primary) bytes = 4096 * 4;
+    else if (bytes == 0) { free(b); RET(DSERR_INVALIDPARAM, 4); }
     b->bytes = bytes;
     b->data = (uint8_t *)hle_alloc(bytes ? bytes : 4);
+    if (!b->data) { free(b); RET(DSERR_INVALIDPARAM, 4); }
     if (b->bits == 8) memset(b->data, 128, bytes);
     b->data_refs = (int *)malloc(sizeof(int));
     *b->data_refs = 1;
     gains(b);
     uint32_t o = new_buffer(b);
     if (!o) { hle_free(b->data); free(b->data_refs); free(b); RET(DSERR_INVALIDPARAM, 4); }
+    if (!b->primary) {
+        pthread_mutex_lock(&g_mix);
+        g_stats.buffers_created++;
+        pthread_mutex_unlock(&g_mix);
+        if (audio_trace())
+            fprintf(stderr, "[dsound] CreateSoundBuffer slot=%u bytes=%u %dHz/%db/%dch flags=0x%X\n",
+                    SLOT(o), bytes, b->rate, b->bits, b->channels, flags);
+    }
     MEM32(out) = o;
     RET(DS_OK, 4);
 }
@@ -703,8 +881,18 @@ static void d_DuplicateSoundBuffer(void) {               /* (this, original, &ou
     *b = *src;
     (*b->data_refs)++;
     pthread_mutex_unlock(&g_mix);
-    b->playing = 0, b->pos = 0;
+    b->playing = 0, b->looping = 0, b->pos = 0, b->mixed = 0;
     uint32_t o = new_buffer(b);
+    if (!o) {
+        pthread_mutex_lock(&g_mix);
+        --*b->data_refs;
+        pthread_mutex_unlock(&g_mix);
+        free(b);
+    } else {
+        pthread_mutex_lock(&g_mix);
+        g_stats.buffers_created++;
+        pthread_mutex_unlock(&g_mix);
+    }
     MEM32(A32(2)) = o;
     RET(o ? DS_OK : DSERR_INVALIDPARAM, 3);
 }
