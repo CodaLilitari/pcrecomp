@@ -44,6 +44,16 @@ versions follow [SemVer](https://semver.org/).
   parameters keep their `int (__cdecl *)(...)` form.
 
 ### Fixed
+- tools/lift (`drive32.py`, `generate.py`, `lift32.py`) and `recomp_types.h`: general shared-epilogue
+  unwinding across nested lifted frames. `stack_profile()` and `shared_epilogue_plan()` detect
+  shared epilogues (bodies whose `ret` pops an ancestor's frame or follows a non-local `esp`
+  restore) and ancestor frame owners (bodies that push a frame and exit without their own `ret`,
+  or callers of helpers that jump into a shared epilogue). Frame owners install a lightweight
+  `RECOMP_EH_RET_FRAME()` landing pad (using `RECOMP_ITAIL_CALL` so Clang `musttail` cannot
+  destroy `_ehf` or skip `RECOMP_EH_LEAVE()`), and shared epilogues check `RECOMP_EH_RET_CHECK`
+  against `recomp_eh_owner(ret_esp - 1)` before returning so non-local exits (such as PKWARE
+  `explode`'s internal helpers jumping to its epilogue) unwind cleanly to the ancestor's caller
+  without per-game glue patches. Unit test: `tools/lift/test_shared_epilogue.py`.
 - win32hle: GDI text on 8-bit surfaces. `TextOutA` drew only at 16 and 32 bits, and `DrawTextA` never drew,
   so a palettised game's menus came up without their text (Galactic Battlegrounds' main menu at
   800x600x8). An 8bpp surface's DC now takes its palette (its own, or the primary's for an offscreen

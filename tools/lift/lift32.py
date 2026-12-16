@@ -334,6 +334,7 @@ class Lifter:
         self._labels = None        # block starts of the function being lifted
         self._seg_fn = False       # LIFT32_W9X: this function reloads ds/es
         self._ss_fn = False        # LIFT32_W9X: this function reloads ss
+        self._unwind_ret = False   # generate.py: shared epilogue checking ancestor landing pads
         self._jump_targets = None  # arms its switch tables dispatch to
         self._flag_state = None  # (setter_mnemonic, operands_str)
         self._flag_seq = 0       # bumped whenever the flags are written
@@ -1725,9 +1726,17 @@ class Lifter:
                              f" /* push; ret: a jump */ {comment}")
             elif ops and ops[0].type == X86_OP_IMM:
                 n = ops[0].imm
-                lines.append(f"RECOMP_FLAGS_OUT(); esp += {4 + n}; return; {comment}")
+                if self._unwind_ret:
+                    lines.append(f"{{ uint32_t _re = esp; RECOMP_FLAGS_OUT(); esp += {4 + n}; "
+                                 f"RECOMP_EH_RET_CHECK(_re); return; }} {comment}")
+                else:
+                    lines.append(f"RECOMP_FLAGS_OUT(); esp += {4 + n}; return; {comment}")
             else:
-                lines.append(f"RECOMP_FLAGS_OUT(); esp += 4; return; {comment}")
+                if self._unwind_ret:
+                    lines.append(f"{{ uint32_t _re = esp; RECOMP_FLAGS_OUT(); esp += 4; "
+                                 f"RECOMP_EH_RET_CHECK(_re); return; }} {comment}")
+                else:
+                    lines.append(f"RECOMP_FLAGS_OUT(); esp += 4; return; {comment}")
 
         elif m == 'retf':
             if self.dos:
