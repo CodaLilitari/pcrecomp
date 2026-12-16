@@ -22,6 +22,7 @@
  *   - enhanced rendering draws the batch again at the size a host asks
  *     for, the CPU's drawing over it, the game's surface untouched.
  */
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -120,6 +121,55 @@ static void on_done(uint32_t device) {                   /* the batch's picture,
     g_done++, g_done_dev = device;
     if (hle_d3d_target_pixels(device, &pi) && pi.bpp == 16)
         g_done_px = ((const uint16_t *)(pi.px + (size_t)3 * (size_t)pi.pitch))[3];
+}
+static int g_comp_calls, g_comp_w, g_comp_h, g_comp_xoff, g_comp_midw;
+static int g_comp_has_mask, g_comp_mw, g_comp_mh;
+static int g_comp_m_l400, g_comp_m_r400, g_comp_m_3d;
+static void on_composite(uint32_t *px, int w, int h, int x_off, int mid_w,
+                         const uint8_t *cpu2d_mask, int mask_w, int mask_h) {
+    g_comp_calls++;
+    g_comp_w = w, g_comp_h = h, g_comp_xoff = x_off, g_comp_midw = mid_w;
+    g_comp_has_mask = cpu2d_mask != NULL;
+    g_comp_mw = mask_w, g_comp_mh = mask_h;
+    g_comp_m_l400 = g_comp_m_r400 = g_comp_m_3d = -1;
+    if (cpu2d_mask && mask_w == 640 && mask_h == 480) {
+        g_comp_m_l400 = cpu2d_mask[400 * mask_w + 0];
+        g_comp_m_r400 = cpu2d_mask[400 * mask_w + 639];
+        g_comp_m_3d = cpu2d_mask[60 * mask_w + 20];
+        /* Paint plain side panels only on rows where the CPU drew edge pixels. */
+        if (x_off > 0) {
+            for (int y = 0; y < h; y++) {
+                int gy = y * mask_h / h;
+                if (cpu2d_mask[gy * mask_w + 0])
+                    for (int x = 0; x < x_off; x++) px[(size_t)y * (size_t)w + (size_t)x] = 0xFF203040u;
+                if (cpu2d_mask[gy * mask_w + (mask_w - 1)])
+                    for (int x = x_off + mid_w; x < w; x++) px[(size_t)y * (size_t)w + (size_t)x] = 0xFF203040u;
+            }
+        }
+    }
+}
+static void lock_write16(uint32_t surf, int x, int y, uint16_t v) {
+    uint32_t *sd = (uint32_t *)hle_alloc(108);
+    memset(sd, 0, 108);
+    sd[0] = 108;
+    uint32_t lk[5] = { surf, 0, A(sd), 1, 0 }, ul[2] = { surf, 0 };
+    ok("Lock", call("IDirectDrawSurface::Lock", 5, lk) == 0 && sd[9]);
+    ((uint16_t *)hle_ptr(sd[9] + (uint32_t)y * sd[4]))[x] = v;
+    call("IDirectDrawSurface::Unlock", 2, ul);
+    hle_free(sd);
+}
+static void lock_fill16(uint32_t surf, uint16_t v) {
+    uint32_t *sd = (uint32_t *)hle_alloc(108);
+    memset(sd, 0, 108);
+    sd[0] = 108;
+    uint32_t lk[5] = { surf, 0, A(sd), 1, 0 }, ul[2] = { surf, 0 };
+    ok("Lock", call("IDirectDrawSurface::Lock", 5, lk) == 0 && sd[9]);
+    for (uint32_t y = 0; y < sd[2]; y++) {
+        uint16_t *row = (uint16_t *)hle_ptr(sd[9] + y * sd[4]);
+        for (uint32_t x = 0; x < sd[3]; x++) row[x] = v;
+    }
+    call("IDirectDrawSurface::Unlock", 2, ul);
+    hle_free(sd);
 }
 static uint8_t *g_w, *g_base;                            /* writing into the locked buffer */
 static void ins(uint8_t op, uint8_t size, uint16_t count) { g_w[0] = op, g_w[1] = size, g_w[2] = (uint8_t)count, g_w[3] = (uint8_t)(count >> 8); g_w += 4; }
@@ -339,6 +389,208 @@ int main(void) {
     ok("the execute buffer goes", vcall(EB_RELEASE, 1, rl) == 0);
     uint32_t rd[1] = { g_dev };
     vcall(DV_RELEASE, 1, rd);
+
+    /* Hor+ widescreen enhanced rendering on a 640x480 flipping chain:
+     * triangles extending past 0..640 clip cleanly on the 640x480 surface and
+     * draw into the wings on 1280x720 (scale 1.5, x_off 160, mid_w 960), CPU
+     * 2D stays centred in [160, 1120), blended batches read back centred CPU
+     * 2D, the composite hook gets exact geometry + persistent cpu2d_mask,
+     * pure-2D flips pillarbox cleanly, and wide-off 4:3 stays unchanged. */
+    {
+        uint32_t sm[4] = { g_dd, 640, 480, 16 };
+        ok("SetDisplayMode 640x480x16", call("IDirectDraw::SetDisplayMode", 4, sm) == 0);
+        uint32_t *u = (uint32_t *)hle_alloc(108);
+        memset(u, 0, 108);
+        u[0] = 108, u[1] = 0x1 | 0x20;                   /* DDSD_CAPS | DDSD_BACKBUFFERCOUNT */
+        u[5] = 1;
+        u[26] = 0x200 | 0x10 | 0x8;                      /* PRIMARYSURFACE | FLIP | COMPLEX */
+        uint32_t po = out4(), cs[4] = { g_dd, A(u), po, 0 };
+        ok("CreateSurface primary chain", call("IDirectDraw::CreateSurface", 4, cs) == 0 && MEM32(po));
+        uint32_t pri = MEM32(po);
+        uint32_t *caps_bb = (uint32_t *)hle_alloc(4);
+        *caps_bb = 0x4;                                  /* DDSCAPS_BACKBUFFER */
+        uint32_t bo = out4(), ga[3] = { pri, A(caps_bb), bo };
+        ok("GetAttachedSurface back", call("IDirectDrawSurface::GetAttachedSurface", 3, ga) == 0 && MEM32(bo));
+        uint32_t bb = MEM32(bo);
+
+        g_dev = qi(bb, "IDirectDrawSurface::QueryInterface", IID_HAL);
+        ok("wide device on back buffer", g_dev != 0);
+        uint32_t cv2[3] = { d3, out4(), 0 };
+        ok("wide CreateViewport", vcall(D3_CREATEVIEWPORT, 3, cv2) == 0 && MEM32(cv2[1]));
+        g_vp = MEM32(cv2[1]);
+        uint32_t av2[2] = { g_dev, g_vp };
+        ok("wide AddViewport", vcall(DV_ADDVIEWPORT, 2, av2) == 0);
+        uint32_t *vd2 = (uint32_t *)hle_alloc(44);
+        memset(vd2, 0, 44);
+        vd2[0] = 44, vd2[3] = 640, vd2[4] = 480;
+        memcpy(&vd2[10], &one, 4);
+        uint32_t sv2[2] = { g_vp, A(vd2) };
+        ok("wide SetViewport 640x480", vcall(VP_SETVIEWPORT, 2, sv2) == 0);
+        uint32_t ce2[4] = { g_dev, A(ebd), out4(), 0 };
+        ok("wide CreateExecuteBuffer", vcall(DV_CREATEEB, 4, ce2) == 0 && MEM32(ce2[2]));
+        g_eb = MEM32(ce2[2]);
+
+        hle_d3d_render_size(1280, 720);
+        hle_d3d_render_wide(1);
+        hle_d3d_composite_hook(on_composite);
+        g_comp_calls = 0;
+
+        /* Frame 1: left wing (-80..+40 red), right wing (600..720 blue),
+         * plus extreme-coordinate and NaN triangles (must clip without UB). */
+        fill(pri, 0);
+        fill(bb, 0);
+        begin();
+        tlv(-80, 40, 0xFFFF0000u, 0, 0), tlv(40, 40, 0xFFFF0000u, 0, 0),
+        tlv(-80, 120, 0xFFFF0000u, 0, 0), tlv(40, 120, 0xFFFF0000u, 0, 0);
+        tlv(600, 40, 0xFF0000FFu, 0, 0), tlv(720, 40, 0xFF0000FFu, 0, 0),
+        tlv(600, 120, 0xFF0000FFu, 0, 0), tlv(720, 120, 0xFF0000FFu, 0, 0);
+        tlv(-1e10f, 10, 0xFFFFFFFFu, 0, 0), tlv(-1e9f, 10, 0xFFFFFFFFu, 0, 0), tlv(-1e10f, 30, 0xFFFFFFFFu, 0, 0);
+        tlv(NAN, 10, 0xFFFFFFFFu, 0, 0), tlv(10, 10, 0xFFFFFFFFu, 0, 0), tlv(10, 30, 0xFFFFFFFFu, 0, 0);
+        ins(9, 16, 1), w32(2), w16(0), w16(0), w32(14), w32(0);
+        ins(8, 8, 4), state(9, 1), state(22, 1), state(1, 0), state(27, 0);
+        ins(3, 8, 6),
+            w16(0), w16(1), w16(2), w16(0), w16(1), w16(3), w16(2), w16(0),
+            w16(4), w16(5), w16(6), w16(0), w16(5), w16(7), w16(6), w16(0),
+            w16(8), w16(9), w16(10), w16(0), w16(11), w16(12), w16(13), w16(0);
+        ins(11, 0, 0);
+        run(14);
+        ok("wide game back buffer keeps clipped middle", at(bb, 20, 60) == 0xF800 && at(bb, 620, 60) == 0x001F);
+
+        /* CPU 2D writes: cockpit edge markers at (0, 400) and (639, 400), plus
+         * a blue background pixel at (10, 200) read back by a blended batch. */
+        lock_write16(bb, 0, 400, 0x07E0);
+        lock_write16(bb, 639, 400, 0x07E0);
+        lock_write16(bb, 10, 200, 0x001F);
+
+        /* Blended batch (50% green over blue CPU 2D pixel at (10, 200)) */
+        begin();
+        tlv(8, 198, 0x8000FF00u, 0, 0), tlv(14, 198, 0x8000FF00u, 0, 0),
+        tlv(8, 204, 0x8000FF00u, 0, 0), tlv(14, 204, 0x8000FF00u, 0, 0);
+        ins(9, 16, 1), w32(2), w16(0), w16(0), w32(4), w32(0);
+        ins(8, 8, 6), state(9, 1), state(22, 1), state(1, 0), state(27, 1), state(19, 5), state(20, 6);
+        ins(3, 8, 2), w16(0), w16(1), w16(2), w16(0), w16(1), w16(3), w16(2), w16(0);
+        ins(11, 0, 0);
+        run(4);
+
+        uint32_t fl[3] = { pri, 0, 0 };
+        unsigned seq = 0;
+        ok("Flip frame 1", call("IDirectDrawSurface::Flip", 3, fl) == 0);
+        ok("Hor+ 1280x720 enhanced frame", hle_d3d_enhanced_frame(&epx, &ew, &eh, &seq) && ew == 1280 && eh == 720 && seq == 1);
+        ok("Hor+ left wing 3D red at x=50", epx[90 * 1280 + 50] == 0xFFFF0000u);
+        ok("Hor+ left middle 3D red at x=190", epx[90 * 1280 + 190] == 0xFFFF0000u);
+        ok("Hor+ right middle 3D blue at x=1090", epx[90 * 1280 + 1090] == 0xFF0000FFu);
+        ok("Hor+ right wing 3D blue at x=1230", epx[90 * 1280 + 1230] == 0xFF0000FFu);
+        ok("Hor+ CPU 2D (0,400) centred at x=160", epx[600 * 1280 + 160] == 0xFF00FF00u);
+        ok("Hor+ CPU 2D (639,400) centred at x=1119", epx[600 * 1280 + 1119] == 0xFF00FF00u);
+        ok("Hor+ blended batch read back centred CPU 2D at (175,300)",
+           ((epx[300 * 1280 + 175] >> 8) & 0xFFu) > 0x40u && (epx[300 * 1280 + 175] & 0xFFu) > 0x40u);
+        ok("composite hook exact 1280x720 geometry",
+           g_comp_calls == 1 && g_comp_w == 1280 && g_comp_h == 720 && g_comp_xoff == 160 && g_comp_midw == 960);
+        ok("composite hook mask flags 2D edges and 3D clear",
+           g_comp_has_mask && g_comp_mw == 640 && g_comp_mh == 480 && g_comp_m_l400 == 1 && g_comp_m_r400 == 1 && g_comp_m_3d == 0);
+        ok("composite hook painted plain side panels on cockpit row",
+           epx[600 * 1280 + 50] == 0xFF203040u && epx[600 * 1280 + 1230] == 0xFF203040u);
+
+        /* Frame 2 & Frame 3: static cockpit edges stay masked on frame 3 even
+         * after double-buffer wrap where back already holds frame 1's pixels. */
+        for (int f = 2; f <= 3; f++) {
+            begin();
+            tlv(-80, 40, 0xFFFF0000u, 0, 0), tlv(40, 40, 0xFFFF0000u, 0, 0),
+            tlv(-80, 120, 0xFFFF0000u, 0, 0), tlv(40, 120, 0xFFFF0000u, 0, 0);
+            ins(9, 16, 1), w32(2), w16(0), w16(0), w32(4), w32(0);
+            ins(8, 8, 4), state(9, 1), state(22, 1), state(1, 0), state(27, 0);
+            ins(3, 8, 2), w16(0), w16(1), w16(2), w16(0), w16(1), w16(3), w16(2), w16(0);
+            ins(11, 0, 0);
+            run(4);
+            lock_write16(bb, 0, 400, 0x07E0);
+            lock_write16(bb, 639, 400, 0x07E0);
+            ok("Flip frame 2/3", call("IDirectDrawSurface::Flip", 3, fl) == 0);
+        }
+        ok("static cockpit mask persists on frame 3",
+           g_comp_calls == 3 && g_comp_has_mask && g_comp_m_l400 == 1 && g_comp_m_r400 == 1);
+        ok("side panels still painted on frame 3",
+           hle_d3d_enhanced_frame(&epx, &ew, &eh, &seq) && seq == 3 &&
+           epx[600 * 1280 + 50] == 0xFF203040u && epx[600 * 1280 + 1230] == 0xFF203040u);
+
+        /* Frame 4: cockpit OFF (full-height 3D covers row 400) -> mask clears,
+         * no stray side panels painted. */
+        begin();
+        tlv(-110, 0, 0xFFFF0000u, 0, 0), tlv(750, 0, 0xFFFF0000u, 0, 0),
+        tlv(-110, 480, 0xFFFF0000u, 0, 0), tlv(750, 480, 0xFFFF0000u, 0, 0);
+        ins(9, 16, 1), w32(2), w16(0), w16(0), w32(4), w32(0);
+        ins(8, 8, 4), state(9, 1), state(22, 1), state(1, 0), state(27, 0);
+        ins(3, 8, 2), w16(0), w16(1), w16(2), w16(0), w16(1), w16(3), w16(2), w16(0);
+        ins(11, 0, 0);
+        run(4);
+        ok("Flip frame 4 (cockpit off)", call("IDirectDrawSurface::Flip", 3, fl) == 0);
+        ok("cockpit-off clears cpu2d_mask", g_comp_has_mask && g_comp_m_l400 == 0 && g_comp_m_r400 == 0);
+        ok("cockpit-off leaves full Hor+ 3D wings",
+           hle_d3d_enhanced_frame(&epx, &ew, &eh, NULL) &&
+           epx[600 * 1280 + 50] == 0xFFFF0000u && epx[600 * 1280 + 1230] == 0xFFFF0000u);
+
+        /* Frame 5: pure-2D Flip (no D3D batches) -> black pillars + centred 4:3
+         * 2D picture + NULL cpu2d_mask. */
+        lock_fill16(bb, 0x07FF);                         /* cyan 2D menu */
+        ok("Flip frame 5 (pure 2D)", call("IDirectDrawSurface::Flip", 3, fl) == 0);
+        ok("pure-2D flip passes NULL mask", !g_comp_has_mask && g_comp_mw == 0 && g_comp_mh == 0);
+        ok("pure-2D flip centres 4:3 with black pillars",
+           hle_d3d_enhanced_frame(&epx, &ew, &eh, NULL) &&
+           epx[360 * 1280 + 50] == 0xFF000000u && epx[360 * 1280 + 159] == 0xFF000000u &&
+           epx[360 * 1280 + 160] == 0xFF00FFFFu && epx[360 * 1280 + 1119] == 0xFF00FFFFu &&
+           epx[360 * 1280 + 1120] == 0xFF000000u && epx[360 * 1280 + 1230] == 0xFF000000u);
+
+        /* Additional Hor+ aspect ratios: 16:10 (1280x800) and 21:9 (1680x720) */
+        hle_d3d_render_size(1280, 800);
+        begin();
+        tlv(0, 0, 0xFFFF0000u, 0, 0), tlv(640, 0, 0xFFFF0000u, 0, 0), tlv(0, 480, 0xFFFF0000u, 0, 0);
+        ins(9, 16, 1), w32(2), w16(0), w16(0), w32(3), w32(0);
+        ins(8, 8, 3), state(9, 1), state(22, 1), state(1, 0);
+        ins(3, 8, 1), w16(0), w16(1), w16(2), w16(0);
+        ins(11, 0, 0);
+        run(3);
+        ok("Flip 1280x800", call("IDirectDrawSurface::Flip", 3, fl) == 0);
+        ok("16:10 geometry (x_off=106, mid_w=1067)",
+           g_comp_w == 1280 && g_comp_h == 800 && g_comp_xoff == 106 && g_comp_midw == 1067);
+
+        hle_d3d_render_size(1680, 720);
+        begin();
+        tlv(0, 0, 0xFFFF0000u, 0, 0), tlv(640, 0, 0xFFFF0000u, 0, 0), tlv(0, 480, 0xFFFF0000u, 0, 0);
+        ins(9, 16, 1), w32(2), w16(0), w16(0), w32(3), w32(0);
+        ins(8, 8, 3), state(9, 1), state(22, 1), state(1, 0);
+        ins(3, 8, 1), w16(0), w16(1), w16(2), w16(0);
+        ins(11, 0, 0);
+        run(3);
+        ok("Flip 1680x720", call("IDirectDrawSurface::Flip", 3, fl) == 0);
+        ok("21:9 geometry (x_off=360, mid_w=960)",
+           g_comp_w == 1680 && g_comp_h == 720 && g_comp_xoff == 360 && g_comp_midw == 960);
+
+        /* Widescreen OFF at 4:3 1280x960 remains 100% unchanged */
+        hle_d3d_render_wide(0);
+        hle_d3d_render_size(1280, 960);
+        fill(bb, 0);
+        begin();
+        tlv(0, 0, 0xFFFF0000u, 0, 0), tlv(320, 0, 0xFFFF0000u, 0, 0), tlv(0, 240, 0xFFFF0000u, 0, 0);
+        ins(9, 16, 1), w32(2), w16(0), w16(0), w32(3), w32(0);
+        ins(8, 8, 3), state(9, 1), state(22, 1), state(1, 0);
+        ins(3, 8, 1), w16(0), w16(1), w16(2), w16(0);
+        ins(11, 0, 0);
+        run(3);
+        lock_write16(bb, 0, 400, 0x07E0);
+        lock_write16(bb, 639, 400, 0x07E0);
+        ok("Flip 4:3 wide-off", call("IDirectDrawSurface::Flip", 3, fl) == 0);
+        ok("wide-off 1280x960 keeps full-width scaling",
+           hle_d3d_enhanced_frame(&epx, &ew, &eh, NULL) && ew == 1280 && eh == 960 &&
+           g_comp_xoff == 0 && g_comp_midw == 1280 &&
+           epx[800 * 1280 + 0] == 0xFF00FF00u && epx[800 * 1280 + 1279] == 0xFF00FF00u);
+
+        hle_d3d_composite_hook(NULL);
+        hle_d3d_render_size(0, 0);
+        ok("enhanced_frame returns 0 when off", !hle_d3d_enhanced_frame(&epx, &ew, &eh, NULL));
+
+        uint32_t rl2[1] = { g_eb }, rd2[1] = { g_dev };
+        ok("wide execute buffer goes", vcall(EB_RELEASE, 1, rl2) == 0);
+        vcall(DV_RELEASE, 1, rd2);
+    }
 
     if (!fails) printf("ok\n");
     return fails != 0;

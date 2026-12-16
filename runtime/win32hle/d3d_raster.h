@@ -22,6 +22,7 @@ typedef struct { int sh[4], bits[4]; uint32_t mask[4]; } rfmt_t;
 
 typedef struct {
     surf_t *target, *zbuf, *tex;
+    uint8_t *d3d_mask;                   /* optional target->w * target->h: cleared to 0 where D3D writes */
     rfmt_t tfmt;                         /* the target's format (d3d_raster_prepare) */
     int clip_l, clip_t, clip_r, clip_b;  /* the viewport, clipped to the target */
     int zenable, zwrite, zfunc;

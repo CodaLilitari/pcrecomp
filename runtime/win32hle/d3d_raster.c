@@ -76,7 +76,7 @@ static inline uint32_t fmt_pack(const rfmt_t *f, const float c[4]) {
     uint32_t v = 0;
     for (int i = 0; i < 4; i++) {
         if (!f->bits[i]) continue;
-        float x = c[i] < 0 ? 0 : c[i] > 1 ? 1 : c[i];
+        float x = c[i] > 0 ? (c[i] < 1 ? c[i] : 1) : 0;
         v |= (uint32_t)(x * (float)((1u << f->bits[i]) - 1) + 0.5f) << f->sh[i];
     }
     return v;
@@ -244,7 +244,7 @@ static void shade(const rstate_t *st, int x, int y, float z, const float att[12]
     uint16_t *zp = NULL;
     if (st->zbuf && st->zenable) {
         zp = (uint16_t *)(st->zbuf->px + (size_t)y * (size_t)st->zbuf->pitch) + x;
-        float zv = z < 0 ? 0 : z > 1 ? 1 : z;
+        float zv = z > 0 ? (z < 1 ? z : 1) : 0;
         uint16_t zi = (uint16_t)(zv * 65535.f);
         if (!cmp(st->zfunc, (float)zi, (float)*zp)) return;
         if (!st->zwrite) zp = NULL;
@@ -289,6 +289,7 @@ static void shade(const rstate_t *st, int x, int y, float z, const float att[12]
         for (int i = 0; i < 4; i++) { col[i] = col[i] * sf[i] + d[i] * df[i]; if (col[i] > 1) col[i] = 1; }
     }
     put_raw(t, x, y, fmt_pack(&st->tfmt, col));
+    if (st->d3d_mask) st->d3d_mask[(size_t)y * (size_t)t->w + (size_t)x] = 0;
     if (zp) *zp = (uint16_t)z;
 }
 
@@ -297,6 +298,8 @@ static inline float edge(float ax, float ay, float bx, float by, float px, float
 }
 
 void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b, const rvert_t *c) {
+    if (!isfinite(a->x) || !isfinite(a->y) || !isfinite(b->x) || !isfinite(b->y) ||
+        !isfinite(c->x) || !isfinite(c->y)) return;
     float area = edge(a->x, a->y, b->x, b->y, c->x, c->y);
     if (area == 0 || !isfinite(area)) return;
     /* Screen y runs down: a clockwise triangle has a positive area here. */
@@ -305,13 +308,14 @@ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
     if (area < 0) { const rvert_t *t = b; b = c; c = t; area = -area; }
     float minx = fminf(a->x, fminf(b->x, c->x)), maxx = fmaxf(a->x, fmaxf(b->x, c->x));
     float miny = fminf(a->y, fminf(b->y, c->y)), maxy = fmaxf(a->y, fmaxf(b->y, c->y));
-    int x0 = (int)ceilf(minx - 0.5f), x1 = (int)ceilf(maxx - 0.5f);
-    int y0 = (int)ceilf(miny - 0.5f), y1 = (int)ceilf(maxy - 0.5f);
-    if (x0 < st->clip_l) x0 = st->clip_l;
-    if (y0 < st->clip_t) y0 = st->clip_t;
-    if (x1 > st->clip_r) x1 = st->clip_r;
-    if (y1 > st->clip_b) y1 = st->clip_b;
-    if (x0 >= x1 || y0 >= y1) return;
+    float fx0 = ceilf(minx - 0.5f), fx1 = ceilf(maxx - 0.5f);
+    float fy0 = ceilf(miny - 0.5f), fy1 = ceilf(maxy - 0.5f);
+    if (fx0 < (float)st->clip_l) fx0 = (float)st->clip_l;
+    if (fy0 < (float)st->clip_t) fy0 = (float)st->clip_t;
+    if (fx1 > (float)st->clip_r) fx1 = (float)st->clip_r;
+    if (fy1 > (float)st->clip_b) fy1 = (float)st->clip_b;
+    if (fx0 >= fx1 || fy0 >= fy1) return;
+    int x0 = (int)fx0, x1 = (int)fx1, y0 = (int)fy0, y1 = (int)fy1;
     /* What is interpolated, each divided by w (times rhw) so it is linear in
      * screen space; z is linear in screen space as it is. */
     const rvert_t *v[3] = { a, b, c };
@@ -319,8 +323,10 @@ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
     for (int i = 0; i < 3; i++) {
         float q = v[i]->rhw > 0 && isfinite(v[i]->rhw) ? v[i]->rhw : 1.0f;
         const rvert_t *s = st->flat ? a : v[i];
+        float vu = isfinite(v[i]->u) && fabsf(v[i]->u) < 1e6f ? v[i]->u : 0.0f;
+        float vv = isfinite(v[i]->v) && fabsf(v[i]->v) < 1e6f ? v[i]->v : 0.0f;
         rhw[i] = q;
-        float in[12] = { s->r, s->g, s->b, s->a, s->sr, s->sg, s->sb, v[i]->fog, v[i]->u, v[i]->v, 0, 0 };
+        float in[12] = { s->r, s->g, s->b, s->a, s->sr, s->sg, s->sb, v[i]->fog, vu, vv, 0, 0 };
         for (int k = 0; k < 10; k++) att[i][k] = in[k] * q;
     }
     float inv = 1.0f / area;
@@ -352,13 +358,17 @@ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
 }
 
 void d3d_raster_line(const rstate_t *st, const rvert_t *a, const rvert_t *b) {
+    if (!isfinite(a->x) || !isfinite(a->y) || !isfinite(b->x) || !isfinite(b->y)) return;
     float dx = b->x - a->x, dy = b->y - a->y;
-    int n = (int)fmaxf(fabsf(dx), fabsf(dy));
-    if (n <= 0 || n > 8192) return;
+    float span = fmaxf(fabsf(dx), fabsf(dy));
+    if (!(span > 0.0f) || span > 8192.0f) return;
+    int n = (int)span;
+    if (n <= 0) return;
     for (int i = 0; i <= n; i++) {
         float t = (float)i / (float)n;
-        int x = (int)(a->x + dx * t), y = (int)(a->y + dy * t);
-        if (x < st->clip_l || x >= st->clip_r || y < st->clip_t || y >= st->clip_b) continue;
+        float fx = a->x + dx * t, fy = a->y + dy * t;
+        if (fx < (float)st->clip_l || fx >= (float)st->clip_r || fy < (float)st->clip_t || fy >= (float)st->clip_b) continue;
+        int x = (int)fx, y = (int)fy;
         float att[12] = { a->r + (b->r - a->r) * t, a->g + (b->g - a->g) * t, a->b + (b->b - a->b) * t,
                           a->a + (b->a - a->a) * t, a->sr, a->sg, a->sb, a->fog + (b->fog - a->fog) * t,
                           a->u + (b->u - a->u) * t, a->v + (b->v - a->v) * t, 0, 0 };

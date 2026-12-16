@@ -425,6 +425,21 @@ int hle_d3d_state(uint32_t device, hle_d3d_state_t *out);   /* 0: not a device *
  * presenter (hle_screen_picture_hook) at each Flip. 0 x 0 (the default)
  * turns it off; the game's own surfaces are never touched by it. */
 void hle_d3d_render_size(int w, int h);
+/* Hor+ widescreen for enhanced rendering: when nonzero and the render size is
+ * wider than the game's target, scale uniformly by the height ratio and centre
+ * the game's width horizontally (x_off = (w - mid_w) / 2), so vertices past
+ * 0..game_w draw into the wings without stretching and the CPU's 2D stays
+ * centred in [x_off, x_off + mid_w). 0 (the default) leaves scaling unchanged. */
+void hle_d3d_render_wide(int on);
+/* Optional post-composite hook run each time the enhanced frame is composed
+ * (before the presenter shows it): px is the w x h XRGB8888 picture,
+ * [x_off, x_off + mid_w) is the centred game region (0..w when not wider),
+ * and cpu2d_mask is a mask_w x mask_h map (1 where the CPU drew 2D over the
+ * 3D frame, 0 elsewhere; NULL with mask_w = mask_h = 0 on a pure-2D Flip
+ * frame where no 3D batches ran). NULL clears the hook. */
+typedef void (*hle_d3d_composite_fn)(uint32_t *px, int w, int h, int x_off, int mid_w,
+                                     const uint8_t *cpu2d_mask, int mask_w, int mask_h);
+void hle_d3d_composite_hook(hle_d3d_composite_fn fn);
 /* The latest composite, XRGB8888: 1 and the picture, or 0 before the first
  * Flip (or with enhanced rendering off). seq counts the Flips composed. */
 int hle_d3d_enhanced_frame(const uint32_t **px, int *w, int *h, unsigned *seq);

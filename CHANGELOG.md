@@ -36,6 +36,14 @@ versions follow [SemVer](https://semver.org/).
   (`hle_d3d_enhanced_frame` for a host). The CPU's drawing is found where DirectDraw lets the CPU at
   the target (`Lock`, `Blt`, `BltFast`, `GetDC`, through `hle_dd_sync_hook`), so the comparison runs
   once per pass of the CPU's, not per polygon. The game's own surfaces are drawn as before.
+  `hle_d3d_render_wide(on)` enables Hor+ widescreen when the render target is wider than the game's:
+  uniform height scaling (`scale = enh_h / game_h`) with the game's width centred at `x_off = (enh_w - mid_w) / 2`,
+  so vertices past `0..game_w` draw into the wings without stretching, the game's own surface stays
+  clipped to its middle, CPU 2D overlays stay centred in `[x_off, x_off + mid_w)`, and pure-2D flips
+  pillarbox cleanly. `hle_d3d_composite_hook(fn)` runs a host post-composite pass on the XRGB8888
+  frame with `(w, h, x_off, mid_w, cpu2d_mask, mask_w, mask_h)` (for cockpit side panels). `screen.c`
+  sizes `g_dst` from the picture hook's own aspect ratio when active. Selftests extended in
+  `d3d_dx3_selftest.c`.
 - win32hle winmm: waveOut plays. `waveOutWrite`'s buffers go to one of dsound.c's host streams
   (`hle_audio_stream_*`: mixed with DirectSound's, at the master level), and each header comes back
   (`WHDR_DONE`, and the `WOM_DONE` the open asked for: a function, a window's message or an event) when

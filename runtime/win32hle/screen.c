@@ -419,13 +419,14 @@ static void present(int flip) {
         SDL_UpdateTexture(g_tex, NULL, px, pitch);
     }
     int ww, wh;
+    int aw = have_pic ? pw : w, ah = have_pic ? ph : h;
     SDL_GetRendererOutputSize(g_ren, &ww, &wh);
-    if ((long long)ww * h > (long long)wh * w) g_dst.h = wh, g_dst.w = (int)((long long)wh * w / h);
-    else g_dst.w = ww, g_dst.h = (int)((long long)ww * h / w);
-    if (g_mode == 4) {                                   /* integer: whole multiples of the game's size */
-        int k = ww / w < wh / h ? ww / w : wh / h;
+    if ((long long)ww * ah > (long long)wh * aw) g_dst.h = wh, g_dst.w = (int)((long long)wh * aw / ah);
+    else g_dst.w = ww, g_dst.h = (int)((long long)ww * ah / aw);
+    if (g_mode == 4) {                                   /* integer: whole multiples of the picture's size */
+        int k = ww / aw < wh / ah ? ww / aw : wh / ah;
         if (k < 1) k = 1;
-        g_dst.w = w * k, g_dst.h = h * k;
+        g_dst.w = aw * k, g_dst.h = ah * k;
     }
     g_dst.x = (ww - g_dst.w) / 2, g_dst.y = (wh - g_dst.h) / 2;
     {   /* a crop (hle_screen_crop_hook): that part fills the window, the rest of the picture past its edges */

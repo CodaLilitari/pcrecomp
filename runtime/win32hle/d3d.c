@@ -52,13 +52,16 @@ static void line(const rstate_t *st, const rvert_t *a, const rvert_t *b) {
 }
 
 /* Enhanced rendering, ahead of its block by the drawing: the size a host
- * asked for (0: off), the vertex scale of the pass being emitted, and the
- * pieces clear() mirrors into the scaled target. */
-static int g_enh_w, g_enh_h;
-static float g_vscale_x = 1, g_vscale_y = 1;             /* vertex() applies it; 1 but in the scaled pass */
+ * asked for (0: off), Hor+ widescreen flag, optional post-composite hook,
+ * the vertex transform of the pass being emitted, and the pieces clear() /
+ * Release() mirror into the scaled target. */
+static int g_enh_w, g_enh_h, g_enh_wide;
+static hle_d3d_composite_fn g_enh_composite_hook;
+static float g_vscale_x = 1, g_vscale_y = 1, g_voff_x = 0;   /* vertex() applies them; identity outside the scaled pass */
 struct d3ddev_s;
 static void enh_clear_rect(struct d3ddev_s *d, surf_t *t, int l, int tp, int r, int b, uint32_t flags, uint32_t argb, float z);
 static void enh_after_clear(struct d3ddev_s *d, surf_t *t);
+static void enh_release(struct d3ddev_s *d);
 
 /* ---- the device ---- */
 #define NRS 256
@@ -80,8 +83,11 @@ typedef struct d3ddev_s {
     surf_t *enh_t;                                       /* the target enh_s shadows */
     surf_t *enh_s, *enh_z;                               /* the scaled target and its z-buffer */
     uint8_t *enh_e;                                      /* enh_t's pixels as the layer left them */
+    uint8_t *enh_mask;                                   /* enh_t's size: 1 where CPU drew 2D over 3D */
     int enh_fresh;                                       /* enh_e is current (else the next sync paints all) */
     int enh_drew;                                        /* the layer drew since enh_e was taken */
+    int enh_frame_3d;                                    /* any 3D draw or clear ran since the last Flip */
+    int enh_wide;                                        /* g_enh_wide when enh_s was made */
     int enh_cpu;                                         /* DirectDraw touched enh_t since the last sync: the CPU may have drawn */
     uint32_t *enh_c;                                     /* the composite, XRGB8888 at the render size */
     unsigned enh_seq;                                    /* the Flips composed */
@@ -482,7 +488,7 @@ static void dv_QueryInterface(void) {
 }
 static void dv_Release(void) {
     uint32_t self = A32(0), n = --MEM32(self + 4);
-    if (!n) { hle_free(DEV(self)); hle_com_free(self); }
+    if (!n) { flush(); enh_release(DEV(self)); hle_free(DEV(self)); hle_com_free(self); }
     RET(n, 1);
 }
 static void dv_GetCaps(void) { if (A32(1)) put_devdesc(A32(1), 1); if (A32(2)) put_devdesc(A32(2), 0); RET(D3D_OK, 3); }
@@ -692,7 +698,7 @@ static int vertex(d3ddev_t *d, const float *mvp, uint32_t fvf, const uint8_t *p,
     o->sr = (float)((spec >> 16) & 0xFF) / 255.f, o->sg = (float)((spec >> 8) & 0xFF) / 255.f;
     o->sb = (float)(spec & 0xFF) / 255.f, o->fog = (float)(spec >> 24) / 255.f;
     o->u = u, o->v = vv;
-    o->x *= g_vscale_x, o->y *= g_vscale_y;              /* the enhanced pass's scale; 1 otherwise */
+    o->x = o->x * g_vscale_x + g_voff_x, o->y *= g_vscale_y;   /* the enhanced pass's transform; identity otherwise */
     return 1;
 }
 /* ---- enhanced rendering: the batches again, at the host's size ---- */
@@ -707,20 +713,65 @@ static surf_t *enh_surf_new(int w, int h, int bpp, const surf_t *like) {
     return s;
 }
 static void enh_surf_free(surf_t *s) { if (s) { free(s->own_px); free(s); } }
+/* Uniform scale and centred 4:3 placement when Hor+ widescreen is active and
+ * the enhanced target is wider than the game's; otherwise full-target scale. */
+static int enh_geom(const surf_t *t, const surf_t *s, float *kx, float *ky, int *x_off, int *mid_w) {
+    if (g_enh_wide && (int64_t)s->w * (int64_t)t->h > (int64_t)t->w * (int64_t)s->h) {
+        float sc = (float)s->h / (float)t->h;
+        int mw = (int)((float)t->w * sc + 0.5f);
+        if (mw > s->w) mw = s->w;
+        if (mw < 1) mw = 1;
+        int xo = (s->w - mw) / 2;
+        if (kx) *kx = sc;
+        if (ky) *ky = sc;
+        if (x_off) *x_off = xo;
+        if (mid_w) *mid_w = mw;
+        return 1;
+    }
+    if (kx) *kx = (float)s->w / (float)t->w;
+    if (ky) *ky = (float)s->h / (float)t->h;
+    if (x_off) *x_off = 0;
+    if (mid_w) *mid_w = s->w;
+    return 0;
+}
+static void enh_clear_wings(surf_t *s, int x_off, int mid_w) {
+    if (!s || !s->px || x_off <= 0) return;
+    int rx = x_off + mid_w, bpp = s->bpp / 8;
+    size_t lb = (size_t)x_off * (size_t)bpp;
+    size_t rb = rx < s->w ? (size_t)(s->w - rx) * (size_t)bpp : 0;
+    for (int y = 0; y < s->h; y++) {
+        uint8_t *row = s->px + (size_t)y * (size_t)s->pitch;
+        if (lb) memset(row, 0, lb);
+        if (rb) memset(row + (size_t)rx * (size_t)bpp, 0, rb);
+    }
+}
+static void enh_release(d3ddev_t *d) {
+    if (!d) return;
+    if (g_enh_dev == d) g_enh_dev = NULL;
+    enh_surf_free(d->enh_s), enh_surf_free(d->enh_z);
+    free(d->enh_e), free(d->enh_mask), free(d->enh_c);
+    d->enh_t = NULL, d->enh_s = d->enh_z = NULL;
+    d->enh_e = d->enh_mask = NULL, d->enh_c = NULL;
+    d->enh_fresh = d->enh_drew = d->enh_frame_3d = d->enh_wide = d->enh_cpu = 0, d->enh_seq = 0;
+}
 /* The scaled target for this device and target surface, made or remade when
  * either changes. 0: enhanced rendering is off, or not for this surface. */
 static int enh_ensure(d3ddev_t *d, surf_t *t) {
     if (!g_enh_w || !g_enh_h || hle_d3d_gpu || !t || !t->px || t->w <= 0 || t->h <= 0) return 0;
     if (t->bpp != 16 && t->bpp != 32) return 0;
-    if (d->enh_t == t && d->enh_s && d->enh_s->w == g_enh_w && d->enh_s->h == g_enh_h && d->enh_s->bpp == t->bpp) return 1;
+    if (d->enh_t == t && d->enh_s && d->enh_s->w == g_enh_w && d->enh_s->h == g_enh_h &&
+        d->enh_s->bpp == t->bpp && d->enh_wide == g_enh_wide) return 1;
+    flush();
     enh_surf_free(d->enh_s), enh_surf_free(d->enh_z);
-    free(d->enh_e), free(d->enh_c);
+    free(d->enh_e), free(d->enh_mask), free(d->enh_c);
     d->enh_s = enh_surf_new(g_enh_w, g_enh_h, t->bpp, t);
     d->enh_z = enh_surf_new(g_enh_w, g_enh_h, 16, NULL);
     d->enh_e = (uint8_t *)malloc((size_t)t->pitch * (size_t)t->h);
+    d->enh_mask = (uint8_t *)calloc((size_t)t->w * (size_t)t->h, 1);
     d->enh_c = (uint32_t *)malloc((size_t)g_enh_w * (size_t)g_enh_h * 4);
-    d->enh_t = (d->enh_s && d->enh_z && d->enh_e && d->enh_c) ? t : NULL;
-    d->enh_fresh = 0, d->enh_seq = 0;
+    d->enh_t = (d->enh_s && d->enh_z && d->enh_e && d->enh_mask && d->enh_c) ? t : NULL;
+    d->enh_fresh = 0, d->enh_drew = 0, d->enh_frame_3d = 0, d->enh_cpu = 0, d->enh_seq = 0;
+    d->enh_wide = g_enh_wide;
     if (d->enh_t) g_enh_dev = d;
     return d->enh_t != NULL;
 }
@@ -744,21 +795,27 @@ static void enh_touch(surf_t *s) {
     d->enh_cpu = 1;
 }
 /* What in src (the target, or the front a Flip just made of it) is not as
- * the layer left it is the CPU's drawing: paint it into the scaled target,
- * each pixel over the rectangle it scales to. */
-static void enh_sync(d3ddev_t *d, surf_t *src) {
+ * the layer left it is the CPU's drawing: paint it into the scaled target
+ * (centred in [x_off, x_off + mid_w) when Hor+ is active), each pixel over
+ * the rectangle it scales to. force_all paints every pixel (pure-2D Flip). */
+static void enh_sync(d3ddev_t *d, surf_t *src, int force_all) {
     surf_t *t = d->enh_t, *s = d->enh_s;
     if (!src || src->w != t->w || src->h != t->h || src->bpp != t->bpp || !src->px) return;
-    int all = !d->enh_fresh;
+    int x_off, mid_w;
+    enh_geom(t, s, NULL, NULL, &x_off, &mid_w);
+    int all = force_all || !d->enh_fresh;
+    uint8_t mval = (uint8_t)(d->enh_frame_3d ? 1 : 0);
     for (int y = 0; y < t->h; y++) {
         int y0 = y * s->h / t->h, y1 = (y + 1) * s->h / t->h;
         if (y1 <= y0) y1 = y0 + 1;
         const uint8_t *sp = src->px + (size_t)y * (size_t)src->pitch, *ep = d->enh_e + (size_t)y * (size_t)t->pitch;
+        uint8_t *mp = (!all && d->enh_mask) ? d->enh_mask + (size_t)y * (size_t)t->w : NULL;
         for (int x = 0; x < t->w; x++) {
             uint32_t v;
             if (t->bpp == 16) { v = ((const uint16_t *)sp)[x]; if (!all && v == ((const uint16_t *)ep)[x]) continue; }
             else { v = ((const uint32_t *)sp)[x]; if (!all && v == ((const uint32_t *)ep)[x]) continue; }
-            int x0 = x * s->w / t->w, x1 = (x + 1) * s->w / t->w;
+            if (mp) mp[x] = mval;
+            int x0 = x_off + x * mid_w / t->w, x1 = x_off + (x + 1) * mid_w / t->w;
             if (x1 <= x0) x1 = x0 + 1;
             for (int yy = y0; yy < y1 && yy < s->h; yy++) {
                 uint8_t *dp = s->px + (size_t)yy * (size_t)s->pitch;
@@ -767,11 +824,23 @@ static void enh_sync(d3ddev_t *d, surf_t *src) {
             }
         }
     }
-    if (all) enh_ack(d);
+    if (!d->enh_fresh) enh_ack(d);
 }
 static void enh_build(d3ddev_t *d, surf_t *src) {
-    if (d->enh_cpu || !d->enh_fresh) enh_sync(d, src), d->enh_cpu = 0;
-    surf_t *s = d->enh_s;
+    surf_t *s = d->enh_s, *t = d->enh_t;
+    int x_off, mid_w;
+    int wide = enh_geom(t, s, NULL, NULL, &x_off, &mid_w);
+    if (wide && !d->enh_frame_3d) {
+        /* Pure-2D Flip frame (title, menus, briefings): black pillars beside
+         * the centred 4:3 picture so no stale 3D wing pixels linger. */
+        enh_clear_wings(s, x_off, mid_w);
+        if (d->enh_mask) memset(d->enh_mask, 0, (size_t)t->w * (size_t)t->h);
+        enh_sync(d, src, 1);
+        d->enh_cpu = 0;
+    } else if (d->enh_cpu || !d->enh_fresh) {
+        enh_sync(d, src, 0);
+        d->enh_cpu = 0;
+    }
     int fast565 = s->bpp == 16 && s->rmask == 0xF800 && s->gmask == 0x07E0 && s->bmask == 0x001F;
     int fast32 = s->bpp == 32 && s->rmask == 0x00FF0000 && s->gmask == 0x0000FF00 && s->bmask == 0x000000FF;
     for (int y = 0; y < s->h; y++) {
@@ -790,16 +859,34 @@ static void enh_build(d3ddev_t *d, surf_t *src) {
             }
         }
     }
+    if (g_enh_composite_hook) {
+        const uint8_t *mask = d->enh_frame_3d ? d->enh_mask : NULL;
+        g_enh_composite_hook(d->enh_c, s->w, s->h, x_off, mid_w, mask, mask ? t->w : 0, mask ? t->h : 0);
+    }
     d->enh_seq++;
 }
 static void enh_clear_rect(d3ddev_t *d, surf_t *t, int l, int tp, int r, int b, uint32_t flags, uint32_t argb, float z) {
     if (!enh_ensure(d, t)) return;
     surf_t *s = d->enh_s, *zb = d->enh_z;
-    int sl = l * s->w / t->w, st = tp * s->h / t->h, sr = (r * s->w + t->w - 1) / t->w, sb = (b * s->h + t->h - 1) / t->h;
+    int x_off, mid_w;
+    int wide = enh_geom(t, s, NULL, NULL, &x_off, &mid_w);
+    int sl, sr;
+    if (wide) {
+        sl = l <= 0 ? 0 : x_off + l * mid_w / t->w;
+        sr = r >= t->w ? s->w : x_off + (r * mid_w + t->w - 1) / t->w;
+    } else {
+        sl = l * s->w / t->w;
+        sr = (r * s->w + t->w - 1) / t->w;
+    }
+    int st = tp * s->h / t->h, sb = (b * s->h + t->h - 1) / t->h;
     if (sl < 0) sl = 0;
     if (st < 0) st = 0;
     if (sr > s->w) sr = s->w;
     if (sb > s->h) sb = s->h;
+    if ((flags & 1) && d->enh_mask && r > l) {
+        for (int y = tp; y < b && y < t->h; y++)
+            memset(d->enh_mask + (size_t)y * (size_t)t->w + l, 0, (size_t)(r - l));
+    }
     if (flags & 1) {
         uint32_t c = d3d_pack(s, (float)((argb >> 16) & 0xFF) / 255.f, (float)((argb >> 8) & 0xFF) / 255.f,
                               (float)(argb & 0xFF) / 255.f, (float)(argb >> 24) / 255.f);
@@ -815,7 +902,7 @@ static void enh_clear_rect(d3ddev_t *d, surf_t *t, int l, int tp, int r, int b, 
             for (int x = sl; x < sr; x++) ((uint16_t *)(zb->px + (size_t)y * (size_t)zb->pitch))[x] = zv;
     }
 }
-static void enh_after_clear(d3ddev_t *d, surf_t *t) { if (d && d->enh_t == t) d->enh_drew = 1; }
+static void enh_after_clear(d3ddev_t *d, surf_t *t) { if (d && d->enh_t == t) d->enh_drew = 1, d->enh_frame_3d = 1; }
 static void (*g_enh_prev_flip)(surf_t *front, surf_t *back);
 static void enh_flip(surf_t *front, surf_t *back) {
     d3ddev_t *d = g_enh_dev;
@@ -823,17 +910,21 @@ static void enh_flip(surf_t *front, surf_t *back) {
         enh_build(d, front);                             /* front holds the finished frame */
         enh_ack(d);                                      /* back holds the old front now: the new baseline */
         d->enh_cpu = 0;
+        d->enh_frame_3d = 0;
+        int x_off, mid_w;
+        if (enh_geom(d->enh_t, d->enh_s, NULL, NULL, &x_off, &mid_w))
+            enh_clear_wings(d->enh_s, x_off, mid_w);     /* start the next frame with clean wings */
     }
     if (g_enh_prev_flip) g_enh_prev_flip(front, back);
 }
 static int enh_picture(const uint32_t **px, int *w, int *h) { return hle_d3d_enhanced_frame(px, w, h, NULL); }
 int hle_d3d_enhanced_frame(const uint32_t **px, int *w, int *h, unsigned *seq) {
     d3ddev_t *d = g_enh_dev;
-    if (!d || !d->enh_t || !d->enh_c) return 0;
+    if (!g_enh_w || !g_enh_h || !d || !d->enh_t || !d->enh_c) return 0;
     if (!d->enh_seq) flush(), enh_build(d, d->enh_t);    /* no Flip yet: compose what stands */
     if (px) *px = d->enh_c;
-    if (w) *w = g_enh_w;
-    if (h) *h = g_enh_h;
+    if (w) *w = d->enh_s->w;
+    if (h) *h = d->enh_s->h;
     if (seq) *seq = d->enh_seq;
     return 1;
 }
@@ -848,6 +939,8 @@ void hle_d3d_render_size(int w, int h) {
         hle_screen_picture_hook = NULL;
     }
 }
+void hle_d3d_render_wide(int on) { g_enh_wide = on != 0; }
+void hle_d3d_composite_hook(hle_d3d_composite_fn fn) { g_enh_composite_hook = fn; }
 
 /* Emit `count` vertices (or `nidx` of them through 16-bit indices) as a
  * primitive type -- 1 points, 2 lines, 3 a strip of lines, 4 triangles, 5 a
@@ -900,31 +993,48 @@ static void draw(d3ddev_t *d, uint32_t type, uint32_t fvf, const uint8_t *verts,
     d->prims++;
     int enh = enh_ensure(d, st.target);
     if (enh && (d->enh_cpu || !d->enh_fresh)) {          /* the CPU's work first: the batch draws over it */
-        flush(), enh_sync(d, st.target), enh_ack(d);
+        flush(), enh_sync(d, st.target, 0), enh_ack(d);
         d->enh_cpu = 0;
     }
+    if (enh && (!st.blend || (st.srcblend == 2 && st.dstblend == 1))) st.d3d_mask = d->enh_mask;
     d->tris += emit_prims(d, &st, type, fvf, verts, idx, n, stride, mvp);
     if (!hle_d3d_gpu) hle_dd_mark(st.target);
     if (enh) {
         /* The same primitives into the scaled target, queued beside the
          * game's: the rasteriser keeps each command's state, target and all,
          * and a band of rows has one writer in each target. */
-        float kx = (float)g_enh_w / (float)st.target->w, ky = (float)g_enh_h / (float)st.target->h;
+        float kx, ky;
+        int x_off, mid_w;
+        int wide = enh_geom(st.target, d->enh_s, &kx, &ky, &x_off, &mid_w);
         rstate_t st2 = st;
-        st2.target = d->enh_s, st2.zbuf = st.zbuf ? d->enh_z : NULL;
-        st2.clip_l = (int)(st.clip_l * kx), st2.clip_t = (int)(st.clip_t * ky);
-        st2.clip_r = (int)(st.clip_r * kx + .5f), st2.clip_b = (int)(st.clip_b * ky + .5f);
+        st2.target = d->enh_s, st2.zbuf = st.zbuf ? d->enh_z : NULL, st2.d3d_mask = NULL;
+        if (wide) {
+            vp_t *v = d->viewport ? VP(d->viewport) : NULL;
+            if (!v || v->w <= 0 || v->h <= 0) {
+                st2.clip_l = 0, st2.clip_r = d->enh_s->w;
+                st2.clip_t = 0, st2.clip_b = d->enh_s->h;
+            } else {
+                st2.clip_l = v->x <= 0 ? 0 : x_off + (int)((float)v->x * kx);
+                st2.clip_r = v->x + v->w >= st.target->w ? d->enh_s->w : x_off + (int)((float)(v->x + v->w) * kx + .5f);
+                st2.clip_t = (int)((float)st.clip_t * ky);
+                st2.clip_b = (int)((float)st.clip_b * ky + .5f);
+            }
+        } else {
+            st2.clip_l = (int)(st.clip_l * kx), st2.clip_t = (int)(st.clip_t * ky);
+            st2.clip_r = (int)(st.clip_r * kx + .5f), st2.clip_b = (int)(st.clip_b * ky + .5f);
+        }
         if (st2.clip_l < 0) st2.clip_l = 0;
         if (st2.clip_t < 0) st2.clip_t = 0;
-        if (st2.clip_r > g_enh_w) st2.clip_r = g_enh_w;
-        if (st2.clip_b > g_enh_h) st2.clip_b = g_enh_h;
+        if (st2.clip_r > d->enh_s->w) st2.clip_r = d->enh_s->w;
+        if (st2.clip_b > d->enh_s->h) st2.clip_b = d->enh_s->h;
         if (st2.clip_r <= st2.clip_l || st2.clip_b <= st2.clip_t)
-            st2.clip_l = st2.clip_t = 0, st2.clip_r = g_enh_w, st2.clip_b = g_enh_h;
+            st2.clip_l = st2.clip_t = 0, st2.clip_r = d->enh_s->w, st2.clip_b = d->enh_s->h;
         d3d_raster_prepare(&st2);
-        g_vscale_x = kx, g_vscale_y = ky;
+        g_vscale_x = kx, g_vscale_y = ky, g_voff_x = (float)x_off;
         emit_prims(d, &st2, type, fvf, verts, idx, n, stride, mvp);
-        g_vscale_x = g_vscale_y = 1;
+        g_vscale_x = g_vscale_y = 1, g_voff_x = 0;
         d->enh_drew = 1;
+        d->enh_frame_3d = 1;
     }
 }
 static void dv_DrawPrimitive(void) {                     /* (this, type, fvf, verts, count, flags) */
@@ -1111,7 +1221,7 @@ static void dv1_QueryInterface(void) {
 }
 static void dv1_Release(void) {
     uint32_t self = A32(0), n = --MEM32(self + 4);
-    if (!n) { free(DEV(self)->tlv); hle_free(DEV(self)); hle_com_free(self); }
+    if (!n) { flush(); enh_release(DEV(self)); free(DEV(self)->tlv); hle_free(DEV(self)); hle_com_free(self); }
     RET(n, 1);
 }
 static void dv1_GetDirect3D(void) { MEM32(A32(1)) = g_d3d1; MEM32(g_d3d1 + 4)++; RET(D3D_OK, 2); }
