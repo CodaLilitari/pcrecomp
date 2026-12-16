@@ -798,13 +798,16 @@ class Lifter:
         # BCD, and `fldenv`/`fnstenv`/`fsave`/`frstor` move the whole 28-byte
         # FPU environment. None of those fit, and reading eight of ten bytes as
         # a double produces a number that looks plausible and is not.
-        # `fld tbyte` and `fstp tbyte` are now honoured - see rdf80/wrf80 - but
-        # the rest of the wide operands still are not. fbld/fbstp read and write
-        # packed BCD, which is ten bytes of something else entirely, and
-        # fldenv/fnstenv/fsave/frstor move the whole FPU environment.
+        # `fld tbyte`/`fstp tbyte` (rdf80/wrf80) and protected-mode 28-byte
+        # `fldenv`/`fnstenv`/`fstenv` (fldenv_op/fstenv_op) are honoured; packed
+        # BCD (`fbld`/`fbstp`) and full state (`fsave`/`frstor`) remain TODO.
+        if m in ("fnstenv", "fstenv") and memop is not None:
+            return [f"fstenv_op(c, {self.addr_expr(insn, memop)});"]
+        if m == "fldenv" and memop is not None:
+            return [f"fldenv_op(c, {self.addr_expr(insn, memop)});"]
         if m in ("fbld", "fbstp"):
             return [_todo(insn.address, f"x87 packed BCD: {m} {insn.op_str}")]
-        if memop is not None and memop.size in (28, 94, 108):
+        if memop is not None and memop.size in (94, 108):
             return [_todo(insn.address, f"x87 m{memop.size * 8}: {m} {insn.op_str}")]
 
         if m in ("fld",):
@@ -976,16 +979,18 @@ class Lifter:
             out = [f"fcompare_eflags(c, *fst(c, 0), {src});"]
             if m != "fcomi" and m != "fucomi": out.append("fpop(c);")
             return out
-        if m == "fnstsw":
+        if m in ("fnstsw", "fstsw"):
             if ops and ops[0].type == X86_OP_REG:   # ax
                 return ["SET16(c->eax, (uint16_t)c->fpu_sw);"]
             return [self.wr(insn, ops[0], "(uint16_t)c->fpu_sw")]
-        if m == "fnstcw":
-            return [self.wr(insn, ops[0], "0x027Fu")]   # default control word
-        if m in ("fldcw", "fwait", "wait", "fnclex", "fclex", "fninit"):
+        if m in ("fnstcw", "fstcw"):
+            return [self.wr(insn, ops[0], "fpu_get_cw(c)")]
+        if m == "fldcw":
+            return [f"c->fpu_cw = (uint16_t){self.rd(insn, ops[0])};"]
+        if m in ("fninit", "finit"):
+            return ["c->fpu_cw = 0x037Fu; c->fpu_sw = 0;"]
+        if m in ("fwait", "wait", "fnclex", "fclex"):
             return [f"/* {m} ignored */"]
-        if m in ("fldenv", "fnstenv"):
-            return [f"/* {m} ignored (no FP exceptions modelled) */"]
         return [_todo(insn.address, f"fpu {m} {insn.op_str}")]
 
     # ---- SSE ----

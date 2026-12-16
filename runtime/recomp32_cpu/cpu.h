@@ -78,6 +78,7 @@ typedef struct {
     /* SSE: xmm0..xmm7. A 32-bit target has no xmm8-15. */
     XMM      xmm[8];
     uint32_t fpu_sw;   /* status word: only C0/C1/C2/C3 condition bits modelled */
+    uint16_t fpu_cw;   /* control word: 0 means uninitialised -> 0x027F */
     /* Segment registers: stored, but NOT used in address computation. The
      * memory model below is flat - a register holds a real 32-bit address - so
      * `mov ds, ax` records the selector and does nothing else. That is right
@@ -675,6 +676,37 @@ static inline double fprem_op(CPU *c, double a, double b)
 {
     c->fpu_sw &= ~0x0400u;              /* C2 = 0: reduction complete */
     return fmod(a, b);
+}
+
+static inline uint16_t fpu_get_cw(const CPU *c)
+{
+    return c->fpu_cw ? c->fpu_cw : 0x027Fu;
+}
+
+/* Protected-mode 32-bit x87 FPU environment (28 bytes): CW, SW, TW, FIP,
+ * FCS/FOP, FDP, FDS. fnstenv saves the live CW and SW, then masks all six
+ * exception bits (CW |= 0x003F); fldenv restores CW and SW condition codes. */
+static inline void fstenv_op(CPU *c, uint32_t a)
+{
+    uint16_t cw = fpu_get_cw(c);
+    uint32_t env[7];
+    env[0] = 0xFFFF0000u | cw;
+    env[1] = 0xFFFF0000u | (uint16_t)(c->fpu_sw & 0xFFFFu);
+    env[2] = 0xFFFFFFFFu;
+    env[3] = 0;
+    env[4] = 0;
+    env[5] = 0;
+    env[6] = 0xFFFF0000u;
+    memcpy((void *)(uintptr_t)a, env, 28);
+    c->fpu_cw = (uint16_t)(cw | 0x003Fu);
+}
+
+static inline void fldenv_op(CPU *c, uint32_t a)
+{
+    uint16_t w[4];
+    memcpy(w, (const void *)(uintptr_t)a, 8);
+    c->fpu_cw = w[0];
+    c->fpu_sw = (c->fpu_sw & ~0x4700u) | (w[2] & 0x4700u);
 }
 /* The packed integer ops that saturate rather than wrap. PADDSW and friends
  * clamp to the lane's own range instead of carrying into the next lane, and

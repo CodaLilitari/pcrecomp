@@ -1237,6 +1237,34 @@ static inline void fp_bcd_st(uint8_t* p, int64_t v) {
     p[9] = v < 0 ? 0x80 : 0;
 }
 
+/* Protected-mode 32-bit x87 FPU environment (28 bytes):
+ *   +0x00: FCW (uint16_t) | 0xFFFF0000
+ *   +0x04: FSW (uint16_t) | 0xFFFF0000
+ *   +0x08: FTW (uint16_t) | 0xFFFF0000  (tag word; 0xFFFF = all empty)
+ *   +0x0C: FIP offset (uint32_t)
+ *   +0x10: FCS (uint16_t) | FOP (uint16_t) << 16
+ *   +0x14: FDP offset (uint32_t)
+ *   +0x18: FDS (uint16_t) | 0xFFFF0000
+ * fnstenv saves the live FCW and FSW, then the caller masks all six exception
+ * bits in FCW (|= 0x003F). fldenv restores FCW and the FSW condition codes. */
+static inline void fp_stenv(uint8_t* p, uint16_t cw, uint16_t sw) {
+    uint32_t env[7];
+    env[0] = 0xFFFF0000u | cw;
+    env[1] = 0xFFFF0000u | sw;
+    env[2] = 0xFFFFFFFFu;
+    env[3] = 0;
+    env[4] = 0;
+    env[5] = 0;
+    env[6] = 0xFFFF0000u;
+    memcpy(p, env, 28);
+}
+static inline void fp_ldenv(const uint8_t* p, uint16_t* cw, uint16_t* sw) {
+    uint16_t w[4];
+    memcpy(w, p, 8);
+    *cw = w[0];
+    *sw = w[2];
+}
+
 /* ============================================================
  * CPUID stub
  * ============================================================ */

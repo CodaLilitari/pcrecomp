@@ -261,6 +261,33 @@ int main(void)
     }
 #endif
 
+    /* x87 environment save/restore (fnstenv / fldenv, 28-byte protected mode) */
+    {
+        unsigned char env[28];
+        uint32_t words[7];
+        CPU fc; memset(&fc, 0, sizeof fc);
+        fc.fpu_cw = 0x027Au;                     /* unmasked exception bits 0 and 2 */
+        fc.fpu_sw = 0x4100u;                     /* C3 | C0 */
+        memset(env, 0xAA, sizeof env);
+        fstenv_op(&fc, (uint32_t)(uintptr_t)env);
+        memcpy(words, env, 28);
+        eq("fnstenv +00 FCW",  words[0], 0xFFFF027Au);
+        eq("fnstenv +04 FSW",  words[1], 0xFFFF4100u);
+        eq("fnstenv +08 FTW",  words[2], 0xFFFFFFFFu);
+        eq("fnstenv +0C FIP",  words[3], 0u);
+        eq("fnstenv +10 FCS",  words[4], 0u);
+        eq("fnstenv +14 FDP",  words[5], 0u);
+        eq("fnstenv +18 FDS",  words[6], 0xFFFF0000u);
+        eq("fnstenv masks CW", fc.fpu_cw, 0x027Fu);
+
+        /* Modify status word C3/C1/C0 in the saved image, then fldenv. */
+        words[1] = (words[1] & 0xBCFFu) | 0x0300u;
+        memcpy(env, words, 28);
+        fldenv_op(&fc, (uint32_t)(uintptr_t)env);
+        eq("fldenv restores CW", fc.fpu_cw, 0x027Au);
+        eq("fldenv restores SW", fc.fpu_sw & 0x4700u, 0x0300u);
+    }
+
     if (fails == 0)
         printf("cpu_selftest: all checks passed\n");
     return fails != 0;

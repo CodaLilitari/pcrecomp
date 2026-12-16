@@ -2061,9 +2061,7 @@ class Lifter:
             # An fxam result is carried as 0x10000 | its C3..C0 bits (tested as
             # >= 0x10000: the fcom "less" state is -1, which has bit 16 set) and
             # reported verbatim.
-            sw = ("((_fpu_cmp >= 0x10000) ? (uint32_t)(_fpu_cmp & 0x4700) : "
-                  "_fpu_cmp == 2 ? 0x4500u : _fpu_cmp < 0 ? 0x0100u : "
-                  "_fpu_cmp == 0 ? 0x4000u : 0x0000u)")
+            sw = self._fmt_fpu_sw()
             if ops and ops[0].type == X86_OP_REG:
                 lines.append(f"eax = (eax & 0xFFFF0000u) | {sw}; {comment}")
             elif ops and ops[0].type == X86_OP_MEM:
@@ -2438,6 +2436,18 @@ class Lifter:
                 addr = self._fmt_mem_addr(ops[0].mem)
                 lines.append(f"_fpu_cw = MEM16({addr}); {comment}")
 
+        elif m == 'fnstenv' or m == 'fstenv':
+            if ops and ops[0].type == X86_OP_MEM:
+                addr = self._fmt_mem_addr(ops[0].mem)
+                lines.append(f"fp_stenv((uint8_t*)ADDR({addr}), _fpu_cw, (uint16_t){self._fmt_fpu_sw()}); "
+                             f"_fpu_cw |= 0x003Fu; {comment}")
+
+        elif m == 'fldenv':
+            if ops and ops[0].type == X86_OP_MEM:
+                addr = self._fmt_mem_addr(ops[0].mem)
+                lines.append(f"{{ uint16_t _sw; fp_ldenv((const uint8_t*)ADDR({addr}), &_fpu_cw, &_sw); "
+                             f"_fpu_cmp = (int)(0x10000u | (_sw & 0x4700u)); }} {comment}")
+
         elif m == 'fninit' or m == 'finit':
             # The control word goes back to 0x037F. A no-op here left the
             # runtime's own (Borland's 0x1332), and the classic FPU probe
@@ -2529,6 +2539,11 @@ class Lifter:
         elif m == 'hlt':
             lines.append(f"RECOMP_REGS_OUT(); recomp_hlt(); RECOMP_REGS_IN(); {comment}")
         return lines
+
+    def _fmt_fpu_sw(self) -> str:
+        return ("((_fpu_cmp >= 0x10000) ? (uint32_t)(_fpu_cmp & 0x4700) : "
+                "_fpu_cmp == 2 ? 0x4500u : _fpu_cmp < 0 ? 0x0100u : "
+                "_fpu_cmp == 0 ? 0x4000u : 0x0000u)")
 
     def _fmt_fpu_src(self, ops) -> str:
         """Format an FPU source operand."""

@@ -6,6 +6,12 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- tools/lift (`lift32.py`, `lift32_cpu.py`) and runtimes (`recomp_types.h`, `cpu.h`): protected-mode
+  28-byte x87 FPU environment save/restore (`fnstenv`/`fstenv` and `fldenv`). `fnstenv` writes the
+  7-dword environment image (pre-mask FCW, FSW, FTW, FIP, FCS/FOP, FDP, FDS) and masks all six
+  exception bits in FCW; `fldenv` restores FCW and the FSW condition-code bits (C3/C2/C1/C0),
+  clearing the remaining unimplemented opcodes in Galactic Battlegrounds' CRT floating-point
+  helpers. Unit test: `tools/lift/test_fenv.py` and `runtime/recomp32_cpu/cpu_selftest.c`.
 - win32hle: Galactic Battlegrounds (2001, Genie engine) boots headless on Linux to its main menu:
   9,736 functions lifted with the recovered Mac names, an 800x600x8 menu frame as proof. What it
   needed: a local DirectPlay session (`runtime/win32hle/dplayx.c`, IDirectPlay/IDirectPlay4A and
