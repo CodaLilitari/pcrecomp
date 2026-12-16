@@ -278,6 +278,18 @@ static void k_LockResource(void)   { RET(A32(0), 1); }
 static void k_FreeResource(void)   { RET(0, 1); }
 static void k_SizeofResource(void) { uint32_t n = 0; hle_resource_data(A32(0), A32(1), &n); RET(n, 2); }
 
+static const uint16_t g_cp1252_hi[32] = {
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+};
+static char ucs2_to_cp1252(uint16_t c) {
+    if (c < 0x80u || (c >= 0xA0u && c <= 0xFFu)) return (char)c;
+    for (int i = 0; i < 32; i++) if (g_cp1252_hi[i] == c) return (char)(0x80 + i);
+    return '?';
+}
+
 /* LoadStringA(hInstance, id, buf, n): string tables are blocks of 16 counted
  * UTF-16 strings, block (LOWORD(id) >> 4) + 1. Win32 masks uID to 16 bits
  * via MAKEINTRESOURCE((LOWORD(uID) >> 4) + 1): callers pass flags in the high
@@ -297,7 +309,7 @@ int hle_load_string(uint32_t hmod, uint32_t id, char *buf, int n) {
     int len = MEM16(p), k = 0;
     for (; k < len && k < n - 1 && p + 2 + 2u * (uint32_t)(k + 1) <= end; k++) {
         uint16_t c = MEM16(p + 2 + 2u * (uint32_t)k);
-        buf[k] = (char)(c < 256 ? c : '?');
+        buf[k] = ucs2_to_cp1252(c);
     }
     buf[k] = 0;
     return k;

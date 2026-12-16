@@ -635,16 +635,43 @@ static float hscale(const font_t *f, TTF_Font *t) {
 }
 static int scaled(int w, float sx) { return sx == 1.0f ? w : (int)((float)w * sx + 0.5f); }
 
+static uint16_t cp1252_to_ucs2(uint8_t b) {
+    static const uint16_t hi[32] = {
+        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+        0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+        0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+        0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+    };
+    return (b >= 0x80u && b < 0xA0u) ? hi[b - 0x80u] : (uint16_t)b;
+}
+static void cp1252_to_utf8(const char *src, int n, char *dst, size_t dst_sz) {
+    size_t o = 0;
+    for (int i = 0; i < n && o + 4 < dst_sz; i++) {
+        uint16_t u = cp1252_to_ucs2((uint8_t)src[i]);
+        if (u < 0x80u) {
+            dst[o++] = (char)u;
+        } else if (u < 0x800u) {
+            dst[o++] = (char)(0xC0u | (u >> 6));
+            dst[o++] = (char)(0x80u | (u & 0x3Fu));
+        } else {
+            dst[o++] = (char)(0xE0u | (u >> 12));
+            dst[o++] = (char)(0x80u | ((u >> 6) & 0x3Fu));
+            dst[o++] = (char)(0x80u | (u & 0x3Fu));
+        }
+    }
+    dst[o] = 0;
+}
+
 static void g_GetTextExtentPoint32A(void) {              /* (hdc, text, n, &SIZE) */
     dc_t *d = DC(A32(0));
     font_t *f = FONT(d ? d->font : SYSTEM_FONT);
     TTF_Font *t = ttf_of(f);
     int n = (int)A32(2), w = 6 * n, h = 13;
     if (t && n > 0) {
-        char buf[1024];
-        if (n >= (int)sizeof buf) n = sizeof buf - 1;
-        memcpy(buf, APTR(1), (size_t)n), buf[n] = 0;
-        TTF_SizeText(t, buf, &w, &h);
+        char u8[3076];
+        if (n > 1023) n = 1023;
+        cp1252_to_utf8((const char *)APTR(1), n, u8, sizeof u8);
+        TTF_SizeUTF8(t, u8, &w, &h);
         w = scaled(w, hscale(f, t));
         if (f->synth_bold) w += n;                       /* a pixel more per character */
     } else if (t) {
@@ -759,9 +786,9 @@ static void ink_from(uint8_t *ink, int iw, int ih, int x0, SDL_Surface *s) {
         }
     SDL_UnlockSurface(s);
 }
-static SDL_Surface *render(const font_t *f, TTF_Font *t, const char *s) {
+static SDL_Surface *render_utf8(const font_t *f, TTF_Font *t, const char *u8) {
     SDL_Color white = { 255, 255, 255, 255 };
-    return f->crisp ? TTF_RenderText_Solid(t, s, white) : TTF_RenderText_Blended(t, s, white);
+    return f->crisp ? TTF_RenderUTF8_Solid(t, u8, white) : TTF_RenderUTF8_Blended(t, u8, white);
 }
 /* The ink stretched or squeezed across to a width of nw, each new column
  * the average of the old ones it covers. */
@@ -782,20 +809,24 @@ static uint8_t *ink_scale(uint8_t *ink, int iw, int ih, int nw) {
     return out;
 }
 static uint8_t *text_ink(const font_t *f, TTF_Font *t, const char *buf, int n, int *iw, int *ih) {
+    char u8[3076];
+    cp1252_to_utf8(buf, n, u8, sizeof u8);
     int w, h;
-    if (TTF_SizeText(t, buf, &w, &h) != 0) return NULL;
+    if (TTF_SizeUTF8(t, u8, &w, &h) != 0) return NULL;
     *iw = w + (f->synth_bold ? n + 1 : 0), *ih = h;
     uint8_t *ink = (uint8_t *)calloc((size_t)*iw * *ih + 1, 1);
     if (!f->synth_bold) {
-        SDL_Surface *s = render(f, t, buf);
+        SDL_Surface *s = render_utf8(f, t, u8);
         if (s) ink_from(ink, *iw, *ih, 0, s), SDL_FreeSurface(s);
         return ink;
     }
     for (int k = 0, x = 0; k < n; k++) {
-        char one[2] = { buf[k], 0 };
+        char one[8];
+        cp1252_to_utf8(&buf[k], 1, one, sizeof one);
         int adv = 0;
-        if (TTF_GlyphMetrics(t, (uint8_t)buf[k], NULL, NULL, NULL, NULL, &adv) != 0) TTF_SizeText(t, one, &adv, NULL);
-        SDL_Surface *s = render(f, t, one);
+        if (TTF_GlyphMetrics(t, cp1252_to_ucs2((uint8_t)buf[k]), NULL, NULL, NULL, NULL, &adv) != 0)
+            TTF_SizeUTF8(t, one, &adv, NULL);
+        SDL_Surface *s = render_utf8(f, t, one);
         if (s) ink_from(ink, *iw, *ih, x, s), ink_from(ink, *iw, *ih, x + 1, s), SDL_FreeSurface(s);
         x += adv + 1;
     }
@@ -836,11 +867,11 @@ static int text_run(dc_t *d, font_t *f, TTF_Font *t, const char *buf, int n, int
 static int text_width(font_t *f, TTF_Font *t, const char *s, int n) {
     if (n <= 0) return 0;
     if (!t) return 6 * n;
-    char buf[1024];
-    if (n >= (int)sizeof buf) n = sizeof buf - 1;
-    memcpy(buf, s, (size_t)n), buf[n] = 0;
+    char u8[3076];
+    if (n > 1023) n = 1023;
+    cp1252_to_utf8(s, n, u8, sizeof u8);
     int w = 0, h;
-    if (TTF_SizeText(t, buf, &w, &h) != 0) return 6 * n;
+    if (TTF_SizeUTF8(t, u8, &w, &h) != 0) return 6 * n;
     w = scaled(w, hscale(f, t));
     return f->synth_bold ? w + n : w;
 }

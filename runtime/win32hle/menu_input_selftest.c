@@ -356,20 +356,61 @@ int main(void) {
     MEM16(smod + rva + 0x40 + 14) = 1;
     MEM32(smod + rva + 0x40 + 16) = 0x0409u;
     MEM32(smod + rva + 0x40 + 20) = 0x60u;
-    /* Data entry -> UTF-16 string block at RVA 0x200, size 48 */
+    /* Data entry -> UTF-16 string block at RVA 0x200, size 64 */
     MEM32(smod + rva + 0x60 + 0) = 0x200u;
-    MEM32(smod + rva + 0x60 + 4) = 48u;
-    /* 9 empty strings (2 bytes each = 18 bytes), then slot 9: len=5, "Hello" */
+    MEM32(smod + rva + 0x60 + 4) = 64u;
+    /* 9 empty strings (2 bytes each = 18 bytes), slot 9: "Hello", slot 10: CP1252 "A\u2019B\u2014C" */
     uint32_t sblk = smod + 0x200u + 18u;
     MEM16(sblk) = 5;
     const char *hello = "Hello";
     for (int i = 0; i < 5; i++) MEM16(sblk + 2u + 2u * (uint32_t)i) = (uint16_t)hello[i];
+    uint32_t sblk10 = sblk + 12u;
+    static const uint16_t cp_str[5] = { 'A', 0x2019u, 'B', 0x2014u, 'C' };
+    MEM16(sblk10) = 5;
+    for (int i = 0; i < 5; i++) MEM16(sblk10 + 2u + 2u * (uint32_t)i) = cp_str[i];
     hle_module_add("synth_str.dll", smod, rva, 0x300u, 0);
     uint32_t n1 = call("LoadStringA", 4, (uint32_t[]){ smod, 0x89D9u, sbuf, 32 });
     ok("LoadStringA loads normal 16-bit string ID", n1 == 5u && !strcmp((const char *)hle_ptr(sbuf), "Hello"));
     MEM8(sbuf) = 0;
     uint32_t n2 = call("LoadStringA", 4, (uint32_t[]){ smod, 0x289D9u, sbuf, 32 });
     ok("LoadStringA masks high-word flag (0x289D9 -> 0x89D9)", n2 == 5u && !strcmp((const char *)hle_ptr(sbuf), "Hello"));
+    MEM8(sbuf) = 0;
+    uint32_t n3 = call("LoadStringA", 4, (uint32_t[]){ smod, 0x89DAu, sbuf, 32 });
+    const uint8_t *sb = (const uint8_t *)hle_ptr(sbuf);
+    ok("LoadStringA converts UTF-16 smart punctuation to CP1252",
+       n3 == 5u && sb[0] == 'A' && sb[1] == 0x92u && sb[2] == 'B' && sb[3] == 0x97u && sb[4] == 'C' && sb[5] == 0u);
+    {
+        enum { TW = 64, TH = 24 };
+        static uint8_t px_a[TW * TH], px_q[TW * TH];
+        static uint32_t pe[256];
+        for (int i = 0; i < 256; i++) pe[i] = (uint32_t)i * 0x010101u;
+        uint32_t sz = hle_va(hle_alloc(8));
+        uint32_t hdc = hle_gdi_surface_dc(px_a, TW, TH, TW, 8);
+        hle_gdi_dc_palette(hdc, pe);
+        uint32_t fa = hle_guest_strdup("Arial");
+        uint32_t fnt = call("CreateFontA", 14, (uint32_t[]){ (uint32_t)-14, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, fa });
+        call("SelectObject", 2, (uint32_t[]){ hdc, fnt });
+        call("SetTextColor", 2, (uint32_t[]){ hdc, 0x00FFFFFFu });
+        call("SetBkMode", 2, (uint32_t[]){ hdc, 1u });
+        MEM32(sz) = 0; MEM32(sz + 4) = 0;
+        call("GetTextExtentPoint32A", 4, (uint32_t[]){ hdc, sbuf, 5u, sz });
+        if (MEM32(sz) > 0) {
+            ok("GetTextExtentPoint32A measures CP1252 string", MEM32(sz) > 0 && MEM32(sz + 4) > 0);
+            uint32_t apos = hle_va(hle_alloc(2)), qm = hle_va(hle_alloc(2));
+            MEM8(apos) = 0x92u; MEM8(apos + 1) = 0;
+            MEM8(qm) = '?';     MEM8(qm + 1) = 0;
+            memset(px_a, 0, sizeof px_a);
+            call("TextOutA", 5, (uint32_t[]){ hdc, 4, 2, apos, 1u });
+            int ink = 0;
+            for (int i = 0; i < TW * TH; i++) if (px_a[i]) ink++;
+            memcpy(px_q, px_a, sizeof px_q);
+            memset(px_a, 0, sizeof px_a);
+            call("TextOutA", 5, (uint32_t[]){ hdc, 4, 2, qm, 1u });
+            ok("TextOutA renders CP1252 0x92 (curly apostrophe) distinct from '?'",
+               ink > 0 && memcmp(px_q, px_a, sizeof px_a) != 0);
+        }
+        hle_gdi_release_dc(hdc);
+    }
     ok("LoadStringA(smod, -1) returns 0 without crashing",
        call("LoadStringA", 4, (uint32_t[]){ smod, 0xFFFFFFFFu, sbuf, 32 }) == 0u && MEM8(sbuf) == 0);
 

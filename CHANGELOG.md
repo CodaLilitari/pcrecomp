@@ -91,6 +91,11 @@ versions follow [SemVer](https://semver.org/).
   parameters keep their `int (__cdecl *)(...)` form.
 
 ### Fixed
+- win32hle: `LoadStringA` (`module.c`) now converts UTF-16 resource strings to Windows-1252 instead of
+  replacing code points `>= 0x100` with `'?'`, and GDI text measurement/rendering (`gdidc.c`:
+  `GetTextExtentPoint32A`, `TextOutA`, `DrawTextA`/`DrawTextExA`) converts Windows-1252 strings to UTF-8
+  for `SDL_ttf`, fixing smart apostrophes (`’`) and dashes (`–`/`—`) in mission briefings and resource
+  strings. Selftest: `runtime/win32hle/menu_input_selftest.c`.
 - win32hle `dsound.c`: raised secondary buffer limit from 256 to 1,024, added linear interpolation
   for resampled buffers and host streams, restored creation frequency on
   `SetFrequency(DSBFREQUENCY_ORIGINAL)` (`0`), clamped positive volume attenuation to `0`, matched
