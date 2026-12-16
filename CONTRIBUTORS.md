@@ -22,7 +22,7 @@ unwrappers, and the game projects that built them.
 
 ## Contributors
 
-### CodaLilitari ([@CodaLilitari](https://github.com/CodaLilitari)), with Red (Claude, Anthropic) and Muse Code (muse-wonder-full-1.0, Meta)
+### CodaLilitari ([@CodaLilitari](https://github.com/CodaLilitari)), with Red (Claude, Anthropic), Muse Code (muse-wonder-full-1.0, Meta), and Vespera (Antigravity, Google DeepMind)
 The classic Mac OS PowerPC (PEF) front end and the Mac-to-PC name matcher in `tools/pef/`, written by
 Red in CodaLilitari's sessions for Star Wars: Galactic Battlegrounds.
 
@@ -34,6 +34,18 @@ the bring-up named: `GetPriorityClass`, `IsDBCSLeadByte`, `SystemParametersInfoA
 `Get/SetClassLongA`, `IsIconic`/`IsZoomed`, `mciSendCommandA` and `ICInfo`. With them,
 `Battlegrounds.exe`, lifted with the recovered Mac names, runs headless on Linux to its 800x600 main
 menu. Written by Muse Code in CodaLilitari's sessions.
+
+**Galactic Battlegrounds and Clone Campaigns, fully playable on Linux and Windows**: in `tools/lift`
+and `tools/disasm`, protected-mode `fnstenv`/`fldenv`, general shared-epilogue unwinding across
+nested lifted frames, coroutine stack save/restore lifting with `cs:` table jumps, and `.rdata`
+vtable preservation against weak straddling decodes. In `win32hle`, portable guest SEH and landing
+pads (`seh.c`), Win32 `Edit` control overlay painting, double-click synthesis, virtual CD-ROM
+(`hle_set_cdrom`), 16-bit `LoadStringA` ID masking and Windows-1252 text decoding, `GetTempPathA`/
+`GetTempFileNameA` and default `C:` path handling, a clean-room pure-C Ogg Vorbis I decoder and
+portable MCI CD-Audio/WinMM mixer/DirectSound audio pipeline (`vorbis_dec.c`, `mci_cdaudio.c`,
+`winmm.c`, `dsound.c`), a portable POSIX/Winsock2 TCP/IP LAN DirectPlay provider (`dplayx.c`), and
+Windows MinGW64/UCRT64 + 64-bit `HLE_BASED=1` portability and CI workflows, with selftests for each.
+Written by Vespera in CodaLilitari's sessions.
 
 ### Chris Pressland ([@cpressland](https://github.com/cpressland))
 **native32 under Wine** (#55): found why lifted programs could not take a
