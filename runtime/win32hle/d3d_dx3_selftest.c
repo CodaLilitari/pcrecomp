@@ -309,7 +309,15 @@ int main(void) {
     ins(11, 0, 0);
     run(4);
     ok("the game's picture is as it was", at(rt, 3, 3) == 0xF800 && at(rt, 13, 13) == 0);
-    pixels(rt, &p)[13 * p + 13] = 0x07E0;                /* one CPU pixel, after the batch */
+    {                                                    /* one CPU pixel, after the batch, through Lock as a game writes */
+        uint32_t *sd = (uint32_t *)hle_alloc(108);
+        memset(sd, 0, 108);
+        sd[0] = 108;
+        uint32_t lk[5] = { rt, 0, A(sd), 1, 0 }, ul[2] = { rt, 0 };
+        ok("Lock", call("IDirectDrawSurface::Lock", 5, lk) == 0 && sd[9]);
+        ((uint16_t *)hle_ptr(sd[9] + 13u * sd[4]))[13] = 0x07E0;
+        call("IDirectDrawSurface::Unlock", 2, ul);
+    }
     ok("an enhanced frame at the asked size", hle_d3d_enhanced_frame(&epx, &ew, &eh, NULL) && ew == 32 && eh == 32);
     ok("the triangle drawn there too", epx[6 * 32 + 6] == 0xFFFF0000u && epx[7 * 32 + 7] == 0xFFFF0000u);
     ok("the CPU's pixel over it, scaled", epx[26 * 32 + 26] == 0xFF00FF00u && epx[27 * 32 + 27] == 0xFF00FF00u);

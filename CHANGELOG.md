@@ -20,7 +20,14 @@ versions follow [SemVer](https://semver.org/).
   and branches in a buffer, picking, and `SwapTextureHandles` (each answered, and the instructions
   named once on stderr). Hellbender's Direct3D renderer runs on it. `d3d_dx3_selftest.c`.
   `hle_d3d_execute_hook` shows a host each execute buffer, as the game wrote it, before it runs (a
-  recorder, a log).
+  recorder, a log). For a recorder too: `hle_d3d_execute_done_hook`, `hle_d3d_texture_pixels`,
+  `hle_d3d_target_pixels` and `hle_d3d_state`.
+- win32hle d3d: enhanced rendering, `hle_d3d_render_size(w, h)` (the software rasteriser only): each
+  batch drawn again into a target of the host's size, queued beside the game's own, with the CPU's
+  drawing laid over it, and the composite shown through the presenter's new `hle_screen_picture_hook`
+  (`hle_d3d_enhanced_frame` for a host). The CPU's drawing is found where DirectDraw lets the CPU at
+  the target (`Lock`, `Blt`, `BltFast`, `GetDC`, through `hle_dd_sync_hook`), so the comparison runs
+  once per pass of the CPU's, not per polygon. The game's own surfaces are drawn as before.
 - win32hle winmm: waveOut plays. `waveOutWrite`'s buffers go to one of dsound.c's host streams
   (`hle_audio_stream_*`: mixed with DirectSound's, at the master level), and each header comes back
   (`WHDR_DONE`, and the `WOM_DONE` the open asked for: a function, a window's message or an event) when

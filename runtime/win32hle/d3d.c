@@ -81,6 +81,8 @@ typedef struct d3ddev_s {
     surf_t *enh_s, *enh_z;                               /* the scaled target and its z-buffer */
     uint8_t *enh_e;                                      /* enh_t's pixels as the layer left them */
     int enh_fresh;                                       /* enh_e is current (else the next sync paints all) */
+    int enh_drew;                                        /* the layer drew since enh_e was taken */
+    int enh_cpu;                                         /* DirectDraw touched enh_t since the last sync: the CPU may have drawn */
     uint32_t *enh_c;                                     /* the composite, XRGB8888 at the render size */
     unsigned enh_seq;                                    /* the Flips composed */
 } d3ddev_t;
@@ -722,11 +724,24 @@ static int enh_ensure(d3ddev_t *d, surf_t *t) {
     if (d->enh_t) g_enh_dev = d;
     return d->enh_t != NULL;
 }
-/* enh_e becomes the target as it now stands (the layer has just drawn). */
+/* enh_e becomes the target as it now stands: everything in it is in the
+ * scaled target too. */
 static void enh_ack(d3ddev_t *d) {
     surf_t *t = d->enh_t;
     for (int y = 0; y < t->h; y++) memcpy(d->enh_e + (size_t)y * (size_t)t->pitch, t->px + (size_t)y * (size_t)t->pitch, (size_t)t->pitch);
-    d->enh_fresh = 1;
+    d->enh_fresh = 1, d->enh_drew = 0;
+}
+/* Only DirectDraw lets the CPU at the target (Lock, Blt, BltFast, GetDC:
+ * ddraw.c's TOUCH, after it has flushed the queue). So the baseline is taken
+ * there, once the layer has drawn since the last one, and the next batch or
+ * Flip compares against it: once per pass of the CPU's, not per polygon. */
+static void (*g_enh_prev_touch)(surf_t *s);
+static void enh_touch(surf_t *s) {
+    if (g_enh_prev_touch) g_enh_prev_touch(s);
+    d3ddev_t *d = g_enh_dev;
+    if (!d || !d->enh_t || d->enh_t != s) return;
+    if (d->enh_drew) enh_ack(d);
+    d->enh_cpu = 1;
 }
 /* What in src (the target, or the front a Flip just made of it) is not as
  * the layer left it is the CPU's drawing: paint it into the scaled target,
@@ -755,7 +770,7 @@ static void enh_sync(d3ddev_t *d, surf_t *src) {
     if (all) enh_ack(d);
 }
 static void enh_build(d3ddev_t *d, surf_t *src) {
-    enh_sync(d, src);
+    if (d->enh_cpu || !d->enh_fresh) enh_sync(d, src), d->enh_cpu = 0;
     surf_t *s = d->enh_s;
     int fast565 = s->bpp == 16 && s->rmask == 0xF800 && s->gmask == 0x07E0 && s->bmask == 0x001F;
     int fast32 = s->bpp == 32 && s->rmask == 0x00FF0000 && s->gmask == 0x0000FF00 && s->bmask == 0x000000FF;
@@ -800,13 +815,14 @@ static void enh_clear_rect(d3ddev_t *d, surf_t *t, int l, int tp, int r, int b, 
             for (int x = sl; x < sr; x++) ((uint16_t *)(zb->px + (size_t)y * (size_t)zb->pitch))[x] = zv;
     }
 }
-static void enh_after_clear(d3ddev_t *d, surf_t *t) { if (d && d->enh_t == t) enh_ack(d); }
+static void enh_after_clear(d3ddev_t *d, surf_t *t) { if (d && d->enh_t == t) d->enh_drew = 1; }
 static void (*g_enh_prev_flip)(surf_t *front, surf_t *back);
 static void enh_flip(surf_t *front, surf_t *back) {
     d3ddev_t *d = g_enh_dev;
     if (d && d->enh_t && d->enh_t == back && front) {
         enh_build(d, front);                             /* front holds the finished frame */
         enh_ack(d);                                      /* back holds the old front now: the new baseline */
+        d->enh_cpu = 0;
     }
     if (g_enh_prev_flip) g_enh_prev_flip(front, back);
 }
@@ -814,7 +830,7 @@ static int enh_picture(const uint32_t **px, int *w, int *h) { return hle_d3d_enh
 int hle_d3d_enhanced_frame(const uint32_t **px, int *w, int *h, unsigned *seq) {
     d3ddev_t *d = g_enh_dev;
     if (!d || !d->enh_t || !d->enh_c) return 0;
-    if (!d->enh_seq) enh_build(d, d->enh_t);             /* no Flip yet: compose what stands */
+    if (!d->enh_seq) flush(), enh_build(d, d->enh_t);    /* no Flip yet: compose what stands */
     if (px) *px = d->enh_c;
     if (w) *w = g_enh_w;
     if (h) *h = g_enh_h;
@@ -826,6 +842,7 @@ void hle_d3d_render_size(int w, int h) {
     g_enh_w = w, g_enh_h = h;
     if (w) {
         if (hle_dd_flip_hook != enh_flip) g_enh_prev_flip = hle_dd_flip_hook, hle_dd_flip_hook = enh_flip;
+        if (hle_dd_sync_hook != enh_touch) g_enh_prev_touch = hle_dd_sync_hook, hle_dd_sync_hook = enh_touch;
         hle_screen_picture_hook = enh_picture;
     } else if (hle_screen_picture_hook == enh_picture) {
         hle_screen_picture_hook = NULL;
@@ -882,11 +899,16 @@ static void draw(d3ddev_t *d, uint32_t type, uint32_t fvf, const uint8_t *verts,
     mul(vm, d->proj, mvp);
     d->prims++;
     int enh = enh_ensure(d, st.target);
-    if (enh) { flush(); enh_sync(d, st.target); }        /* the CPU's work first: the batch draws over it */
+    if (enh && (d->enh_cpu || !d->enh_fresh)) {          /* the CPU's work first: the batch draws over it */
+        flush(), enh_sync(d, st.target), enh_ack(d);
+        d->enh_cpu = 0;
+    }
     d->tris += emit_prims(d, &st, type, fvf, verts, idx, n, stride, mvp);
     if (!hle_d3d_gpu) hle_dd_mark(st.target);
     if (enh) {
-        flush(), enh_ack(d);
+        /* The same primitives into the scaled target, queued beside the
+         * game's: the rasteriser keeps each command's state, target and all,
+         * and a band of rows has one writer in each target. */
         float kx = (float)g_enh_w / (float)st.target->w, ky = (float)g_enh_h / (float)st.target->h;
         rstate_t st2 = st;
         st2.target = d->enh_s, st2.zbuf = st.zbuf ? d->enh_z : NULL;
@@ -902,7 +924,7 @@ static void draw(d3ddev_t *d, uint32_t type, uint32_t fvf, const uint8_t *verts,
         g_vscale_x = kx, g_vscale_y = ky;
         emit_prims(d, &st2, type, fvf, verts, idx, n, stride, mvp);
         g_vscale_x = g_vscale_y = 1;
-        flush();
+        d->enh_drew = 1;
     }
 }
 static void dv_DrawPrimitive(void) {                     /* (this, type, fvf, verts, count, flags) */
