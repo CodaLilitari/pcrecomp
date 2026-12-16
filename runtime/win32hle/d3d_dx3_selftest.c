@@ -15,7 +15,8 @@
  *     colour key, GetHandle gives the handle TEXTUREHANDLE takes, and
  *     colour keying starts on (COLORKEYENABLE turns it off);
  *   - a bad buffer draws nothing it should not: an instruction running past
- *     the end, a triangle naming vertices never processed.
+ *     the end, a triangle naming vertices never processed;
+ *   - a host's hook sees each buffer before it runs.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -100,6 +101,13 @@ static uint16_t at(uint32_t s, int x, int y) { int p; return pixels(s, &p)[y * p
 
 /* ---- execute buffers ---- */
 static uint32_t g_dev, g_vp, g_eb;
+static int g_hooked;
+static uint32_t g_hook_dev, g_hook_size, g_hook_verts;
+static uint8_t g_hook_first;
+static void on_execute(uint32_t device, const uint8_t *buffer, uint32_t size, const uint32_t *ed) {
+    g_hooked++, g_hook_dev = device, g_hook_size = size, g_hook_verts = ed[2];
+    g_hook_first = buffer[ed[3]];                        /* the first instruction's opcode */
+}
 static uint8_t *g_w, *g_base;                            /* writing into the locked buffer */
 static void ins(uint8_t op, uint8_t size, uint16_t count) { g_w[0] = op, g_w[1] = size, g_w[2] = (uint8_t)count, g_w[3] = (uint8_t)(count >> 8); g_w += 4; }
 static void w32(uint32_t v) { memcpy(g_w, &v, 4); g_w += 4; }
@@ -205,6 +213,7 @@ int main(void) {
     g_eb = MEM32(ce[2]);
 
     /* a flat red triangle over the top left half */
+    hle_d3d_execute_hook = on_execute;
     fill(rt, 0);
     begin();
     tlv(1, 1, 0xFFFF0000u, 0, 0), tlv(15, 1, 0xFFFF0000u, 0, 0), tlv(1, 15, 0xFFFF0000u, 0, 0), tlv(15, 15, 0xFFFF0000u, 0, 0);
@@ -216,6 +225,8 @@ int main(void) {
     run(4);
     ok("the triangle is drawn", at(rt, 3, 3) == 0xF800);
     ok("...and nothing after EXIT", at(rt, 13, 13) == 0);
+    ok("the hook saw the buffer", g_hooked == 1 && g_hook_dev == g_dev && g_hook_size == 4096 && g_hook_verts == 4 && g_hook_first == 9);
+    hle_d3d_execute_hook = NULL;
     uint32_t *back = (uint32_t *)hle_alloc(48);
     memset(back, 0, 48);
     back[0] = 48;

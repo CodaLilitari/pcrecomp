@@ -782,6 +782,9 @@ typedef struct { uint32_t self, size, data; uint32_t ed[12]; } eb_t;   /* data: 
 #define EB(o) ((eb_t *)hle_ptr(MEM32((o) + 8)))
 #define TLV_MAX 65536u                                   /* processed vertices a device keeps */
 static int g_dx3_said;                                   /* once-only notes, by bit */
+/* A host's look at each batch (a recorder, a redraw elsewhere): the execute
+ * buffer as the game wrote it and its D3DEXECUTEDATA, before it runs. */
+void (*hle_d3d_execute_hook)(uint32_t device, const uint8_t *buffer, uint32_t size, const uint32_t *execute_data);
 static void dx3_note(int bit, const char *what) {
     if (!(g_dx3_said & bit)) { g_dx3_said |= bit; fprintf(stderr, "[d3d] DirectX 3: %s\n", what); }
 }
@@ -931,6 +934,7 @@ static void dv1_Execute(void) {                          /* (this, execute buffe
     if (A32(2)) d->viewport = A32(2), VP(A32(2))->device = A32(0);
     if (!d->tlv) d->tlv = (uint8_t *)calloc(TLV_MAX, 32);
     const uint8_t *buf = (const uint8_t *)hle_ptr(e->data);
+    if (hle_d3d_execute_hook) hle_d3d_execute_hook(A32(0), buf, e->size, e->ed);
     uint32_t voff = e->ed[1], vcount = e->ed[2], ioff = e->ed[3], ilen = e->ed[4];
     if (voff > e->size || (uint64_t)voff + (uint64_t)vcount * 32u > e->size) vcount = 0;
     if (ioff > e->size || (uint64_t)ioff + ilen > e->size) ilen = 0;

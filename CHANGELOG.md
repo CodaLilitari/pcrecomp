@@ -19,6 +19,8 @@ versions follow [SemVer](https://semver.org/).
   (`D3DVERTEX`, `D3DLVERTEX`, the matrix and light instructions), points, lines, spans, texture loads
   and branches in a buffer, picking, and `SwapTextureHandles` (each answered, and the instructions
   named once on stderr). Hellbender's Direct3D renderer runs on it. `d3d_dx3_selftest.c`.
+  `hle_d3d_execute_hook` shows a host each execute buffer, as the game wrote it, before it runs (a
+  recorder, a log).
 - win32hle winmm: waveOut plays. `waveOutWrite`'s buffers go to one of dsound.c's host streams
   (`hle_audio_stream_*`: mixed with DirectSound's, at the master level), and each header comes back
   (`WHDR_DONE`, and the `WOM_DONE` the open asked for: a function, a window's message or an event) when

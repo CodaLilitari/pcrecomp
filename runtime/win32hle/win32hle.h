@@ -378,6 +378,11 @@ extern uint32_t (*hle_dd_qi_hook)(const uint8_t *iid);
  * DDCAPS_3D from IDirectDraw::GetCaps. Off by default: a game that sees a 3D
  * device may take another path, so a host asks for it (d3d.c). */
 extern int hle_d3d_dx3;
+/* Called with each DirectX 3 execute buffer as IDirect3DDevice::Execute is
+ * about to run it: the device, the buffer's bytes and size, and its
+ * D3DEXECUTEDATA (12 dwords: vertex offset and count at 1 and 2, the
+ * instructions' offset and length at 3 and 4). For a recorder. */
+extern void (*hle_d3d_execute_hook)(uint32_t device, const uint8_t *buffer, uint32_t size, const uint32_t *execute_data);
 void hle_dsound_register_com(void);                  /* CoCreateInstance(CLSID_DirectSound) (recomp_host_init) */
 /* A host's own sound (a movie's), mixed with the game's buffers: interleaved
  * s16 pushed at its own rate. */
