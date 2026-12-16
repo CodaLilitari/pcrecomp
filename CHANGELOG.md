@@ -6,6 +6,15 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- tools/pef: a classic Mac OS PowerPC (PEF/CFM) front end, and a matcher that carries a Mac port's
+  function names onto the PC exe of the same game. `pef.py` reads the container, unpacks pidata, parses
+  the loader (imports, exports, main/init/term), runs the relocation bytecode, and pulls names out of
+  CodeWarrior traceback tables. `xrefs.py` collects per-function TOC strings (through pooled-string
+  bases), `bl` calls and glue imports. `pe_xrefs.py` does the same from a disasm32 catalog for the PC
+  side. `match.py` pairs functions by unique strings, the call graph, source order (either direction:
+  some builds lay a file out backwards) and gap filling, and writes names for `tools/pe/merge_names.py`.
+  Westlake's Star Wars: Galactic Battlegrounds 1.1.1 carries 8,359 names; on a first pass they name
+  3,308 of the PC v1.1 exe's 7,393 functions. Selftests: `pef.py --selftest`, `match.py --selftest`.
 - native32: MCI `cdaudio` from the player's BIN/CUE (`native32_cdaudio`, `runtime/native32/mcicd32.c`
   with `runtime/cdda`). `mciSendCommandA` to the cdaudio device is answered from the CUE's track table
   (TMSF, MSF and milliseconds; status, play, stop, pause, resume) and the play is mixed into a waveOut

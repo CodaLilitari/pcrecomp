@@ -22,6 +22,10 @@ unwrappers, and the game projects that built them.
 
 ## Contributors
 
+### CodaLilitari ([@CodaLilitari](https://github.com/CodaLilitari)), with Red (Claude, Anthropic)
+The classic Mac OS PowerPC (PEF) front end and the Mac-to-PC name matcher in `tools/pef/`, written by
+Red in CodaLilitari's sessions for Star Wars: Galactic Battlegrounds.
+
 ### Chris Pressland ([@cpressland](https://github.com/cpressland))
 **native32 under Wine** (#55): found why lifted programs could not take a
 callback under Wine. Wine leaves DEP off unless a process asks for it, so the
