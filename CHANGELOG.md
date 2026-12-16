@@ -91,6 +91,14 @@ versions follow [SemVer](https://semver.org/).
   parameters keep their `int (__cdecl *)(...)` form.
 
 ### Fixed
+- tools/disasm/disasm32.py (`find_data_code_pointers`): aligned 3-slot vtable runs in non-resource
+  data sections (`.rdata`/`.data`) whose entries all decode as valid functions outside decoded
+  instruction interiors are now recorded in `table_targets` (matching code-section vtables), so
+  `drop_mid_instruction_entries` keeps real vtable methods placed immediately after inline switch
+  tables without `int3`/`nop` padding and evicts weak bogus data-scan decodes that straddle them
+  (fixes unresolved `ICALL` during in-game unit movement/building commands). Also tightened the
+  `coro_dispatcher and not eh` exit guard in `tools/lift/generate.py`. Selftest:
+  `tools/disasm/disasm32.py --selftest`.
 - win32hle: `LoadStringA` (`module.c`) now converts UTF-16 resource strings to Windows-1252 instead of
   replacing code points `>= 0x100` with `'?'`, and GDI text measurement/rendering (`gdidc.c`:
   `GetTextExtentPoint32A`, `TextOutA`, `DrawTextA`/`DrawTextExA`) converts Windows-1252 strings to UTF-8

@@ -1020,7 +1020,7 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
 
     # With RECOMP_LOCAL_REGS every exit writes the registers back (the macro
     # is empty otherwise), including a body that runs off its closing brace.
-    if coro_dispatcher:
+    if coro_dispatcher and not eh:
         leave = 'g_coro_ret_esp = _saved_coro_esp; RECOMP_EH_LEAVE(); '
     elif has_pad:
         leave = 'RECOMP_EH_LEAVE(); '

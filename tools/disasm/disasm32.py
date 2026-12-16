@@ -796,11 +796,25 @@ class Disassembler:
                     o = m.end()
                     if o + 4 <= len(cd):
                         loads.add(int.from_bytes(cd[o:o + 4], 'little'))
+        probe_cache = {}
+        def _valid_vtable_slot(v):
+            if not (code_start <= v < code_end):
+                return False
+            if v in queued:
+                return True
+            if interior is not None and interior[v - code_start]:
+                return False
+            r = probe_cache.get(v)
+            if r is None:
+                r = probe_cache[v] = self.probes_as_function_body(v)
+            return r
+
         for s in self.sections:
             base = self.image_base + s.virtual_address
             data = self.read_bytes(base, s.raw_size)
             if not data:
                 continue
+            is_rsrc = s.name.lower().startswith('.rsrc')
             for off in range(len(data) - 3):
                 va = int.from_bytes(data[off:off + 4], 'little')
                 if not (code_start <= va < code_end):
@@ -845,7 +859,27 @@ class Disassembler:
                         continue
                     in_code += 1
                 table = s.is_code and run3
-                if va in queued or va in found or va in getattr(self, 'seh_resume', ()):
+                # An aligned 3-slot vtable run in a non-resource data section
+                # (.rdata/.data) where every slot in the run decodes as a valid
+                # function outside already-decoded instruction interiors has the
+                # same standing as a code-section vtable: protect it in
+                # table_targets so drop_mid_instruction_entries evicts any weak
+                # bogus data-scan hit (e.g. a switch table or string fragment
+                # decoded as code) that straddles the vtable method's entry.
+                if not s.is_code and not is_rsrc and off % 4 == 0:
+                    def dslot(o):
+                        return (0 <= o <= len(data) - 4
+                                and _valid_vtable_slot(int.from_bytes(data[o:o + 4], 'little')))
+                    data_table = ((dslot(off - 4) and dslot(off + 4))
+                                  or (dslot(off - 8) and dslot(off - 4))
+                                  or (dslot(off + 4) and dslot(off + 8)))
+                else:
+                    data_table = False
+                if va in queued or va in getattr(self, 'seh_resume', ()):
+                    continue
+                if va in found:
+                    if table or (data_table and _valid_vtable_slot(va)):
+                        self.table_targets.add(va)
                     continue
                 # A vtable slot is a start even where a body decoded from a
                 # GUID before it runs over it (shdocvw 0x20E0AC30, covered by
@@ -865,6 +899,8 @@ class Disassembler:
                     if va % 16 == 0 and self.read_bytes(va - 1, 1) in (b'\x90', b'\xcc'):
                         padded += 1
                         found.add(va)
+                        if data_table:
+                            self.table_targets.add(va)
                     # A table of code pointers can hold a label inside another
                     # handler: the CRT's x87 dispatch (_trandisp) jumps through
                     # {0x0106FA21, 0x0106E7AD, 0x0106E7B2, ...} in Rise of
@@ -878,6 +914,8 @@ class Disassembler:
                              for n in [int.from_bytes(data[o:o + 4], 'little')]):
                         in_run += 1
                         found.add(va)
+                        if data_table:
+                            self.table_targets.add(va)
                     continue
                 # A vtable (three code pointers in a row) inside code outranks
                 # a body decoded from data: riched20's slot 0x20711CA4 names
@@ -889,9 +927,14 @@ class Disassembler:
                     mid += 1
                     continue
                 probed += 1
-                if not self.probes_as_function_body(va):
+                ok = probe_cache.get(va)
+                if ok is None:
+                    ok = probe_cache[va] = self.probes_as_function_body(va)
+                if not ok:
                     rejected += 1
                     continue
+                if data_table:
+                    self.table_targets.add(va)
                 found.add(va)
         if in_code:
             print(f"[*] Data scan: {in_code} pointers in tables inside code sections")
@@ -2167,6 +2210,41 @@ def demo():
                         BASE, [_Sec(".text", 0x1000, 0x400, 0x200, True)])
     hf = hdis.find_functions(BASE + 0x1000, BASE + 0x1200, {}, seeds={BASE + 0x1030})
     assert BASE + 0x1010 in hf, sorted(map(hex, hf))
+
+    # A vtable method in .rdata whose preceding bytes are inline switch/table
+    # data (no 0xCC/0x90 padding) must survive and evict a bogus weak data-scan
+    # hit whose decode straddles its entry byte.
+    # 0x1000: push ebp; mov ebp, esp; pop ebp; ret  (known method 1, 5B + 7B nops)
+    # 0x100c..0x101f: switch table bytes (not 16-aligned; ends with 0x00 at
+    #   0x101f so decoding from 0x100c executes `or al, 0x0c` and then
+    #   `add [ebx+...], cl` straddling 0x1020!)
+    # 0x1020: mov eax, [esp+4]; ret 4 (real vtable method, no prologue, no CC pad)
+    # 0x1030: push ebp; mov ebp, esp; pop ebp; ret  (known method 2)
+    vt_code = (
+        b"\x55\x8b\xec\x5d\xc3" + b"\x90" * 7                 # 0x1000..0x100b (12B)
+        + b"\x0c\x0c" * 9 + b"\x90\x00"                        # 0x100c..0x101f (20B; 0x101f=0x00 straddles 0x1020)
+        + b"\x8b\x44\x24\x04\xc2\x04\x00" + b"\x90" * 9       # 0x1020 (16B real method)
+        + b"\x55\x8b\xec\x5d\xc3" + b"\xcc" * 11              # 0x1030 (16B)
+    )
+    vt_code = vt_code.ljust(0x200, b"\xcc")
+    # .rdata at 0x2000 (file off 0x600):
+    #   vtable [0x1000, 0x1020, 0x1030] followed by a stray pointer to 0x100c
+    vt_rdata = (
+        (BASE + 0x1000).to_bytes(4, "little")
+        + (BASE + 0x1020).to_bytes(4, "little")
+        + (BASE + 0x1030).to_bytes(4, "little")
+        + b"\x00\x00\x00\x00"
+        + (BASE + 0x100c).to_bytes(4, "little")
+    ).ljust(0x100, b"\x00")
+    vdis = Disassembler(
+        b"\x00" * 0x400 + vt_code + vt_rdata,
+        BASE,
+        [_Sec(".text", 0x1000, 0x400, 0x200, True),
+         _Sec(".rdata", 0x2000, 0x600, 0x100, False)],
+    )
+    vf = vdis.find_functions(BASE + 0x1000, BASE + 0x1200, {}, seeds={BASE + 0x1000, BASE + 0x1030})
+    assert BASE + 0x1020 in vf, f"vtable method 0x1020 dropped: {sorted(map(hex, vf))}"
+    assert BASE + 0x100c not in vf, f"bogus table decode 0x100c survived: {sorted(map(hex, vf))}"
 
     print("disasm32.py self-test OK")
 
