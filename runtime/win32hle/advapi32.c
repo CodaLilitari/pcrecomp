@@ -239,10 +239,64 @@ static void c_ret0_2(void) { RET(0, 2); }
 static void c_ret0_3(void) { RET(0, 3); }
 static void c_ret0_4(void) { RET(0, 4); }
 
-/* ---- VERSION: no version resources here ---- */
-static void v_GetFileVersionInfoSizeA(void) { if (A32(1)) MEM32(A32(1)) = 0; hle_set_last_error(1813u); RET(0, 2); }
-static void v_GetFileVersionInfoA(void) { hle_set_last_error(1813u); RET(0, 4); }
-static void v_VerQueryValueA(void) { if (A32(3)) MEM32(A32(3)) = 0; RET(0, 4); }
+/* ---- VERSION: a version block for the system DLLs this layer serves ----
+ * A title may refuse to run until it has read a new-enough version out of
+ * dplayx.dll (Galactic Battlegrounds asks for DirectPlay 6.1a's, by file
+ * version). Those DLLs are this layer, so answer as one fixed version -
+ * 5.3.2600.5512, the XP SP3 build of them - in a well-formed
+ * VS_VERSION_INFO whose root VerQueryValue yields the VS_FIXEDFILEINFO.
+ * Any other file keeps the old answer: no version resource (1813). */
+#define HLE_VER_SIZE 92u            /* header + key + padding + VS_FIXEDFILEINFO */
+#define HLE_VER_FFI  40u            /* offset of the fixed info in the block */
+static int ver_served(const char *path) {
+    static const char *dlls[] = { "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll",
+        "ole32.dll", "shell32.dll", "comctl32.dll", "version.dll", "winmm.dll", "lz32.dll",
+        "wsock32.dll", "ws2_32.dll", "ddraw.dll", "dsound.dll", "dinput.dll", "dinput8.dll",
+        "dplayx.dll", "dplay.dll", "imm32.dll", "msvfw32.dll", 0 };
+    if (!path) return 0;
+    const char *base = path;
+    for (const char *p = path; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
+    for (int i = 0; dlls[i]; i++) {
+        const char *a = base, *b = dlls[i];
+        while (*a && *b && ((*a | 32) == (*b | 32))) { a++; b++; }
+        if (!*a && !*b) return 1;
+    }
+    return 0;
+}
+static void v_GetFileVersionInfoSizeA(void) {   /* (file, &handle) */
+    if (A32(1)) MEM32(A32(1)) = 0;
+    if (ver_served(ASTR(0))) RET(HLE_VER_SIZE, 2);
+    hle_set_last_error(1813u); RET(0, 2);
+}
+static void v_GetFileVersionInfoA(void) {       /* (file, handle, len, data) */
+    uint32_t data = A32(3);
+    if (!data || A32(2) < HLE_VER_SIZE || !ver_served(ASTR(0))) { hle_set_last_error(1813u); RET(0, 4); }
+    uint8_t *b = (uint8_t *)APTR(3);
+    memset(b, 0, HLE_VER_SIZE);
+    MEM16(data) = (uint16_t)HLE_VER_SIZE; MEM16(data + 2) = 52; MEM16(data + 4) = 0;
+    const char *key = "VS_VERSION_INFO";
+    for (int i = 0; key[i]; i++) MEM16(data + 6 + 2 * i) = (uint8_t)key[i];
+    uint32_t f = data + HLE_VER_FFI;
+    MEM32(f) = 0xFEEF04BDu;                     /* dwSignature */
+    MEM32(f + 4) = 0x00010000u;                 /* dwStrucVersion */
+    MEM32(f + 8) = (5u << 16) | 3u;             /* dwFileVersionMS */
+    MEM32(f + 12) = (2600u << 16) | 5512u;      /* dwFileVersionLS */
+    MEM32(f + 16) = MEM32(f + 8); MEM32(f + 20) = MEM32(f + 12);
+    MEM32(f + 24) = 0x3Fu;                      /* dwFileFlagsMask */
+    MEM32(f + 32) = 0x00040004u;                /* dwFileOS: NT, Windows32 */
+    MEM32(f + 36) = 2u;                         /* dwFileType: DLL */
+    RET(1, 4);
+}
+static void v_VerQueryValueA(void) {            /* (block, sub, &out, &len) */
+    const char *sub = ASTR(1);
+    if (A32(0) && sub && !strcmp(sub, "\\") && MEM32(A32(0) + HLE_VER_FFI) == 0xFEEF04BDu) {
+        if (A32(2)) MEM32(A32(2)) = A32(0) + HLE_VER_FFI;
+        if (A32(3)) MEM32(A32(3)) = 52;
+        RET(1, 4);
+    }
+    if (A32(3)) MEM32(A32(3)) = 0;
+    RET(0, 4);
+}
 
 /* ---- SHELL32 ---- */
 static void s_FindExecutableA(void) { if (A32(2)) MEM8(A32(2)) = 0; RET(31u, 3); }   /* SE_ERR_NOASSOC */

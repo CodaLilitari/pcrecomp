@@ -142,7 +142,11 @@ static void m_waveInOpen(void)  { if (A32(0)) MEM32(A32(0)) = 0; RET(MMSYSERR_BA
 static void m_badhandle1(void)  { RET(MMSYSERR_INVALHANDLE, 1); }     /* (h) */
 static void m_badhandle3(void)  { RET(MMSYSERR_INVALHANDLE, 3); }     /* (h, struct, size or flags) */
 
+/* --- Video for Windows (MSVFW32): no codecs here --- */
+static void m_ICInfo(void) { RET(0, 3); }              /* (type, handler, &ICINFO): FALSE, no such codec */
+
 /* --- MCI (CD audio / command strings): not available --- */
+static void m_mciSendCommandA(void)    { RET(MMSYSERR_ERROR, 4); }     /* (id, msg, flags, parms) */
 static void m_mciSendStringA(void)     { RET(MMSYSERR_ERROR, 4); }
 static void m_mciGetErrorStringA(void) { RET(0, 3); }          /* FALSE: no string */
 
@@ -323,6 +327,8 @@ const win32hle_shim win32hle_winmm[] = {
     { "waveInUnprepareHeader",  m_badhandle3 },
     { "waveInAddBuffer",        m_badhandle3 },
     { "waveInGetPosition",      m_badhandle3 },
+    { "ICInfo",                 m_ICInfo },
+    { "mciSendCommandA",        m_mciSendCommandA },
     { "mciSendStringA",         m_mciSendStringA },
     { "mciGetErrorStringA",     m_mciGetErrorStringA },
     { 0, 0 }

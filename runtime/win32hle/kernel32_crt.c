@@ -94,6 +94,7 @@ static void k_SetHandleCount(void){ RET(A32(0), 1); }
 static void k_GetACP(void)  { RET(1252u, 0); }     /* Windows-1252 */
 static void k_GetOEMCP(void){ RET(437u, 0); }
 static void k_IsValidCodePage(void) { uint32_t cp = A32(0); RET(cp == 1252u || cp == 437u || cp == 0u || cp == 1u, 1); }
+static void k_IsDBCSLeadByte(void) { RET(0, 1); }   /* the ANSI/OEM pages served here are single-byte */
 static void k_GetCPInfo(void) {                    /* (cp, &CPINFO) */
     uint8_t *ci = (uint8_t *)APTR(1);
     if (ci) { memset(ci, 0, 20); *(uint32_t *)ci = 1; ci[4] = (uint8_t)'?'; } /* MaxCharSize=1, DefaultChar='?' */
@@ -493,6 +494,7 @@ const win32hle_shim win32hle_kernel32_crt[] = {
     { "GetACP",                       k_GetACP },
     { "GetOEMCP",                     k_GetOEMCP },
     { "IsValidCodePage",              k_IsValidCodePage },
+    { "IsDBCSLeadByte",               k_IsDBCSLeadByte },
     { "GetCPInfo",                    k_GetCPInfo },
     { "GetStringTypeA",               k_GetStringTypeA },
     { "GetStringTypeExA",             k_GetStringTypeExA },

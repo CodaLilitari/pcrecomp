@@ -99,6 +99,7 @@ static void k_GetCommandLineA(void) {
     RET(va, 0);
 }
 static void k_GetCurrentProcess(void)   { RET(0xFFFFFFFFu, 0); }        /* pseudo-handle */
+static void k_GetPriorityClass(void)    { RET(0x00000020u, 1); }        /* NORMAL_PRIORITY_CLASS */
 static void k_GetCurrentProcessId(void) { RET((uint32_t)getpid(), 0); }
 static void k_ExitProcess(void)         { fprintf(stderr, "[win32hle] ExitProcess(%u)\n", A32(0)); hle_exit((int)A32(0)); }
 static void k_TerminateProcess(void) {
@@ -692,6 +693,7 @@ const win32hle_shim win32hle_kernel32[] = {
     { "SetCommTimeouts",    k_fail_2 },
     { "DeviceIoControl",    k_fail_8 },
     { "GetOverlappedResult",k_fail_4 },
+    { "GetPriorityClass",   k_GetPriorityClass },
     { "SetPriorityClass",   k_ret1_2 },
     { "SetErrorMode",       k_ret1_1 },
     { 0, 0 }

@@ -6,6 +6,16 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- win32hle: Galactic Battlegrounds (2001, Genie engine) boots headless on Linux to its main menu:
+  9,736 functions lifted with the recovered Mac names, an 800x600x8 menu frame as proof. What it
+  needed: a local DirectPlay session (`runtime/win32hle/dplayx.c`, IDirectPlay/IDirectPlay4A and
+  the lobby; connections and sessions enumerate empty - the wire protocol stays native32's),
+  a served file version for the system DLLs the layer implements (VERSION in advapi32.c: one
+  VS_VERSION_INFO, 5.3.2600.5512, so a startup check for "DirectPlay 6.1a or higher" passes),
+  and the single calls the run named one at a time: GetPriorityClass, IsDBCSLeadByte,
+  SystemParametersInfoA, Get/SetClassLongA, IsIconic/IsZoomed, mciSendCommandA and ICInfo.
+  Selftest: `runtime/win32hle/dplayx_selftest.c` (create by ordinal, the v4 QueryInterface,
+  caps, a player, the version readback).
 - tools/pef: a classic Mac OS PowerPC (PEF/CFM) front end, and a matcher that carries a Mac port's
   function names onto the PC exe of the same game. `pef.py` reads the container, unpacks pidata, parses
   the loader (imports, exports, main/init/term), runs the relocation bytecode, and pulls names out of

@@ -121,7 +121,8 @@
 enum { K_GUEST, K_DEFAULT, K_DIALOG, K_BUTTON, K_STATIC, K_EDIT, K_LISTBOX, K_COMBOBOX, K_SCROLLBAR,
        K_TRACKBAR, K_PROGRESS, K_HOTKEY, K_LISTVIEW };
 #define MAX_CLASSES 64
-static struct { char name[64]; uint32_t proc, style, extra, hinst, cursor; int kind; } g_cls[MAX_CLASSES];
+static struct { char name[64]; uint32_t proc, style, extra, hinst, cursor; int kind;
+                uint32_t clong[18]; uint8_t cbytes[64]; } g_cls[MAX_CLASSES];   /* Get/SetClassLong store */
 static int g_ncls;
 
 /* ---- windows ---- */
@@ -1608,6 +1609,34 @@ static void u_GetClassInfoA(void) {                      /* (hinst, name, &WNDCL
     MEM32(wc + 16) = g_cls[i].hinst, MEM32(wc + 36) = A32(1);
     RET(1, 3);
 }
+/* Get/SetClassLongA: the class words of a window's class. The window proc,
+ * style and instance are the class record's own fields; the other negative
+ * indices and the class extra bytes live in the record's store. A new
+ * WNDPROC applies to windows created later, as on Windows. */
+static uint32_t class_long(win_t *x, int index, int set, uint32_t value) {
+    if (!x || x->cls < 0) return 0;
+    uint32_t *slot;
+    switch (index) {
+    case -24: slot = &g_cls[x->cls].proc; break;        /* GCL_WNDPROC */
+    case -26: slot = &g_cls[x->cls].style; break;       /* GCL_STYLE */
+    case -16: slot = &g_cls[x->cls].hinst; break;       /* GCL_HMODULE */
+    case -12: slot = &g_cls[x->cls].cursor; break;      /* GCL_HCURSOR */
+    default:
+        if (index >= 0) {
+            if (index < 0 || index + 4 > (int)sizeof g_cls[x->cls].cbytes) return 0;
+            uint32_t old; memcpy(&old, g_cls[x->cls].cbytes + index, 4);
+            if (set) memcpy(g_cls[x->cls].cbytes + index, &value, 4);
+            return old;
+        }
+        if (-index / 2 >= (int)(sizeof g_cls[x->cls].clong / 4)) return 0;
+        slot = &g_cls[x->cls].clong[-index / 2];
+    }
+    uint32_t old = *slot;
+    if (set) *slot = value;
+    return old;
+}
+static void u_GetClassLongA(void) { RET(class_long(W(A32(0)), (int)A32(1), 0, 0), 2); }
+static void u_SetClassLongA(void) { RET(class_long(W(A32(0)), (int)A32(1), 1, A32(2)), 3); }
 static void u_CreateWindowExA(void) {
     builtin_classes();
     RET(hle_create_window(A32(0), STR_OR_ATOM(1), ASTR(2), A32(3), (int)A32(4), (int)A32(5), (int)A32(6), (int)A32(7),
@@ -1617,6 +1646,8 @@ static void u_DestroyWindow(void) { int ok = W(A32(0)) != NULL; destroy(A32(0));
 static void u_IsWindow(void) { RET(W(A32(0)) != NULL, 1); }
 static void u_IsWindowVisible(void) { win_t *x = W(A32(0)); RET(x && visible(x), 1); }
 static void u_IsWindowEnabled(void) { win_t *x = W(A32(0)); RET(x && !(x->style & WS_DISABLED), 1); }
+static void u_IsIconic(void) { win_t *x = W(A32(0)); RET(x && (x->style & 0x20000000u) != 0, 1); }   /* WS_MINIMIZE */
+static void u_IsZoomed(void) { win_t *x = W(A32(0)); RET(x && (x->style & 0x01000000u) != 0, 1); }   /* WS_MAXIMIZE */
 static void u_EnableWindow(void) {
     win_t *x = W(A32(0));
     if (!x) RET(0, 2);
@@ -2104,6 +2135,34 @@ static void m_ret0_4(void) { RET(0, 4); }
 static void m_ret1_2(void) { RET(1, 2); }
 static void m_ret0_5(void) { RET(0, 5); }
 
+/* SystemParametersInfoA: the desktop settings a game reads (and a few it
+ * sets, accepted and forgotten). An action not served here fails cleanly
+ * and says so once, so a title that needs it names it. */
+static void u_SystemParametersInfoA(void) {           /* (action, uiparam, pvparam, winini) */
+    uint32_t pv = A32(2);
+    switch (A32(0)) {
+    case 48:                                          /* SPI_GETWORKAREA */
+        if (pv) put_rect(pv, 0, 0, g_screen_w, g_screen_h);
+        RET(1, 4);
+    case 16: case 17:                                 /* SPI_GET/SETSCREENSAVEACTIVE */
+        if (A32(0) == 16 && pv) MEM8(pv) = 0;
+        RET(1, 4);
+    case 59: case 60:                                 /* SPI_GET/SETMOUSESPEED */
+        if (A32(0) == 59 && pv) MEM32(pv) = 10;
+        RET(1, 4);
+    case 104:                                         /* SPI_GETSCREENREADER */
+        if (pv) MEM8(pv) = 0;
+        RET(1, 4);
+    case 8193: RET(1, 4);                             /* SPI_SETFLATMENU */
+    default:
+        { static uint32_t seen[16]; static int nseen;
+          int known = 0; for (int i = 0; i < nseen; i++) known |= seen[i] == A32(0);
+          if (!known && nseen < 16) { seen[nseen++] = A32(0);
+              fprintf(stderr, "[user32] SystemParametersInfoA action %u not served\n", A32(0)); } }
+        RET(0, 4);
+    }
+}
+
 /* GetSystemMetrics: the screen is the game's display mode. */
 static void u_GetSystemMetrics(void) {
     switch (A32(0)) {
@@ -2530,12 +2589,13 @@ const win32hle_shim win32hle_user32[] = {
     { "SetActiveWindow", u_SetActiveWindow }, { "SetForegroundWindow", u_SetForegroundWindow },
     { "BringWindowToTop", u_BringWindowToTop }, { "EnableWindow", u_EnableWindow },
     { "IsWindowEnabled", u_IsWindowEnabled }, { "IsWindowVisible", u_IsWindowVisible }, { "IsWindow", u_IsWindow },
+    { "IsIconic", u_IsIconic }, { "IsZoomed", u_IsZoomed },
     { "SetWindowPos", u_SetWindowPos }, { "MoveWindow", u_MoveWindow },
     { "BeginDeferWindowPos", u_BeginDeferWindowPos }, { "DeferWindowPos", u_DeferWindowPos },
     { "EndDeferWindowPos", u_EndDeferWindowPos },
     { "SetWindowLongA", u_SetWindowLongA }, { "GetWindowLongA", u_GetWindowLongA },
     { "GetWindowContextHelpId", u_GetWindowContextHelpId }, { "GetMenu", u_GetMenu },
-    { "GetSystemMetrics", u_GetSystemMetrics }, { "GetClientRect", u_GetClientRect },
+    { "GetSystemMetrics", u_GetSystemMetrics }, { "SystemParametersInfoA", u_SystemParametersInfoA }, { "GetClientRect", u_GetClientRect },
     { "GetWindowRect", u_GetWindowRect }, { "ClientToScreen", u_ClientToScreen },
     { "ScreenToClient", u_ScreenToClient }, { "MapWindowPoints", u_MapWindowPoints },
     { "WindowFromPoint", u_WindowFromPoint }, { "ChildWindowFromPoint", u_ChildWindowFromPoint },
@@ -2544,6 +2604,7 @@ const win32hle_shim win32hle_user32[] = {
     { "BeginPaint", u_BeginPaint }, { "EndPaint", u_EndPaint },
     { "MessageBoxA", u_MessageBoxA }, { "MessageBoxIndirectA", u_MessageBoxIndirectA },
     { "RegisterClassA", u_RegisterClassA }, { "RegisterClassExA", u_RegisterClassExA },
+    { "GetClassLongA", u_GetClassLongA }, { "SetClassLongA", u_SetClassLongA },
     { "GetClassInfoA", u_GetClassInfoA }, { "GetClassNameA", u_GetClassNameA },
     { "CreateWindowExA", u_CreateWindowExA }, { "DefWindowProcA", u_DefWindowProcA },
     { "DefFrameProcA", u_DefFrameProcA }, { "DefMDIChildProcA", u_DefMDIChildProcA },
