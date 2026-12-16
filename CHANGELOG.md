@@ -6,6 +6,11 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- win32hle: virtual CD-ROM drive support (`hle_set_cdrom`) surfaced across `GetLogicalDrives`,
+  `GetLogicalDriveStringsA`, `GetDriveTypeA` (`DRIVE_CDROM`), and `GetVolumeInformationA` (volume label and
+  `CDFS`), plus missing menu/edit shims (`GetCaretBlinkTime`, `GetDoubleClickTime`,
+  `IsClipboardFormatAvailable`, `GetLastActivePopup`, `GetWindowThreadProcessId`, `SetSysColors`,
+  `ImmGetOpenStatus`, `ImmGetDefaultIMEWnd`, `CreateICA`, `WinExec`). Selftest: `menu_input_selftest.c`.
 - win32hle: Galactic Battlegrounds (2001, Genie engine) boots headless on Linux to its main menu:
   9,736 functions lifted with the recovered Mac names, an 800x600x8 menu frame as proof. What it
   needed: a local DirectPlay session (`runtime/win32hle/dplayx.c`, IDirectPlay/IDirectPlay4A and
@@ -38,6 +43,10 @@ versions follow [SemVer](https://semver.org/).
   parameters keep their `int (__cdecl *)(...)` form.
 
 ### Fixed
+- win32hle: standard Win32 `Edit` child controls now paint onto the active screen surface (DirectDraw primary
+  or GDI window surface) via `WM_CTLCOLOREDIT`, stay overlaid across primary blits while visible (with text,
+  selection highlight, and focus caret), and synthesize `WM_LBUTTONDBLCLK`/`WM_RBUTTONDBLCLK`/`WM_MBUTTONDBLCLK`
+  for classes with `CS_DBLCLKS`. Selftest: `menu_input_selftest.c`.
 - win32hle: GDI text on 8-bit surfaces. `TextOutA` drew only at 16 and 32 bits, and `DrawTextA` never drew,
   so a palettised game's menus came up without their text (Galactic Battlegrounds' main menu at
   800x600x8). An 8bpp surface's DC now takes its palette (its own, or the primary's for an offscreen

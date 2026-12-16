@@ -458,11 +458,20 @@ static void k_GetSystemInfo(void) {                /* SYSTEM_INFO, 36 bytes */
     }
     RETV(1);
 }
-static void k_GetLogicalDriveStringsA(void) {          /* (n, buf): "C:\" "Z:\" */
-    static const char s[] = "C:\\\0Z:\\\0";
-    if (A32(0) < sizeof s) RET((uint32_t)sizeof s, 2);
-    memcpy(APTR(1), s, sizeof s);
-    RET((uint32_t)sizeof s - 1, 2);
+static void k_GetLogicalDriveStringsA(void) {          /* (n, buf): "C:\" ... */
+    char s[26 * 4 + 2];
+    uint32_t mask = hle_drive_mask(), len = 0;
+    for (int i = 0; i < 26; i++) {
+        if (!(mask & (1u << i))) continue;
+        s[len++] = (char)('A' + i);
+        s[len++] = ':';
+        s[len++] = '\\';
+        s[len++] = '\0';
+    }
+    s[len++] = '\0';
+    if (A32(0) < len) RET(len, 2);
+    if (A32(1)) memcpy(APTR(1), s, len);
+    RET(len - 1u, 2);
 }
 static void k_GetTempFileNameA(void) {                   /* (dir, prefix, unique, out) */
     static unsigned n;
@@ -470,7 +479,7 @@ static void k_GetTempFileNameA(void) {                   /* (dir, prefix, unique
     snprintf(ASTR(3), 260, "%s\\%.3s%04X.TMP", ASTR(0) ? ASTR(0) : ".", ASTR(1) ? ASTR(1) : "", u);
     RET(u, 4);
 }
-static void k_GetLogicalDrives(void){ RET(0x4u | (1u << 25), 0); } /* C: and Z: */
+static void k_GetLogicalDrives(void) { RET(hle_drive_mask(), 0); }
 static void k_GetWindowsDirectoryA(void) { snprintf(ASTR(0), A32(1), "C:\\WINDOWS"); RET(10, 2); }
 static void k_GetSystemDirectoryA(void)  { snprintf(ASTR(0), A32(1), "C:\\WINDOWS\\SYSTEM32"); RET(19, 2); }
 static void k_GetTempPathA(void) { snprintf(ASTR(1), A32(0), "C:\\WINDOWS\\TEMP\\"); RET(16, 2); }

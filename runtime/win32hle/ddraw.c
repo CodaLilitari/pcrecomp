@@ -112,6 +112,13 @@ int hle_dd_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, const
     if (seq) *seq = g_frame_seq;
     return 1;
 }
+int hle_dd_primary_pixels(uint8_t **px, int *w, int *h, int *pitch, int *bpp, const uint32_t **palette) {
+    surf_t *s = g_primary;
+    if (!s || !s->px) return 0;
+    *px = s->px, *w = s->w, *h = s->h, *pitch = s->pitch, *bpp = s->bpp;
+    *palette = s->palette ? P(s->palette)->entries : NULL;
+    return 1;
+}
 /* A surface object's pixels, for a host that reads the game's surfaces
  * (an HD layer, a recorder): 0 if obj is not one of ours. */
 int hle_dd_surface_pixels(uint32_t obj, uint8_t **px, int *w, int *h, int *pitch, int *bpp) {
@@ -511,10 +518,12 @@ uint32_t (*hle_dd_qi_hook)(const uint8_t *iid);
 /* On Windows the primary is the screen: what the game puts there shows at
  * once, pumping messages or not. A presenter that wants the same hears of
  * each change here (screen.c). */
+void (*hle_dd_primary_overlay_hook)(void);
 void (*hle_dd_primary_hook)(void);
 static void mark(surf_t *d) {
     d->gen++;
     if (d != g_primary) return;
+    if (hle_dd_primary_overlay_hook) hle_dd_primary_overlay_hook();
     g_frame_seq++;
     if (hle_dd_primary_hook) hle_dd_primary_hook();
 }

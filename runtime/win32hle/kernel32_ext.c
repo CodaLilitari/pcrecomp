@@ -603,22 +603,23 @@ static void k_GetDiskFreeSpaceExA(void) {
 }
 
 static void k_GetVolumeInformationA(void) {              /* (root, name, nameN, &serial, &maxComp, &flags, fs, fsN) */
+    const char *root = ASTR(0);
     char *name = ASTR(1), *fs = ASTR(6);
-    if (name && A32(2)) snprintf(name, A32(2), "%s", "HLE");
+    const char *label = (root && *root) ? hle_drive_label(root[0]) : "HLE";
+    uint32_t dtype = (root && *root) ? hle_drive_type(root[0]) : 3u;
+    if (name && A32(2)) snprintf(name, A32(2), "%s", label);
     if (A32(3)) MEM32(A32(3)) = 0x1234ABCDu;
     if (A32(4)) MEM32(A32(4)) = 255;
     if (A32(5)) MEM32(A32(5)) = 0x3u;                    /* case-sensitive search, case-preserved names */
-    if (fs && A32(7)) snprintf(fs, A32(7), "%s", "NTFS");
+    if (fs && A32(7)) snprintf(fs, A32(7), "%s", dtype == 5u ? "CDFS" : "NTFS");
     RET(1, 8);
 }
-/* DRIVE_FIXED for a mapped drive (and Z:), DRIVE_NO_ROOT_DIR otherwise: so a
- * scan for a CD-ROM finds none. */
+/* DRIVE_CDROM when configured with hle_set_cdrom, DRIVE_FIXED for other mapped
+ * drives (and Z:), DRIVE_NO_ROOT_DIR otherwise. */
 static void k_GetDriveTypeA(void) {
     const char *r = ASTR(0);
-    char path[16], host[1024];
     if (!r || !*r) RET(3u, 1);
-    snprintf(path, sizeof path, "%c:\\", r[0]);
-    RET(hle_host_path(path, host, sizeof host) && host[0] ? 3u : 1u, 1);
+    RET(hle_drive_type(r[0]), 1);
 }
 
 /* ---- .ini profile: a minimal reader/writer over a flat key=value file ----
@@ -854,6 +855,11 @@ static void k_CreateToolhelp32Snapshot(void) { hle_set_last_error(5); RET(INVALI
 static void k_Process32First(void) { hle_set_last_error(18); RET(0, 2); }                     /* ERROR_NO_MORE_FILES */
 static void k_OpenProcess(void) { hle_set_last_error(5); RET(0, 3); }
 
+static void k_WinExec(void) {
+    fprintf(stderr, "[kernel32] WinExec(\"%s\", %u) (ignored)\n", ASTR(0) ? ASTR(0) : "", A32(1));
+    RET(33u, 2);
+}
+
 const win32hle_shim win32hle_kernel32_ext[] = {
     { "GetProcessAffinityMask", k_GetProcessAffinityMask }, { "SetProcessAffinityMask", k_SetProcessAffinityMask },
     { "CreateToolhelp32Snapshot", k_CreateToolhelp32Snapshot }, { "Process32First", k_Process32First },
@@ -904,5 +910,6 @@ const win32hle_shim win32hle_kernel32_ext[] = {
     { "GetPrivateProfileStringA",   k_GetPrivateProfileStringA },
     { "GetPrivateProfileIntA",      k_GetPrivateProfileIntA },
     { "WritePrivateProfileStringA", k_WritePrivateProfileStringA },
+    { "WinExec",                    k_WinExec },
     { 0, 0 }
 };
