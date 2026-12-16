@@ -34,6 +34,7 @@ void recomp_host_init(void) {
     win32hle_register(win32hle_bink);
     win32hle_register(win32hle_mss);
     hle_dsound_register_com();
+    hle_seh_init();
 }
 
 static int boot(const char *path, uint32_t (*resolve)(const char *)) {

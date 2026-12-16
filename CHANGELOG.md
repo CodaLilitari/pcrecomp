@@ -6,6 +6,12 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- win32hle: portable guest SEH and EH landing-pad support (`runtime/win32hle/seh.c`). Provides the
+  `recomp_eh_push`/`pop`/`owner`/`resume`/`find` landing-pad stack (retiring external `eh_shim.c`
+  stubs), wires `recomp_eh_jump_hook` and `recomp_trap_hook`, and implements `RaiseException`,
+  `RtlUnwind`, `SetUnhandledExceptionFilter`, and `UnhandledExceptionFilter` walking guest `fs:[0]`
+  with portable 32-bit `EXCEPTION_RECORD`/`CONTEXT` layouts across 32-bit flat and 64-bit
+  `HLE_BASED=1` builds. Selftest: `runtime/win32hle/seh_selftest.c`.
 - win32hle: virtual CD-ROM drive support (`hle_set_cdrom`) surfaced across `GetLogicalDrives`,
   `GetLogicalDriveStringsA`, `GetDriveTypeA` (`DRIVE_CDROM`), and `GetVolumeInformationA` (volume label and
   `CDFS`), plus missing menu/edit shims (`GetCaretBlinkTime`, `GetDoubleClickTime`,
@@ -53,6 +59,11 @@ versions follow [SemVer](https://semver.org/).
   parameters keep their `int (__cdecl *)(...)` form.
 
 ### Fixed
+- win32hle `hle_path.c`: default unmapped explicit `C:\...` paths to a writable directory (`cwd`
+  if writable, else `TMPDIR`/`TEMP`/`TMP` or `/tmp`) instead of failing with an empty path, matching
+  `GetLogicalDrives()` advertising `C:` and fixing the `WinMain` error-exit crash in Galactic
+  Battlegrounds (`sub_00637597`), which called `fprintf(fopen("C:\\error.txt", "wt+"), ...)` without
+  checking for `NULL`.
 - win32hle: standard Win32 `Edit` child controls now paint onto the active screen surface (DirectDraw primary
   or GDI window surface) via `WM_CTLCOLOREDIT`, stay overlaid across primary blits while visible (with text,
   selection highlight, and focus caret), and synthesize `WM_LBUTTONDBLCLK`/`WM_RBUTTONDBLCLK`/`WM_MBUTTONDBLCLK`

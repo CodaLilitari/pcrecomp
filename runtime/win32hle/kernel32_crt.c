@@ -485,15 +485,7 @@ static void k_GetSystemDirectoryA(void)  { snprintf(ASTR(0), A32(1), "C:\\WINDOW
 static void k_GetTempPathA(void) { snprintf(ASTR(1), A32(0), "C:\\WINDOWS\\TEMP\\"); RET(16, 2); }
 static void k_GetComputerNameA(void) { if (A32(1) && MEM32(A32(1)) > 5) { strcpy(ASTR(0), "HLEPC"); MEM32(A32(1)) = 5; RET(1, 2); } RET(0, 2); }
 
-/* --- SEH / error hooks: the startup installs these --- */
-static void k_SetUnhandledExceptionFilter(void) { RET(0, 1); }
-static void k_UnhandledExceptionFilter(void)    { RET(0, 1); }  /* EXCEPTION_CONTINUE_SEARCH */
-static void k_RtlUnwind(void)      { RETV(4); }                 /* no guest SEH unwinding yet */
-static void k_RaiseException(void) {
-    fprintf(stderr, "[win32hle] RaiseException(0x%08X) from guest 0x%08X: guest exceptions are not handled\n",
-            A32(0), g_cur_func);
-    hle_exit(3);
-}
+/* --- SEH / error hooks: implemented in seh.c --- */
 static void k_LoadModule(void)    { RET(2u, 2); }               /* file not found */
 
 const win32hle_shim win32hle_kernel32_crt[] = {
@@ -540,10 +532,10 @@ const win32hle_shim win32hle_kernel32_crt[] = {
     { "GetSystemDirectoryA",          k_GetSystemDirectoryA },
     { "GetTempPathA",                 k_GetTempPathA },
     { "GetComputerNameA",             k_GetComputerNameA },
-    { "SetUnhandledExceptionFilter",  k_SetUnhandledExceptionFilter },
-    { "UnhandledExceptionFilter",     k_UnhandledExceptionFilter },
-    { "RtlUnwind",                    k_RtlUnwind },
-    { "RaiseException",               k_RaiseException },
+    { "SetUnhandledExceptionFilter",  hle_seh_SetUnhandledExceptionFilter },
+    { "UnhandledExceptionFilter",     hle_seh_UnhandledExceptionFilter },
+    { "RtlUnwind",                    hle_seh_RtlUnwind },
+    { "RaiseException",               hle_seh_RaiseException },
     { "LoadModule",                   k_LoadModule },
     { "CreateThread",                 k_CreateThread },
     { "ResumeThread",                 k_ResumeThread },
