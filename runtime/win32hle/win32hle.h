@@ -445,4 +445,12 @@ void     hle_com_AddRef(void);
 void     hle_com_Release(void);
 void     hle_guid_string(const uint8_t *guid, char *out);   /* 39 bytes: {...} */
 
+/* ---- guest SEH / EH landing-pad support (seh.c) ---- */
+void hle_seh_init(void);
+void hle_seh_SetUnhandledExceptionFilter(void);
+void hle_seh_UnhandledExceptionFilter(void);
+void hle_seh_RtlUnwind(void);
+void hle_seh_RaiseException(void);
+recomp_ehframe_t *recomp_eh_find(uint32_t va, uint32_t ebp);
+
 #endif /* WIN32HLE_H */

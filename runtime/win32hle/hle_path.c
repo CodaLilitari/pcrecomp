@@ -296,13 +296,34 @@ int hle_host_path(const char *guest, char *out, size_t n) {
 /* The game's own path for guest, ignoring any overlay. */
 int hle_host_path_base(const char *guest, char *out, size_t n) { return host_path_plain(guest, out, n); }
 
+/* Fallback root for explicit C:\... paths when no host called hle_set_drive('C', ...).
+ * Win32 guests assume C: exists (GetLogicalDrives reports C: and Z:, and games
+ * write logs like C:\error.txt without checking fopen() for NULL). Uses cwd if
+ * writable, otherwise TMPDIR/TEMP/TMP or /tmp. */
+static const char *default_c_root(char *buf, size_t n) {
+    if (getcwd(buf, n) && access(buf, W_OK) == 0) {
+        for (char *q = buf; *q; q++) if (*q == '\\') *q = '/';
+        return buf;
+    }
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = getenv("TEMP");
+    if (!tmp || !*tmp) tmp = getenv("TMP");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    snprintf(buf, n, "%s", tmp);
+    for (char *q = buf; *q; q++) if (*q == '\\') *q = '/';
+    return buf;
+}
+
 static int host_path_plain(const char *guest, char *out, size_t n) {
     out[0] = 0;
     if (!guest) return 0;
     const char *p = guest;
     const char *anchor = NULL;
+    char cbuf[768];
     if (((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':') {
-        const char *root = drive_root((p[0] | 0x20) - 'a');
+        int drv = (p[0] | 0x20) - 'a';
+        const char *root = drive_root(drv);
+        if (!root && drv == 'c' - 'a') root = default_c_root(cbuf, sizeof cbuf);
         if (!root) return 0;
         anchor = *root ? root : "/";
         snprintf(out, n, "%s", anchor);

@@ -68,6 +68,7 @@ is written for all of these:
 | `kernel32.c` | process, heap (sized blocks), virtual memory, time, critical sections, events, mutexes, waits, TLS, the console/serial calls a game links |
 | `kernel32_ext.c` | files on descriptors, `FindFirstFileA`, attributes, file times, disks, `.ini` profiles |
 | `kernel32_crt.c` | what an MSVC CRT asks on its way to `WinMain`: std handles, codepage 1252, locale (the wide calls answer `ERROR_CALL_NOT_IMPLEMENTED`, as on Windows 95), environment, threads |
+| `seh.c` | portable guest SEH (`RaiseException`, `RtlUnwind`, `SetUnhandledExceptionFilter`, `UnhandledExceptionFilter`) walking guest `fs:[0]` with 32-bit `EXCEPTION_RECORD`/`CONTEXT`, plus the `recomp_eh_*` landing-pad stack and `recomp_eh_jump_hook` / `recomp_trap_hook` |
 | `user32.c` | a window manager without a display: windows, classes, the message queue with `WM_PAINT`/`WM_TIMER` generated, focus/capture/activation, dialogs from templates (modal and not), and the standard controls (button, static, edit, list and combo boxes with owner-draw, trackbar, progress, hotkey) |
 | `gdi32.c`, `gdidc.c` | DIBs and `StretchDIBits` into a framebuffer; device contexts, fonts (TrueType through SDL2_ttf, Liberation for Arial/MS Sans Serif, a game's own through `AddFontResourceA`, smoothed as the font's `gasp` table says, synthetic bold and italic) and `TextOutA` into a surface; DIB sections selected into DCs and blitted between depths, clip rectangles, and the *window surface* a GDI game's window DCs draw into (`hle_gdi_window_surface`) |
 | `ddraw.c`, `ddraw_int.h` | DirectDraw in software: `IDirectDraw`/`2`/`4`, surfaces 1–4 (lock, blit with colour fill, colour key and stretch, flip; each surface's own pixel format, z-buffers attached beside the flip chain, mipmap chains), palettes, clippers, a virtual display mode |
@@ -113,8 +114,8 @@ What a title still brings:
   Blowfish cipher, a COM server in the game folder), registered ahead of
   these with `win32hle_register` or `hle_com_register_class`.
 
-Not here: guest SEH and C++ exceptions (`RaiseException` ends the run),
-DirectX past DirectX 6's DirectDraw and Direct3D and DirectSound 1, Direct3D
+Not here: hardware fault trapping into guest SEH (only software `RaiseException`
+and `RECOMP_TRAP` are dispatched), DirectX past DirectX 6's DirectDraw and Direct3D and DirectSound 1, Direct3D
 lighting and multitexturing, and drawing anything through GDI but text.
 
 ## Building the selftests

@@ -6,6 +6,12 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- win32hle: portable guest SEH and EH landing-pad support (`runtime/win32hle/seh.c`). Provides the
+  `recomp_eh_push`/`pop`/`owner`/`resume`/`find` landing-pad stack (retiring external `eh_shim.c`
+  stubs), wires `recomp_eh_jump_hook` and `recomp_trap_hook`, and implements `RaiseException`,
+  `RtlUnwind`, `SetUnhandledExceptionFilter`, and `UnhandledExceptionFilter` walking guest `fs:[0]`
+  with portable 32-bit `EXCEPTION_RECORD`/`CONTEXT` layouts across 32-bit flat and 64-bit
+  `HLE_BASED=1` builds. Selftest: `runtime/win32hle/seh_selftest.c`.
 - tools/lift (`lift32.py`, `lift32_cpu.py`) and runtimes (`recomp_types.h`, `cpu.h`): protected-mode
   28-byte x87 FPU environment save/restore (`fnstenv`/`fstenv` and `fldenv`). `fnstenv` writes the
   7-dword environment image (pre-mask FCW, FSW, FTW, FIP, FCS/FOP, FDP, FDS) and masks all six
@@ -44,6 +50,11 @@ versions follow [SemVer](https://semver.org/).
   parameters keep their `int (__cdecl *)(...)` form.
 
 ### Fixed
+- win32hle `hle_path.c`: default unmapped explicit `C:\...` paths to a writable directory (`cwd`
+  if writable, else `TMPDIR`/`TEMP`/`TMP` or `/tmp`) instead of failing with an empty path, matching
+  `GetLogicalDrives()` advertising `C:` and fixing the `WinMain` error-exit crash in Galactic
+  Battlegrounds (`sub_00637597`), which called `fprintf(fopen("C:\\error.txt", "wt+"), ...)` without
+  checking for `NULL`.
 - tools/lift (`drive32.py`, `generate.py`, `lift32.py`) and `recomp_types.h`: general shared-epilogue
   unwinding across nested lifted frames. `stack_profile()` and `shared_epilogue_plan()` detect
   shared epilogues (bodies whose `ret` pops an ancestor's frame or follows a non-local `esp`
