@@ -6,6 +6,11 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- win32hle: virtual CD-ROM drive support (`hle_set_cdrom`) surfaced across `GetLogicalDrives`,
+  `GetLogicalDriveStringsA`, `GetDriveTypeA` (`DRIVE_CDROM`), and `GetVolumeInformationA` (volume label and
+  `CDFS`), plus missing menu/edit shims (`GetCaretBlinkTime`, `GetDoubleClickTime`,
+  `IsClipboardFormatAvailable`, `GetLastActivePopup`, `GetWindowThreadProcessId`, `SetSysColors`,
+  `ImmGetOpenStatus`, `ImmGetDefaultIMEWnd`, `CreateICA`, `WinExec`). Selftest: `menu_input_selftest.c`.
 - CI workflow (`.github/workflows/ci.yml`) running `tools/audit_repo.py`, `tools/pef` selftests,
   `tools/lift` unit tests, and `runtime/win32hle` selftests on Linux (32-bit flat, 64-bit based,
   and 64-bit fixed `RECOMP_MEM_BASE`) and Windows (`x86_64` MinGW64), with an optional
@@ -48,6 +53,10 @@ versions follow [SemVer](https://semver.org/).
   parameters keep their `int (__cdecl *)(...)` form.
 
 ### Fixed
+- win32hle: standard Win32 `Edit` child controls now paint onto the active screen surface (DirectDraw primary
+  or GDI window surface) via `WM_CTLCOLOREDIT`, stay overlaid across primary blits while visible (with text,
+  selection highlight, and focus caret), and synthesize `WM_LBUTTONDBLCLK`/`WM_RBUTTONDBLCLK`/`WM_MBUTTONDBLCLK`
+  for classes with `CS_DBLCLKS`. Selftest: `menu_input_selftest.c`.
 - tools/lift (`drive32.py`, `generate.py`, `lift32.py`) and `recomp_types.h`: general shared-epilogue
   unwinding across nested lifted frames. `stack_profile()` and `shared_epilogue_plan()` detect
   shared epilogues (bodies whose `ret` pops an ancestor's frame or follows a non-local `esp`

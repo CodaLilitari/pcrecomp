@@ -80,9 +80,12 @@
 #define WM_LBUTTONDBLCLK   0x0203u
 #define WM_RBUTTONDOWN     0x0204u
 #define WM_RBUTTONUP       0x0205u
+#define WM_RBUTTONDBLCLK   0x0206u
 #define WM_MBUTTONDOWN     0x0207u
 #define WM_MBUTTONUP       0x0208u
+#define WM_MBUTTONDBLCLK   0x0209u
 #define WM_CAPTURECHANGED  0x0215u
+#define CS_DBLCLKS         0x0008u
 
 #define WS_CHILD       0x40000000u
 #define WS_VISIBLE     0x10000000u
@@ -142,6 +145,8 @@ typedef struct {
     /* the built-in controls' state */
     int state, check, pos, rmin, rmax, cursel, top, item_h, sel0, sel1, limit, dropped, tracking;
     int sel_h, drop_h;                   /* a combo box: its selection field, and its height dropped */
+    uint32_t edit_fg, edit_bg, edit_brush;
+    int edit_bkmode, edit_painted;       /* cached WM_CTLCOLOREDIT styling for primary-blit redraw */
     struct item { char *text; uint32_t data; } *items;
     int nitems, citems;
 } win_t;
@@ -745,12 +750,16 @@ void (*hle_input_hook)(void);                           /* the input state chang
  * relative axes read it. A cursor that moves counts; one put somewhere
  * (SetCursorPos, hle_input_cursor) does not, as on Windows. */
 static int g_raw_x, g_raw_y;
+static struct { uint32_t hwnd, time; int x, y, was_dbl; } g_dblclk[3];
 void hle_input_mouse(uint32_t message, int sx, int sy) {
     g_raw_x += sx - g_cursor_x, g_raw_y += sy - g_cursor_y;
     g_cursor_x = sx, g_cursor_y = sy;
-    uint32_t vk = message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ? 1 : message == WM_RBUTTONDOWN || message == WM_RBUTTONUP ? 2
-                : message == WM_MBUTTONDOWN || message == WM_MBUTTONUP ? 4 : 0;
-    int down = message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN;
+    uint32_t vk = message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_LBUTTONDBLCLK ? 1
+                : message == WM_RBUTTONDOWN || message == WM_RBUTTONUP || message == WM_RBUTTONDBLCLK ? 2
+                : message == WM_MBUTTONDOWN || message == WM_MBUTTONUP || message == WM_MBUTTONDBLCLK ? 4 : 0;
+    int down = message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK
+            || message == WM_RBUTTONDOWN || message == WM_RBUTTONDBLCLK
+            || message == WM_MBUTTONDOWN || message == WM_MBUTTONDBLCLK;
     if (vk) g_keys[vk] = down ? (uint8_t)(0x80 | ((g_keys[vk] & 1) ^ 1)) : (uint8_t)(g_keys[vk] & 1);
     int cx, cy;
     uint32_t t;
@@ -760,6 +769,24 @@ void hle_input_mouse(uint32_t message, int sx, int sy) {
         t = g_capture, cx = sx - ox, cy = sy - oy;
     } else {
         t = hle_window_at(sx, sy, &cx, &cy);
+    }
+    /* Synthesize WM_*BUTTONDBLCLK when a window's class has CS_DBLCLKS and two
+     * clicks land on the same window within 500 ms and the 4x4 double-click box. */
+    if (t && (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN)) {
+        int bi = message == WM_LBUTTONDOWN ? 0 : message == WM_RBUTTONDOWN ? 1 : 2;
+        uint32_t now = hle_ticks_ms();
+        win_t *tw = W(t);
+        int cs_dbl = tw && tw->cls >= 0 && (g_cls[tw->cls].style & CS_DBLCLKS);
+        int dx = sx - g_dblclk[bi].x, dy = sy - g_dblclk[bi].y;
+        if (dx < 0) dx = -dx;
+        if (dy < 0) dy = -dy;
+        if (cs_dbl && !g_dblclk[bi].was_dbl && g_dblclk[bi].hwnd == t
+            && (uint32_t)(now - g_dblclk[bi].time) <= 500u && dx <= 2 && dy <= 2) {
+            message += 2u;   /* WM_*BUTTONDOWN -> WM_*BUTTONDBLCLK */
+            g_dblclk[bi].was_dbl = 1;
+        } else {
+            g_dblclk[bi].hwnd = t, g_dblclk[bi].time = now, g_dblclk[bi].x = sx, g_dblclk[bi].y = sy, g_dblclk[bi].was_dbl = 0;
+        }
     }
     /* DirectInput hears of it whether or not a window is there to message
      * (a game reading the mouse before its window, or over none of it) */
@@ -984,6 +1011,45 @@ static uint32_t static_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
     }
 }
 
+static int g_in_edit_paint;
+static void edit_paint_one(win_t *x, int from_wm_paint) {
+    if (!x || !visible(x) || x->w <= 0 || x->h <= 0 || g_in_edit_paint) return;
+    int ox, oy, is_dd = 0;
+    origin(x, &ox, &oy);
+    uint32_t dc = hle_gdi_control_dc(ox, oy, x->w, x->h, &is_dd);
+    if (!dc) return;
+    g_in_edit_paint = 1;
+    uint32_t h = x->hwnd, hbrush = x->edit_brush;
+    if (from_wm_paint) {
+        hbrush = x->parent ? hle_send(x->parent, 0x0133u /* WM_CTLCOLOREDIT */, dc, h) : 0;
+        x = W(h);
+        if (x) {
+            hle_gdi_dc_colors(dc, &x->edit_fg, &x->edit_bg, &x->edit_bkmode, 0);
+            x->edit_brush = hbrush;
+            x->edit_painted = 1;
+        }
+    } else if (x->edit_painted) {
+        hle_gdi_dc_colors(dc, &x->edit_fg, &x->edit_bg, &x->edit_bkmode, 1);
+    }
+    if (x) {
+        hle_gdi_paint_edit(dc, x->w, x->h, x->font, hbrush, x->text, x->sel0, x->sel1,
+                           g_focus == h && !(x->style & 0x800u), (x->style & 0x20u) != 0,
+                           (x->style & 4u) != 0);
+    }
+    hle_gdi_release_dc(dc);
+    g_in_edit_paint = 0;
+    if (from_wm_paint) {
+        if (is_dd) hle_dd_touch(); else hle_gdi_window_touched();
+    }
+}
+static void edit_overlay_hook(void) {
+    if (g_in_edit_paint) return;
+    for (int i = 0; i < MAX_WIN; i++) {
+        win_t *x = &g_win[i];
+        if (x->used && x->kind == K_EDIT && x->edit_painted && visible(x)) edit_paint_one(x, 0);
+    }
+}
+
 static uint32_t edit_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
     uint32_t h = x->hwnd;
     switch (m) {
@@ -1024,7 +1090,8 @@ static uint32_t edit_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
         invalidate(x, 0);
         return 0;
     }
-    case WM_LBUTTONDOWN: set_focus(h); return 0;
+    case WM_LBUTTONDOWN: set_focus(h); x->sel0 = x->sel1 = (int)strlen(x->text); invalidate(x, 0); return 0;
+    case WM_LBUTTONDBLCLK: set_focus(h); x->sel0 = 0; x->sel1 = (int)strlen(x->text); invalidate(x, 0); return 0;
     case WM_SETFOCUS: notify(x, 0x0100u); invalidate(x, 0); return 0;   /* EN_SETFOCUS */
     case WM_KILLFOCUS: notify(x, 0x0200u); invalidate(x, 0); return 0;  /* EN_KILLFOCUS */
     case 0x00B0u:                                        /* EM_GETSEL */
@@ -1033,10 +1100,11 @@ static uint32_t edit_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
         return (uint32_t)x->sel0 | (uint32_t)x->sel1 << 16;
     case 0x00B1u: {                                      /* EM_SETSEL */
         int n = (int)strlen(x->text), a = (int)w, b = (int)l;
-        if (a < 0) { x->sel0 = x->sel1 = n; return 0; }
+        if (a < 0) { x->sel0 = x->sel1 = n; invalidate(x, 0); return 0; }
         if (b < 0 || b > n) b = n;
         if (a > n) a = n;
         x->sel0 = a < b ? a : b, x->sel1 = a < b ? b : a;
+        invalidate(x, 0);
         return 0;
     }
     case 0x00C2u: {                                      /* EM_REPLACESEL */
@@ -1045,15 +1113,42 @@ static uint32_t edit_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
         snprintf(tmp, sizeof tmp, "%.*s%s%s", x->sel0, x->text, s ? s : "", x->text + x->sel1);
         x->sel0 += s ? (int)strlen(s) : 0, x->sel1 = x->sel0;
         snprintf(x->text, sizeof x->text, "%s", tmp);
+        invalidate(x, 0);
         notify(x, 0x0300u);
         return 0;
     }
+    case 0x00C4u: {                                      /* EM_GETLINE */
+        if (!l) return 0;
+        uint16_t maxc = MEM16(l);
+        size_t n = strlen(x->text);
+        if (n > maxc) n = maxc;
+        if (n) memcpy(hle_ptr(l), x->text, n);
+        return (uint32_t)n;
+    }
+    case 0x00C1u: return (uint32_t)strlen(x->text);      /* EM_LINELENGTH */
+    case 0x00C9u: return 0;                              /* EM_LINEFROMCHAR */
+    case 0x00BBu: return 0;                              /* EM_LINEINDEX */
+    case 0x00CEu: return 0;                              /* EM_GETFIRSTVISIBLELINE */
+    case 0x00D3u: return 0;                              /* EM_SETMARGINS */
     case 0x00C5u: x->limit = w ? (int)w : 0x7FFFFFFE; return 0;   /* EM_LIMITTEXT */
     case 0x00D5u: return (uint32_t)x->limit;             /* EM_GETLIMITTEXT */
     case 0x00CFu: if (w) x->style |= 0x800u; else x->style &= ~0x800u; return 1;   /* EM_SETREADONLY */
     case 0x00B8u: return 0;                              /* EM_GETMODIFY */
     case 0x00BAu: return 1;                              /* EM_GETLINECOUNT */
-    case WM_PAINT: x->inval = 0; return 0;
+    case 0x0303u:                                        /* WM_CLEAR */
+        if (!(x->style & 0x800u) && x->sel1 > x->sel0) {
+            size_t n = strlen(x->text);
+            memmove(x->text + x->sel0, x->text + x->sel1, n - (size_t)x->sel1 + 1);
+            x->sel1 = x->sel0;
+            invalidate(x, 0);
+            notify(x, 0x0300u);
+        }
+        return 0;
+    case WM_PAINT:
+        x->inval = 0;
+        hle_dd_primary_overlay_hook = edit_overlay_hook;
+        edit_paint_one(x, 1);
+        return 0;
     default: return def_proc(h, m, w, l);
     }
 }
@@ -1343,8 +1438,8 @@ static void builtin_classes(void) {
     add_class("#32770", hle_resolve("hle.Dialog"), 0, 30, 0, K_DIALOG);
     add_class("Button", hle_resolve("hle.Button"), 0, 0, 0, K_BUTTON);
     add_class("Static", hle_resolve("hle.Static"), 0, 0, 0, K_STATIC);
-    add_class("Edit", hle_resolve("hle.Edit"), 0, 0, 0, K_EDIT);
-    add_class("ListBox", hle_resolve("hle.ListBox"), 0, 0, 0, K_LISTBOX);
+    add_class("Edit", hle_resolve("hle.Edit"), CS_DBLCLKS, 0, 0, K_EDIT);
+    add_class("ListBox", hle_resolve("hle.ListBox"), CS_DBLCLKS, 0, 0, K_LISTBOX);
     add_class("ComboBox", hle_resolve("hle.ComboBox"), 0, 0, 0, K_COMBOBOX);
     add_class("ScrollBar", hle_resolve("hle.DefWindowProc"), 0, 0, 0, K_SCROLLBAR);
     add_class("msctls_trackbar32", hle_resolve("hle.Trackbar"), 0, 0, 0, K_TRACKBAR);
@@ -2040,6 +2135,16 @@ static void u_CloseClipboard(void) { RET(1, 0); }
 static void u_EmptyClipboard(void) { g_clip = 0; RET(1, 0); }
 static void u_SetClipboardData(void) { if (A32(0) == 1) g_clip = A32(1); RET(A32(1), 2); }   /* CF_TEXT */
 static void u_GetClipboardData(void) { RET(A32(0) == 1 ? g_clip : 0, 1); }
+static void u_IsClipboardFormatAvailable(void) { RET(A32(0) == 1 && g_clip != 0, 1); }
+static void u_GetCaretBlinkTime(void) { RET(500u, 0); }
+static void u_GetDoubleClickTime(void) { RET(500u, 0); }
+static void u_GetLastActivePopup(void) { RET(A32(0), 1); }
+static void u_GetWindowThreadProcessId(void) {
+    win_t *x = W(A32(0));
+    if (A32(1)) MEM32(A32(1)) = 1u;
+    RET(x && x->thread ? x->thread : hle_thread_id(), 2);
+}
+static void u_SetSysColors(void) { RET(1, 3); }
 static void u_ShowCursor(void) { RET((uint32_t)(A32(0) ? ++g_cursor_shown : --g_cursor_shown), 1); }
 int hle_cursor_shown(void) { return g_cursor_shown >= 0; }   /* ShowCursor's count, as Windows reads it */
 /* The cursor the guest last set. Shown only where a host says the game does
@@ -2603,6 +2708,10 @@ const win32hle_shim win32hle_user32[] = {
     { "TrackPopupMenu", u_TrackPopupMenu },
     { "GetCursor", u_GetCursor }, { "OpenClipboard", u_OpenClipboard }, { "CloseClipboard", u_CloseClipboard },
     { "EmptyClipboard", u_EmptyClipboard }, { "SetClipboardData", u_SetClipboardData }, { "GetClipboardData", u_GetClipboardData },
+    { "IsClipboardFormatAvailable", u_IsClipboardFormatAvailable },
+    { "GetCaretBlinkTime", u_GetCaretBlinkTime }, { "GetDoubleClickTime", u_GetDoubleClickTime },
+    { "GetLastActivePopup", u_GetLastActivePopup }, { "GetWindowThreadProcessId", u_GetWindowThreadProcessId },
+    { "SetSysColors", u_SetSysColors },
     { "SetCursor", u_SetCursor }, { "ShowCursor", u_ShowCursor }, { "ClipCursor", u_ClipCursor },
     { "GetCursorPos", u_GetCursorPos }, { "SetCursorPos", u_SetCursorPos },
     { "GetDesktopWindow", u_GetDesktopWindow }, { "GetParent", u_GetParent }, { "GetWindow", u_GetWindow },
@@ -2659,7 +2768,8 @@ const win32hle_shim win32hle_user32[] = {
     { "LockWindowUpdate", u_LockWindowUpdate }, { "GetSysColor", u_GetSysColor },
     { "ChildWindowFromPointEx", u_ChildWindowFromPointEx },
     { "ImmGetContext", m_ret0_1 }, { "ImmAssociateContext", m_ret0_2 }, { "ImmNotifyIME", m_ret0_4 },
-    { "ImmSetOpenStatus", m_ret1_2 }, { "ImmGetCompositionStringA", m_ret0_4 }, { "ImmGetCandidateListA", m_ret0_4 },
+    { "ImmSetOpenStatus", m_ret1_2 }, { "ImmGetOpenStatus", m_ret0_1 }, { "ImmGetDefaultIMEWnd", m_ret0_1 },
+    { "ImmGetCompositionStringA", m_ret0_4 }, { "ImmGetCandidateListA", m_ret0_4 },
     { "ImmReleaseContext", m_ret1_2 },
     { "DrawTextA", u_DrawTextA }, { "DrawTextExA", u_DrawTextExA }, { "wsprintfA", u_wsprintfA }, { "wvsprintfA", u_wvsprintfA },
     { 0, 0 }

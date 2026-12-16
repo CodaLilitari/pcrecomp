@@ -248,6 +248,10 @@ void     hle_handle_set_closer(int type, void (*fn)(void *));
  * (Z: is /), either slash separates, and components match without case.
  * hle_host_path returns 1 when the path exists. */
 void hle_set_drive(char letter, const char *host_root);
+void hle_set_cdrom(char letter, const char *host_root, const char *volume_label);
+uint32_t hle_drive_mask(void);
+uint32_t hle_drive_type(char letter);
+const char *hle_drive_label(char letter);
 int  hle_host_path(const char *guest, char *out, size_t n);
 /* A mod's folder over the game's: reads look in overlay first, writes go
  * there, directory listings show both (hle_path.c). NULL turns it off. */
@@ -322,6 +326,10 @@ void     hle_gdi_dc_palette(uint32_t hdc, const uint32_t *entries);   /* an 8bpp
 /* DrawText into hdc within the RECT at guest address rect (DT_ flags; DT_CALCRECT measures):
  * the text's height. Margins and tab width are DrawTextEx's; 0 for DrawText. */
 uint32_t hle_gdi_draw_text(uint32_t hdc, const char *s, int n, uint32_t rect, uint32_t fmt, int lmargin, int rmargin, int tabchars);
+uint32_t hle_gdi_control_dc(int ox, int oy, int w, int h, int *is_dd);
+void     hle_gdi_dc_colors(uint32_t hdc, uint32_t *fg, uint32_t *bg, int *bkmode, int set);
+void     hle_gdi_paint_edit(uint32_t hdc, int w, int h, uint32_t hfont, uint32_t hbrush,
+                            const char *text, int sel0, int sel1, int focused, int password, int multiline);
 extern const win32hle_shim win32hle_user32[];
 extern const win32hle_shim win32hle_winmm[];
 extern const win32hle_shim win32hle_lz32[];          /* LZOpenFileA & co: SZDD expanded in memory (lz32.c) */
@@ -337,8 +345,10 @@ extern const win32hle_shim win32hle_dplayx[];         /* DirectPlay: a local ses
 /* The primary surface, for a presenter: 0 until there is one. seq changes
  * when its pixels or palette may have. */
 int  hle_dd_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, const uint32_t **palette, unsigned *seq);
+int  hle_dd_primary_pixels(uint8_t **px, int *w, int *h, int *pitch, int *bpp, const uint32_t **palette);
 void hle_dd_mode(int *w, int *h, int *bpp);
 void hle_dd_touch(void);                 /* the host wrote the primary: mark it as a guest blit would */
+extern void (*hle_dd_primary_overlay_hook)(void);    /* called after primary pixels change, before presenting (child EDIT controls) */
 extern void (*hle_dd_primary_hook)(void);            /* the primary's pixels or palette changed (a blit, an Unlock, a Flip) */
 int  hle_dd_flipping(void);                          /* 1 inside that hook for a Flip: a frame to show, each one */
 int  hle_dd_surface_pixels(uint32_t obj, uint8_t **px, int *w, int *h, int *pitch, int *bpp);   /* 0: not a surface */

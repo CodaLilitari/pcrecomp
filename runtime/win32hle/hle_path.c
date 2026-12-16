@@ -33,12 +33,48 @@
 #include "win32hle.h"
 
 static char *g_drive[26];
+static uint32_t g_drive_type[26];       /* 0: default (DRIVE_FIXED if mapped), 5: DRIVE_CDROM */
+static char *g_drive_label[26];
 
 void hle_set_drive(char letter, const char *host_root) {
     int i = (letter | 0x20) - 'a';
     if (i < 0 || i >= 26) return;
     free(g_drive[i]);
     g_drive[i] = host_root ? realpath(host_root, NULL) : NULL;
+    g_drive_type[i] = 0;
+    free(g_drive_label[i]);
+    g_drive_label[i] = NULL;
+}
+
+void hle_set_cdrom(char letter, const char *host_root, const char *volume_label) {
+    int i = (letter | 0x20) - 'a';
+    if (i < 0 || i >= 26) return;
+    hle_set_drive(letter, host_root);
+    if (g_drive[i]) {
+        g_drive_type[i] = 5u;           /* DRIVE_CDROM */
+        if (volume_label && *volume_label) g_drive_label[i] = strdup(volume_label);
+    }
+}
+
+uint32_t hle_drive_mask(void) {
+    uint32_t mask = (1u << 2) | (1u << 25);   /* C: and Z: */
+    for (int i = 0; i < 26; i++)
+        if (g_drive[i]) mask |= 1u << i;
+    return mask;
+}
+
+uint32_t hle_drive_type(char letter) {
+    int i = (letter | 0x20) - 'a';
+    if (i < 0 || i >= 26) return 1u;    /* DRIVE_NO_ROOT_DIR */
+    if (g_drive_type[i]) return g_drive_type[i];
+    if (g_drive[i] || i == 'z' - 'a') return 3u;   /* DRIVE_FIXED */
+    return 1u;
+}
+
+const char *hle_drive_label(char letter) {
+    int i = (letter | 0x20) - 'a';
+    if (i >= 0 && i < 26 && g_drive_label[i]) return g_drive_label[i];
+    return "HLE";
 }
 
 static const char *drive_root(int i) {

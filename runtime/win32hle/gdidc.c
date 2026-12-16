@@ -587,6 +587,7 @@ static void g_CreateBitmap(void) {                       /* (w, h, planes, bpp, 
 
 /* ---- DCs ---- */
 static void g_GetDC(void)     { RET(hle_gdi_window_dc(), 1); }   /* a window's: the window surface, if the host set one */
+static void g_CreateICA(void) { RET(new_dc(), 4); }              /* information context for font/text measurement */
 static void g_ReleaseDC(void) { hle_gdi_release_dc(A32(1)); RET(1, 2); }
 static void g_SaveDC(void)    { dc_t *d = DC(A32(0)); if (d) g_saved[d - g_dc] = *d; RET(d ? 1u : 0u, 1); }
 static void g_RestoreDC(void) { dc_t *d = DC(A32(0)); if (d && g_saved[d - g_dc].used) *d = g_saved[d - g_dc]; RET(d ? 1u : 0u, 2); }
@@ -981,6 +982,132 @@ static void g_FillRect(void) {                           /* (hdc, &RECT, hbrush)
         rectfill(d, (int)MEM32(rc), (int)MEM32(rc + 4), (int)MEM32(rc + 8), (int)MEM32(rc + 12), b->color);
     RET(1, 3);
 }
+
+/* A DC bound to the live screen surface (DirectDraw primary, or the GDI window
+ * surface) offset and clipped to a child control's screen rectangle. */
+uint32_t hle_gdi_control_dc(int ox, int oy, int w, int h, int *is_dd) {
+    uint8_t *px = NULL;
+    const uint32_t *pal = NULL;
+    int sw = 0, sh = 0, pitch = 0, bpp = 0, dd = 0;
+    if (hle_dd_primary_pixels(&px, &sw, &sh, &pitch, &bpp, &pal)) {
+        dd = 1;
+    } else if (g_win_px) {
+        px = g_win_px, sw = g_win_w, sh = g_win_h, pitch = g_win_pitch, bpp = g_win_bpp;
+    } else {
+        return 0;
+    }
+    uint32_t hdc = new_dc();
+    dc_t *d = DC(hdc);
+    if (!d) return 0;
+    d->px = px, d->w = sw, d->h = sh, d->pitch = pitch, d->bpp = bpp, d->pe = pal, d->win = !dd;
+    d->vox = ox, d->voy = oy;
+    d->clip = 1, d->cl = ox, d->ct = oy, d->cr = ox + w, d->cb = oy + h;
+    if (is_dd) *is_dd = dd;
+    return hdc;
+}
+void hle_gdi_dc_colors(uint32_t hdc, uint32_t *fg, uint32_t *bg, int *bkmode, int set) {
+    dc_t *d = DC(hdc);
+    if (!d) return;
+    if (set) {
+        if (fg) d->text = *fg;
+        if (bg) d->bk = *bg;
+        if (bkmode) d->bkmode = *bkmode;
+    } else {
+        if (fg) *fg = d->text;
+        if (bg) *bg = d->bk;
+        if (bkmode) *bkmode = d->bkmode;
+    }
+}
+void hle_gdi_paint_edit(uint32_t hdc, int w, int h, uint32_t hfont, uint32_t hbrush,
+                        const char *text, int sel0, int sel1, int focused, int password, int multiline) {
+    dc_t *d = DC(hdc);
+    if (!d || !d->px || (d->bpp != 8 && d->bpp != 16 && d->bpp != 32)) return;
+    gobj_t *b = hbrush ? GOBJ(hbrush) : NULL;
+    uint32_t bg_cr = (b && b->type == GO_BRUSH && b->style != HS_HOLLOW) ? b->color : d->bk;
+    if ((b && b->type == GO_BRUSH && b->style != HS_HOLLOW) || d->bkmode == OPAQUE)
+        rectfill(d, 0, 0, w, h, bg_cr);
+    if (hfont >= FONT_BASE && hfont <= SYSTEM_FONT) d->font = hfont;
+    font_t *f = FONT(d->font);
+    TTF_Font *t = ttf_of(f);
+    if (!t) return;
+    int lh = TTF_FontHeight(t);
+    if (lh < 1) lh = 13;
+    int len = text ? (int)strlen(text) : 0;
+    if (len > 511) len = 511;
+    char disp[512];
+    for (int i = 0; i < len; i++) disp[i] = (password && text[i] != '\r' && text[i] != '\n') ? '*' : text[i];
+    disp[len] = 0;
+    if (sel0 < 0) sel0 = 0;
+    if (sel0 > len) sel0 = len;
+    if (sel1 < sel0) sel1 = sel0;
+    if (sel1 > len) sel1 = len;
+
+    int saved_bk = d->bkmode;
+    uint32_t fg_cr = d->text;
+    d->bkmode = TRANSPARENT;
+
+    if (!multiline) {
+        int ty = h > lh ? (h - lh) / 2 : 0;
+        int caret_px = text_width(f, t, disp, sel0);
+        int scroll = 0;
+        if (caret_px + 4 > w) scroll = caret_px + 4 - w;
+        int x0 = 2 - scroll;
+        if (sel1 > sel0) {
+            int s0x = x0 + text_width(f, t, disp, sel0);
+            int s1x = x0 + text_width(f, t, disp, sel1);
+            if (s1x > s0x) rectfill(d, s0x, ty, s1x, ty + lh, fg_cr);
+            if (sel0 > 0) {
+                char pre[512];
+                memcpy(pre, disp, (size_t)sel0); pre[sel0] = 0;
+                text_run(d, f, t, pre, sel0, x0 + d->vox - d->wox, ty + d->voy - d->woy, 0);
+            }
+            {
+                char mid[512];
+                int mn = sel1 - sel0;
+                memcpy(mid, disp + sel0, (size_t)mn); mid[mn] = 0;
+                d->text = bg_cr;
+                text_run(d, f, t, mid, mn, s0x + d->vox - d->wox, ty + d->voy - d->woy, 0);
+                d->text = fg_cr;
+            }
+            if (sel1 < len) {
+                text_run(d, f, t, disp + sel1, len - sel1, s1x + d->vox - d->wox, ty + d->voy - d->woy, 0);
+            }
+        } else if (len > 0) {
+            text_run(d, f, t, disp, len, x0 + d->vox - d->wox, ty + d->voy - d->woy, 0);
+        }
+        if (focused) {
+            int cx = x0 + caret_px;
+            if (cx < 0) cx = 0;
+            if (cx >= w) cx = w - 1;
+            rectfill(d, cx, ty, cx + 1, ty + lh, fg_cr);
+        }
+    } else {
+        int y = 1, pos = 0, caret_drawn = 0;
+        while (pos <= len) {
+            int e = pos;
+            while (e < len && disp[e] != '\n') e++;
+            int line_end = (e > pos && disp[e - 1] == '\r') ? e - 1 : e;
+            int ln = line_end - pos;
+            if (ln > 0) {
+                char line[512];
+                memcpy(line, disp + pos, (size_t)ln); line[ln] = 0;
+                text_run(d, f, t, line, ln, 2 + d->vox - d->wox, y + d->voy - d->woy, 0);
+            }
+            if (focused && !caret_drawn && sel0 >= pos && sel0 <= e) {
+                int rel = sel0 > line_end ? line_end - pos : sel0 - pos;
+                int cx = 2 + text_width(f, t, disp + pos, rel);
+                if (cx >= w) cx = w - 1;
+                rectfill(d, cx, y, cx + 1, y + lh, fg_cr);
+                caret_drawn = 1;
+            }
+            y += lh;
+            if (e >= len) break;
+            pos = e + 1;
+        }
+    }
+    d->bkmode = saved_bk;
+    d->text = fg_cr;
+}
 static void g_FrameRect(void) {                          /* (hdc, &RECT, hbrush): 1px border */
     dc_t *d = DC(A32(0)); uint32_t rc = A32(1); gobj_t *b = GOBJ(A32(2));
     if (d && rc && b) {
@@ -1071,7 +1198,7 @@ const win32hle_shim win32hle_gdidc[] = {
     { "RemoveFontResourceA", g_RemoveFontResourceA },
     { "CreateRectRgn", g_CreateRectRgn }, { "CreateRectRgnIndirect", g_CreateRectRgnIndirect },
     { "SelectClipRgn", g_SelectClipRgn },
-    { "GetDC", g_GetDC }, { "ReleaseDC", g_ReleaseDC }, { "SaveDC", g_SaveDC }, { "RestoreDC", g_RestoreDC },
+    { "GetDC", g_GetDC }, { "CreateICA", g_CreateICA }, { "ReleaseDC", g_ReleaseDC }, { "SaveDC", g_SaveDC }, { "RestoreDC", g_RestoreDC },
     { "SetTextColor", g_SetTextColor }, { "SetBkColor", g_SetBkColor }, { "SetBkMode", g_SetBkMode },
     { "SetTextAlign", g_SetTextAlign }, { "GetTextColor", g_GetTextColor }, { "GetBkColor", g_GetBkColor },
     { "GetBkMode", g_GetBkMode }, { "SetViewportOrgEx", g_SetViewportOrgEx }, { "SetWindowOrgEx", g_SetWindowOrgEx },
