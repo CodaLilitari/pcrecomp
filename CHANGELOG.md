@@ -6,6 +6,14 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- win32hle kernel32: `.ini` files read and written as Windows does them. `WritePrivateProfileStringA`
+  changes a key in place (or adds it at its section's end, or the section at the file's end), deletes
+  a key for a NULL value and a section for a NULL key, keeps the file's line endings (CRLF for a new
+  file), and leaves an unchanged file alone; it used to append `[section]` and the key on every
+  write, so a setting a game changed never came back (the reader takes the first) and the file grew
+  each run (Hellbender's to 12,000 lines). `GetPrivateProfileString/IntA` match sections and keys
+  past the spaces around them, trim values and take off a value's quotes. Selftests in
+  `kernel32_ext_selftest.c`.
 - win32hle d3d: Direct3D as DirectX 2 and 3 had it, for a host that sets `hle_d3d_dx3` (off by
   default, so a game that would take another path on seeing a 3D card sees none). `IDirect3D` from
   `IDirectDraw::QueryInterface`, with two devices enumerated (RGB Emulation, then the HAL) in

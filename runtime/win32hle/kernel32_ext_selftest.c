@@ -1,7 +1,9 @@
 /*
  * kernel32_ext_selftest.c - drives the file-I/O, Global*, and .ini shims from a
  * synthetic lifted guest: write a file and read it back, round-trip a Global
- * block, and write then read an .ini key. Headless, no game.
+ * block, and write then read an .ini key. Then the .ini writer as Windows's:
+ * keys changed in place, added, deleted, sections by case and spaces, line
+ * endings kept, the file not growing. Headless, no game.
  */
 #define RECOMP_GENERATED_CODE
 #define _GNU_SOURCE
@@ -85,8 +87,20 @@ static void guest(void) {
 const recomp_dispatch_entry_t recomp_dispatch_table[] = { { ENTRY_VA, guest } };
 const uint32_t recomp_dispatch_count = 1;
 
+/* a call of the guest's, the machine held across it */
+static const char *ini_gs(uint32_t fn, uint32_t sec, uint32_t key, uint32_t def, uint32_t buf, uint32_t ini) {
+    uint32_t a[6] = { sec, key, def, buf, 256, ini };
+    mach_enter(); hle_call_guest(fn, 6, a); mach_leave();
+    return (const char *)hle_ptr(buf);
+}
+static int ini_gi(uint32_t fn, uint32_t sec, uint32_t key, uint32_t def, uint32_t ini) {
+    uint32_t a[4] = { sec, key, def, ini };
+    mach_enter(); int v = (int)hle_call_guest(fn, 4, a); mach_leave();
+    return v;
+}
+
 int main(void) {
-    remove(g_ini_host);   /* the append-writer starts clean */
+    remove(g_ini_host);   /* the writer starts clean */
     static const uint8_t payload[16] = { 1,2,3,4,5,6,7,8, 9,10,11,12,13,14,15,16 };
     g_path = hle_guest_strdup("/tmp/win32hle_k32ext.dat"), g_ini = hle_guest_strdup(g_ini_host);
     g_sec = hle_guest_strdup("video"), g_key = hle_guest_strdup("width"), g_val = hle_guest_strdup("1024");
@@ -113,6 +127,59 @@ int main(void) {
     ok("file write then read round-trips", mem_eq);
     ok("GlobalAlloc/Lock write-through",    g_global_ptr);
     ok(".ini write then read round-trips",  ini_ok);
+
+    /* The .ini writer, call by call, as a game makes them. */
+    {
+        uint32_t wr = hle_resolve("WritePrivateProfileStringA"), gs = hle_resolve("GetPrivateProfileStringA"),
+                 gi = hle_resolve("GetPrivateProfileIntA");
+        uint32_t ini = g_ini, buf = hle_va(hle_alloc(256));
+        #define S(x) hle_guest_strdup(x)
+        #define WR(sec, key, val) do { uint32_t a_[4] = { (sec) ? S(sec) : 0, (key) ? S(key) : 0, (val) ? S(val) : 0, ini }; \
+                                      mach_enter(); hle_call_guest(wr, 4, a_); mach_leave(); } while (0)
+        #define GS(sec, key) ini_gs(gs, S(sec), S(key), S("-"), buf, ini)
+        #define GI(sec, key, def) ini_gi(gi, S(sec), S(key), (uint32_t)(def), ini)
+        FILE *f;
+        char whole[2048];
+        #define SLURP() (f = fopen(g_ini_host, "rb"), whole[fread(whole, 1, sizeof whole - 1, f)] = 0, fclose(f), whole)
+
+        WR("video", "width", "1024");
+        long size0 = (SLURP(), (long)strlen(whole));
+        WR("video", "width", "1024");
+        ok(".ini: the same value again leaves the file as it was", (long)strlen(SLURP()) == size0);
+        WR("video", "width", "800");
+        ok(".ini: a key changed in place", !strcmp(GS("video", "width"), "800") && strstr(SLURP(), "width=800") &&
+           !strstr(whole, "1024"));
+        WR("video", "height", "600");
+        WR("audio", "volume", "5");
+        ok(".ini: a key added, a section added", !strcmp(GS("video", "height"), "600") && GI("audio", "volume", 0) == 5);
+        ok(".ini: the new key in its own section", strstr(SLURP(), "height=600") < strstr(whole, "[audio]"));
+        WR("video", "height", NULL);
+        ok(".ini: a key deleted", !strcmp(GS("video", "height"), "-") && !strstr(SLURP(), "height"));
+        WR("audio", NULL, NULL);
+        ok(".ini: a section deleted", GI("audio", "volume", 7) == 7 && !strstr(SLURP(), "audio"));
+
+        /* a file as Windows tools write them: CRLF, spaces, a duplicate section */
+        f = fopen(g_ini_host, "wb");
+        fputs("[Sound]\r\nmusicFlag = 1\r\n\r\n [Graphics] \r\n gamePIXX=320\r\nname=\"two words\"\r\n\r\n"
+              "[Sound]\r\nmusicFlag=0\r\n", f);
+        fclose(f);
+        ok(".ini: keys and sections read past their spaces", GI("sound", "MUSICFLAG", 9) == 1 && GI("Graphics", "gamePIXX", 0) == 320);
+        ok(".ini: a quoted value read without its quotes", !strcmp(GS("Graphics", "name"), "two words"));
+        WR("Sound", "musicFlag", "0");
+        SLURP();
+        ok(".ini: the first section of a name written, the second left", GI("Sound", "musicFlag", 9) == 0 &&
+           strstr(whole, "musicFlag=0\r\n\r\n [Graphics]") && strstr(whole, "[Sound]\r\nmusicFlag=0\r\n") == strstr(whole, "[Sound]"));
+        WR("Graphics", "gamePIXY", "400");
+        ok(".ini: CRLF kept for an added key", strstr(SLURP(), "gamePIXX=320\r\nname=\"two words\"\r\ngamePIXY=400\r\n\r\n[Sound]") != NULL);
+        long size1 = (long)strlen(whole);
+        for (int i = 0; i < 20; i++) WR("Graphics", "gamePIXY", "400");
+        ok(".ini: written again and again, the file does not grow", (long)strlen(SLURP()) == size1);
+        #undef S
+        #undef WR
+        #undef GS
+        #undef GI
+        #undef SLURP
+    }
 
     /* A mod's overlay: its file read instead of the game's, the game's where
      * it has none, writes into the overlay (the game's file copied first when
