@@ -33,6 +33,7 @@ typedef struct {
     int bkmode, align, wox, woy, vox, voy, cpx, cpy;
     int win, is555;                                      /* draws into the window surface; 16bpp is 5-5-5 */
     const uint32_t *ctab;                                /* an 8bpp DIB's colour table, 0x00RRGGBB */
+    const uint32_t *pe;                                  /* an 8bpp DirectDraw surface's palette, PALETTEENTRYs */
     uint32_t bmp;                                        /* the bitmap selected into it */
     int clip, cl, ct, cr, cb;                            /* SelectClipRgn's rectangle, in pixels */
 } dc_t;
@@ -66,6 +67,9 @@ uint32_t hle_gdi_surface_dc(uint8_t *px, int w, int h, int pitch, int bpp) {
     return d;
 }
 void hle_gdi_release_dc(uint32_t h) { dc_t *x = DC(h); if (x) x->used = 0; }
+/* The palette an 8bpp surface's DC draws with (DirectDraw's PALETTEENTRYs,
+ * read live, so palette animation shows up in the next text drawn). */
+void hle_gdi_dc_palette(uint32_t h, const uint32_t *entries) { dc_t *x = DC(h); if (x) x->pe = entries; }
 
 /* The window surface: the pixels a GDI game's window DCs (GetDC, BeginPaint)
  * draw into, set by the host at the display mode's size. There is one, for
@@ -647,8 +651,30 @@ static void g_GetTextMetricsA(void) {                    /* TEXTMETRICA */
     RET(1, 2);
 }
 
+/* An 8bpp DC's colour i as 0x00RRGGBB, from the surface palette or the DIB's
+ * table; grey if it has neither. */
+static uint32_t pal_rgb(const dc_t *d, unsigned i) {
+    i &= 0xFF;
+    if (d->pe) { uint32_t e = d->pe[i]; return (e & 0xFF) << 16 | (e & 0xFF00) | (e >> 16 & 0xFF); }
+    if (d->ctab) return d->ctab[i] & 0xFFFFFFu;
+    return i * 0x010101u;
+}
+/* The palette index nearest an RGB colour (0x00RRGGBB). */
+static uint32_t nearest8(const dc_t *d, uint32_t c) {
+    int r = (int)(c >> 16 & 0xFF), g = (int)(c >> 8 & 0xFF), b = (int)(c & 0xFF);
+    if (!d->pe && !d->ctab) return (uint32_t)((r * 77 + g * 151 + b * 28) >> 8);
+    int best = 0, bd = 1 << 30;
+    for (int i = 0; i < 256 && bd; i++) {
+        uint32_t e = pal_rgb(d, (unsigned)i);
+        int dr = r - (int)(e >> 16 & 0xFF), dg = g - (int)(e >> 8 & 0xFF), db = b - (int)(e & 0xFF);
+        int dist = dr * dr + dg * dg + db * db;
+        if (dist < bd) bd = dist, best = i;
+    }
+    return (uint32_t)best;
+}
 static uint32_t pack(const dc_t *d, uint32_t cr) {       /* COLORREF 0x00BBGGRR -> the surface's pixel */
     uint32_t r = cr & 0xFF, g = (cr >> 8) & 0xFF, b = (cr >> 16) & 0xFF;
+    if (d->bpp == 8) return (cr >> 24) == 1 ? (cr & 0xFF) : nearest8(d, r << 16 | g << 8 | b);   /* PALETTEINDEX(i) is i */
     if (d->bpp == 16) return d->is555 ? (r >> 3) << 10 | (g >> 3) << 5 | (b >> 3) : (r >> 3) << 11 | (g >> 2) << 5 | (b >> 3);
     return r << 16 | g << 8 | b;
 }
@@ -665,7 +691,7 @@ static uint32_t get(dc_t *d, int x, int y) {
 }
 /* A pixel as 0x00RRGGBB, and back: what a blit between depths goes through. */
 static uint32_t to_rgb(const dc_t *d, uint32_t v) {
-    if (d->bpp == 8) return d->ctab ? d->ctab[v & 0xFF] : v * 0x010101u;
+    if (d->bpp == 8) return pal_rgb(d, v);
     if (d->bpp == 16) {
         uint32_t r = d->is555 ? v >> 10 & 31 : v >> 11, g = d->is555 ? (v >> 5 & 31) << 1 | (v >> 9 & 1) : v >> 5 & 63, b = v & 31;
         return (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
@@ -675,11 +701,12 @@ static uint32_t to_rgb(const dc_t *d, uint32_t v) {
 static uint32_t from_rgb(const dc_t *d, uint32_t c) {
     uint32_t r = c >> 16 & 0xFF, g = c >> 8 & 0xFF, b = c & 0xFF;
     if (d->bpp == 16) return d->is555 ? (r >> 3) << 10 | (g >> 3) << 5 | (b >> 3) : (r >> 3) << 11 | (g >> 2) << 5 | (b >> 3);
-    if (d->bpp == 8) return (r * 77 + g * 151 + b * 28) >> 8;      /* ponytail: grey; nothing blits into an 8bpp DIB yet */
+    if (d->bpp == 8) return nearest8(d, c);
     return c;
 }
 static uint32_t mix(const dc_t *d, uint32_t under, uint32_t over, int a) {
     if (a >= 255) return over;
+    if (d->bpp == 8) return a >= 128 ? over : under;     /* indices don't blend: ink where it's mostly ink */
     if (d->bpp == 16) {
         int r = ((under >> 11) * (255 - a) + (over >> 11) * a) / 255;
         int g = (((under >> 5) & 63) * (255 - a) + ((over >> 5) & 63) * a) / 255;
@@ -751,29 +778,21 @@ static uint8_t *text_ink(const font_t *f, TTF_Font *t, const char *buf, int n, i
     return ink;
 }
 
-static void g_TextOutA(void) {                           /* (hdc, x, y, text, n) */
-    dc_t *d = DC(A32(0));
-    int n = (int)A32(4);
-    if (!d || !d->px || n <= 0 || (d->bpp != 16 && d->bpp != 32)) RET(1, 5);
-    font_t *f = FONT(d->font);
-    TTF_Font *t = ttf_of(f);
-    if (!t) RET(1, 5);
-    char buf[1024];
-    if (n >= (int)sizeof buf) n = sizeof buf - 1;
-    memcpy(buf, APTR(3), (size_t)n), buf[n] = 0;
+/* Draw text at device pixel (x, y), placed by SetTextAlign's flags (0: x, y
+ * is its top-left); its width, or -1 if there is nothing to draw it with. */
+static int text_run(dc_t *d, font_t *f, TTF_Font *t, const char *buf, int n, int x, int y, int align) {
     int iw, ih;
     uint8_t *ink = text_ink(f, t, buf, n, &iw, &ih);
-    if (!ink) RET(1, 5);
+    if (!ink) return -1;
     float sx = hscale(f, t);
     if (sx != 1.0f) {
         int nw = scaled(iw, sx);
         ink = ink_scale(ink, iw, ih, nw), iw = nw < 1 ? 1 : nw;
     }
-    int x = (int)A32(1) - d->wox + d->vox, y = (int)A32(2) - d->woy + d->voy;
-    if ((d->align & 6) == 6) x -= iw / 2;                /* TA_CENTER */
-    else if (d->align & 2) x -= iw;                      /* TA_RIGHT */
-    if ((d->align & 24) == 24) y -= TTF_FontAscent(t);   /* TA_BASELINE */
-    else if (d->align & 8) y -= ih;                      /* TA_BOTTOM */
+    if ((align & 6) == 6) x -= iw / 2;                   /* TA_CENTER */
+    else if (align & 2) x -= iw;                         /* TA_RIGHT */
+    if ((align & 24) == 24) y -= TTF_FontAscent(t);      /* TA_BASELINE */
+    else if (align & 8) y -= ih;                         /* TA_BOTTOM */
     uint32_t fg = pack(d, d->text), bg = pack(d, d->bk);
     for (int j = 0; j < ih; j++) {
         int py = y + j;
@@ -786,7 +805,136 @@ static void g_TextOutA(void) {                           /* (hdc, x, y, text, n)
         }
     }
     free(ink);
+    if (d->win) g_win_seq++;
+    return iw;
+}
+/* The width of n characters in pixels, as GetTextExtentPoint32 measures it. */
+static int text_width(font_t *f, TTF_Font *t, const char *s, int n) {
+    if (n <= 0) return 0;
+    if (!t) return 6 * n;
+    char buf[1024];
+    if (n >= (int)sizeof buf) n = sizeof buf - 1;
+    memcpy(buf, s, (size_t)n), buf[n] = 0;
+    int w = 0, h;
+    if (TTF_SizeText(t, buf, &w, &h) != 0) return 6 * n;
+    w = scaled(w, hscale(f, t));
+    return f->synth_bold ? w + n : w;
+}
+
+static void g_TextOutA(void) {                           /* (hdc, x, y, text, n) */
+    dc_t *d = DC(A32(0));
+    int n = (int)A32(4);
+    if (!d || !d->px || n <= 0 || (d->bpp != 8 && d->bpp != 16 && d->bpp != 32)) RET(1, 5);
+    font_t *f = FONT(d->font);
+    TTF_Font *t = ttf_of(f);
+    if (!t) RET(1, 5);
+    char buf[1024];
+    if (n >= (int)sizeof buf) n = sizeof buf - 1;
+    memcpy(buf, APTR(3), (size_t)n), buf[n] = 0;
+    text_run(d, f, t, buf, n, (int)A32(1) - d->wox + d->vox, (int)A32(2) - d->woy + d->voy, d->align);
     RET(1, 5);
+}
+
+/* DrawText(Ex): lines broken at newlines (and at spaces with DT_WORDBREAK),
+ * '&' prefixes taken out, tabs expanded, aligned in the rectangle and
+ * clipped to it. Returns the text's height; DT_CALCRECT measures only. */
+#define DT_CENTER     0x001u
+#define DT_RIGHT      0x002u
+#define DT_VCENTER    0x004u
+#define DT_BOTTOM     0x008u
+#define DT_WORDBREAK  0x010u
+#define DT_SINGLELINE 0x020u
+#define DT_EXPANDTABS 0x040u
+#define DT_NOCLIP     0x100u
+#define DT_CALCRECT   0x400u
+#define DT_NOPREFIX   0x800u
+uint32_t hle_gdi_draw_text(uint32_t hdc, const char *s, int n, uint32_t rc, uint32_t fmt, int lmargin, int rmargin, int tabchars) {
+    dc_t *d = DC(hdc);
+    font_t *f = FONT(d ? d->font : SYSTEM_FONT);
+    TTF_Font *t = ttf_of(f);
+    if (!s || !rc) return 0;
+    if (n < 0) n = (int)strlen(s);
+    if (tabchars <= 0) tabchars = 8;
+    static char buf[4096];
+    int m = 0, col = 0;
+    for (int i = 0; i < n && s[i] && m < (int)sizeof buf - 16; i++) {
+        char c = s[i];
+        if (c == '&' && !(fmt & DT_NOPREFIX)) {
+            if (i + 1 < n && s[i + 1] == '&') buf[m++] = '&', i++, col++;
+            continue;
+        }
+        if (c == '\t' && (fmt & DT_EXPANDTABS)) {
+            do buf[m++] = ' ', col++; while (col % tabchars && m < (int)sizeof buf - 16);
+            continue;
+        }
+        if ((c == '\r' || c == '\n') && (fmt & DT_SINGLELINE)) c = ' ';
+        if (c == '\r') continue;
+        buf[m++] = c, col = c == '\n' ? 0 : col + 1;
+    }
+    buf[m] = 0;
+    int L = (int)MEM32(rc), T = (int)MEM32(rc + 4), R = (int)MEM32(rc + 8), B = (int)MEM32(rc + 12);
+    int left = L + lmargin, right = R - rmargin, width = right - left;
+    int lh = t ? TTF_FontHeight(t) : 13;
+    /* the lines, as (start, length) in buf */
+    static int ls[512], ll[512];
+    int nl = 0, maxw = 0;
+    for (int p = 0; p <= m && nl < 512;) {
+        int e = p;
+        while (e < m && buf[e] != '\n') e++;
+        int q = p;                                       /* one paragraph: p .. e */
+        do {
+            int len = e - q;
+            if ((fmt & DT_WORDBREAK) && !(fmt & DT_SINGLELINE) && text_width(f, t, buf + q, len) > width) {
+                int fit = 0;
+                for (int k = q; k <= e; k++)
+                    if (k == e || buf[k] == ' ') {
+                        if (k > q && text_width(f, t, buf + q, k - q) > width) break;
+                        fit = k - q;
+                    }
+                if (fit > 0) len = fit;                  /* a word longer than the line stays whole */
+                else { len = 0; while (q + len < e && buf[q + len] != ' ') len++; }
+            }
+            ls[nl] = q, ll[nl] = len;
+            int w = text_width(f, t, buf + q, len);
+            if (w > maxw) maxw = w;
+            nl++;
+            q += len;
+            while (q < e && buf[q] == ' ') q++;          /* the break's spaces start no line */
+        } while (q < e && nl < 512);
+        p = e + 1;
+    }
+    int total = nl * lh;
+    if (fmt & DT_CALCRECT) {
+        if (!(fmt & DT_WORDBREAK) || maxw > width) MEM32(rc + 8) = (uint32_t)(left + maxw + rmargin);
+        MEM32(rc + 12) = (uint32_t)(T + total);
+        return (uint32_t)total;
+    }
+    if (!d || !d->px || (d->bpp != 8 && d->bpp != 16 && d->bpp != 32) || !t) return (uint32_t)total;
+    int y = T, ret = total;
+    if (fmt & DT_SINGLELINE) {
+        if (fmt & DT_VCENTER) y = T + (B - T - lh) / 2;
+        else if (fmt & DT_BOTTOM) y = B - lh;
+        ret = y - T + lh;                                /* the offset to the text's bottom */
+    }
+    int ox = d->wox - d->vox, oy = d->woy - d->voy;
+    int clip = d->clip, cl = d->cl, ct = d->ct, cr = d->cr, cb = d->cb;
+    if (!(fmt & DT_NOCLIP)) {                            /* the rectangle, within any clip there is */
+        int l = L - ox, tp = T - oy, r = R - ox, b = B - oy;
+        if (clip) { if (cl > l) l = cl; if (ct > tp) tp = ct; if (cr < r) r = cr; if (cb < b) b = cb; }
+        d->clip = 1, d->cl = l, d->ct = tp, d->cr = r, d->cb = b;
+    }
+    for (int i = 0; i < nl; i++, y += lh) {
+        if (!ll[i]) continue;
+        char one[1024];
+        int len = ll[i] < (int)sizeof one - 1 ? ll[i] : (int)sizeof one - 1;
+        memcpy(one, buf + ls[i], (size_t)len), one[len] = 0;
+        int w = text_width(f, t, one, len), x = left;
+        if (fmt & DT_CENTER) x = left + (width - w) / 2;
+        else if (fmt & DT_RIGHT) x = right - w;
+        text_run(d, f, t, one, len, x - ox, y - oy, 0);
+    }
+    d->clip = clip, d->cl = cl, d->ct = ct, d->cr = cr, d->cb = cb;
+    return (uint32_t)ret;
 }
 
 /* ---- drawing ---- */

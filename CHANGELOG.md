@@ -38,6 +38,21 @@ versions follow [SemVer](https://semver.org/).
   parameters keep their `int (__cdecl *)(...)` form.
 
 ### Fixed
+- win32hle: GDI text on 8-bit surfaces. `TextOutA` drew only at 16 and 32 bits, and `DrawTextA` never drew,
+  so a palettised game's menus came up without their text (Galactic Battlegrounds' main menu at
+  800x600x8). An 8bpp surface's DC now takes its palette (its own, or the primary's for an offscreen
+  surface) and text lands in the nearest palette index; `DrawTextA` and the new `DrawTextExA` break lines
+  at newlines and spaces (`DT_WORDBREAK`), take out `&` prefixes, expand tabs, align in their rectangle,
+  clip to it and measure with `DT_CALCRECT` using the DC's font. Selftest: `gdi_selftest.c`.
+- win32hle `SystemParametersInfoA`: actions 59, 60, 104 and 8193 were served under the wrong names (59 is
+  `SPI_SETSTICKYKEYS`, and the shim wrote into the caller's STICKYKEYS). Now it serves the actions by their
+  winuser.h numbers: the low-power and power-off settings, the screen reader, wheel scroll lines (3),
+  the IME UI, mouse speed, flat menus and the foreground lock timeout; `SPI_GETSCREENSAVEACTIVE` writes a
+  whole BOOL.
+- win32hle DirectPlay lobby: `WaitForConnectionSettings` popped three arguments for its two, and
+  `GetConnectionSettings` answers `DPERR_NOTLOBBIED`, as for a title not started by a lobby.
+- win32hle VERSION: kernel32 and the other non-DirectX DLLs report 5.1.2600.5512, as XP SP3's do;
+  only DirectDraw, DirectSound and DirectPlay report DirectX's 5.3.2600.5512.
 - tools/cpp/mac_unmangler.py: a name whose argument types contain `__` (`HWND__`, `HFONT__`) was left
   mangled, because the function name was split only when the symbol held exactly one `__`. It now ends
   at the first `__` followed by a class or an argument list: 203 unreadable names in Galactic

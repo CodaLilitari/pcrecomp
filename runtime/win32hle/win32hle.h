@@ -318,6 +318,10 @@ extern void (*hle_gdi_window_hook)(void);              /* called after a blit to
 uint32_t hle_gdi_dib_section(const uint8_t *bmi, uint32_t **bits);   /* CreateDIBSection from the host side */
 uint32_t hle_gdi_make_dib(int w, int h, int bpp, uint8_t *bits, int topdown, const uint32_t *ctab, int ncolors, int is555);
 void     hle_gdi_release_dc(uint32_t hdc);
+void     hle_gdi_dc_palette(uint32_t hdc, const uint32_t *entries);   /* an 8bpp surface DC's PALETTEENTRYs */
+/* DrawText into hdc within the RECT at guest address rect (DT_ flags; DT_CALCRECT measures):
+ * the text's height. Margins and tab width are DrawTextEx's; 0 for DrawText. */
+uint32_t hle_gdi_draw_text(uint32_t hdc, const char *s, int n, uint32_t rect, uint32_t fmt, int lmargin, int rmargin, int tabchars);
 extern const win32hle_shim win32hle_user32[];
 extern const win32hle_shim win32hle_winmm[];
 extern const win32hle_shim win32hle_lz32[];          /* LZOpenFileA & co: SZDD expanded in memory (lz32.c) */
@@ -329,7 +333,7 @@ extern const win32hle_shim win32hle_storage[];        /* structured storage: com
 extern const win32hle_shim win32hle_dsound[];         /* DirectSound on SDL audio (dsound.c) */
 extern const win32hle_shim win32hle_ddraw[];          /* DirectDraw in software (ddraw.c) */
 extern const win32hle_shim win32hle_dinput[];         /* DirectInput: the system mouse and keyboard (dinput.c) */
-extern const win32hle_shim win32hle_dplayx[];         /* DirectPlay entry points, unavailable (dplayx.c) */
+extern const win32hle_shim win32hle_dplayx[];         /* DirectPlay: a local session, no network (dplayx.c) */
 /* The primary surface, for a presenter: 0 until there is one. seq changes
  * when its pixels or palette may have. */
 int  hle_dd_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, const uint32_t **palette, unsigned *seq);

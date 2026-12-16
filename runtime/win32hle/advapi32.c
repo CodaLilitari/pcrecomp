@@ -242,12 +242,15 @@ static void c_ret0_4(void) { RET(0, 4); }
 /* ---- VERSION: a version block for the system DLLs this layer serves ----
  * A title may refuse to run until it has read a new-enough version out of
  * dplayx.dll (Galactic Battlegrounds asks for DirectPlay 6.1a's, by file
- * version). Those DLLs are this layer, so answer as one fixed version -
- * 5.3.2600.5512, the XP SP3 build of them - in a well-formed
- * VS_VERSION_INFO whose root VerQueryValue yields the VS_FIXEDFILEINFO.
+ * version). Those DLLs are this layer, so answer as Windows XP SP3's own
+ * copies do, in a well-formed VS_VERSION_INFO whose root VerQueryValue
+ * yields the VS_FIXEDFILEINFO: 5.3.2600.5512 for DirectDraw, DirectSound
+ * and DirectPlay (DirectX 9.0c's numbering there), 5.1.2600.5512 for the
+ * rest, so a title reading the OS version off kernel32.dll sees XP.
  * Any other file keeps the old answer: no version resource (1813). */
 #define HLE_VER_SIZE 92u            /* header + key + padding + VS_FIXEDFILEINFO */
 #define HLE_VER_FFI  40u            /* offset of the fixed info in the block */
+static int ver_directx(const char *path);
 static int ver_served(const char *path) {
     static const char *dlls[] = { "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll",
         "ole32.dll", "shell32.dll", "comctl32.dll", "version.dll", "winmm.dll", "lz32.dll",
@@ -258,6 +261,17 @@ static int ver_served(const char *path) {
     for (const char *p = path; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
     for (int i = 0; dlls[i]; i++) {
         const char *a = base, *b = dlls[i];
+        while (*a && *b && ((*a | 32) == (*b | 32))) { a++; b++; }
+        if (!*a && !*b) return 1;
+    }
+    return 0;
+}
+static int ver_directx(const char *path) {
+    static const char *dx[] = { "ddraw.dll", "dsound.dll", "dplayx.dll", "dplay.dll", 0 };
+    const char *base = path;
+    for (const char *p = path; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
+    for (int i = 0; dx[i]; i++) {
+        const char *a = base, *b = dx[i];
         while (*a && *b && ((*a | 32) == (*b | 32))) { a++; b++; }
         if (!*a && !*b) return 1;
     }
@@ -279,7 +293,7 @@ static void v_GetFileVersionInfoA(void) {       /* (file, handle, len, data) */
     uint32_t f = data + HLE_VER_FFI;
     MEM32(f) = 0xFEEF04BDu;                     /* dwSignature */
     MEM32(f + 4) = 0x00010000u;                 /* dwStrucVersion */
-    MEM32(f + 8) = (5u << 16) | 3u;             /* dwFileVersionMS */
+    MEM32(f + 8) = (5u << 16) | (ver_directx(ASTR(0)) ? 3u : 1u);   /* dwFileVersionMS: 5.3 or 5.1 */
     MEM32(f + 12) = (2600u << 16) | 5512u;      /* dwFileVersionLS */
     MEM32(f + 16) = MEM32(f + 8); MEM32(f + 20) = MEM32(f + 12);
     MEM32(f + 24) = 0x3Fu;                      /* dwFileFlagsMask */

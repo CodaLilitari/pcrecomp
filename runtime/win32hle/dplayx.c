@@ -28,6 +28,7 @@
 #define DPERR_NOMESSAGES         0x887700BEu
 #define DPERR_NOSESSIONS         0x887700BCu
 #define DPERR_BUFFERTOOSMALL     0x8877001Eu
+#define DPERR_NOTLOBBIED         0x8877042Eu    /* MAKE_DPHRESULT(1070) */
 
 static int trace(void) { static int on = -1; if (on < 0) on = getenv("HLE_DPTRACE") != NULL; return on; }
 #define LOG(...) do { if (trace()) { fprintf(stderr, "[dplay] " __VA_ARGS__); } } while (0)
@@ -54,7 +55,6 @@ UNSUP(dp1_Open, 2)
 UNSUP(lb_CreateAddress, 7)
 UNSUP(lb_EnumAddress, 5)
 UNSUP(lb_EnumLocalApplications, 4)
-UNSUP(lb_GetConnectionSettings, 4)
 UNSUP(lb_ReceiveLobbyMessage, 6)
 UNSUP(lb_RunApplication, 5)
 UNSUP(lb_SendLobbyMessage, 5)
@@ -63,7 +63,15 @@ UNSUP(lb_CreateCompoundAddress, 5)
 UNSUP(lb_ConnectEx, 5)
 UNSUP(lb_RegisterApplication, 3)
 UNSUP(lb_UnregisterApplication, 3)
-UNSUP(lb_WaitForConnectionSettings, 3)
+UNSUP(lb_WaitForConnectionSettings, 2)   /* (this, flags) */
+
+/* Not started by a lobby: what a title asks at startup to decide whether to
+ * join a lobby's session or show its own menus. */
+static void lb_GetConnectionSettings(void) {     /* (this, appid, data, &size) */
+    LOG("IDirectPlayLobby::GetConnectionSettings: not lobbied\n");
+    if (A32(3)) MEM32(A32(3)) = 0;
+    RET(DPERR_NOTLOBBIED, 4);
+}
 
 #define OK(name, nargs) static void name(void) { LOG("%s\n", #name); RET(DP_OK, nargs); }
 OK(dp_AddPlayerToGroup, 3)

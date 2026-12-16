@@ -7,7 +7,10 @@
  *     and converted to 32-bit, and a clip region keeps a column out;
  *   - mmioDescend finds a RIFF form and a chunk in it, mmioRead reads it;
  *   - CreateFontA's width stretches its text as CreateFontIndirectA's lfWidth
- *     does (where a TrueType font is installed to measure).
+ *     does (where a TrueType font is installed to measure);
+ *   - text on an 8bpp surface DC lands in the palette index nearest its
+ *     colour, and DrawTextA draws inside its rectangle only and measures
+ *     with DT_CALCRECT (again where there is a TrueType font).
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -113,6 +116,52 @@ int main(void) {
         } else {
             printf("(no TrueType font to measure: CreateFontA's width not checked)\n");
         }
+    }
+
+    /* text on an 8bpp surface, as a DirectDraw game draws its menus */
+    {
+        enum { W = 64, H = 32 };
+        static uint8_t px8[W * H];
+        static uint32_t pe[256];                         /* PALETTEENTRY: r, g, b, flags */
+        for (int i = 0; i < 256; i++) pe[i] = (uint32_t)i * 0x010101u;   /* grey ramp */
+        pe[7] = 0x0000FFFFu;                             /* index 7: yellow (r 255, g 255, b 0) */
+        uint32_t dc = hle_gdi_surface_dc(px8, W, H, W, 8);
+        hle_gdi_dc_palette(dc, pe);
+        const char *face = "Arial";
+        uint32_t fa = hle_scratch_copy(face, (uint32_t)strlen(face) + 1);
+        uint32_t a[14] = { (uint32_t)-14, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, fa };
+        call("SelectObject", 2, (uint32_t[]){ dc, call("CreateFontA", 14, a) });
+        call("SetTextColor", 2, (uint32_t[]){ dc, 0x0000FFFFu });   /* COLORREF yellow */
+        call("SetBkMode", 2, (uint32_t[]){ dc, 1 });                /* TRANSPARENT */
+        uint32_t *sz = (uint32_t *)hle_alloc(8);
+        uint32_t text = hle_scratch_copy("MM", 3);
+        call("GetTextExtentPoint32A", 4, (uint32_t[]){ dc, text, 2, A(sz) });
+        if (sz[0] > 0) {
+            call("TextOutA", 5, (uint32_t[]){ dc, 2, 2, text, 2 });
+            int ink = 0, other = 0;
+            for (int i = 0; i < W * H; i++) ink += px8[i] == 7, other += px8[i] != 7 && px8[i] != 0;
+            ok("TextOutA inks an 8bpp surface", ink > 0);
+            ok("...in the palette index nearest its colour", other == 0);
+
+            memset(px8, 0, sizeof px8);
+            uint32_t *r = (uint32_t *)hle_alloc(16);
+            r[0] = 20, r[1] = 4, r[2] = 60, r[3] = 28;
+            uint32_t h = call("DrawTextA", 5, (uint32_t[]){ dc, hle_scratch_copy("&Go", 4), -1, A(r), 0x25 });   /* centred, one line, middle */
+            int inside = 0, outside = 0;
+            for (int y = 0; y < H; y++)
+                for (int x = 0; x < W; x++)
+                    if (px8[y * W + x]) {
+                        if (x >= 20 && x < 60 && y >= 4 && y < 28) inside++; else outside++;
+                    }
+            ok("DrawTextA draws in its rectangle", inside > 0 && outside == 0);
+            ok("DrawTextA returns a height", h > 0);
+            r[0] = 0, r[1] = 0, r[2] = 0, r[3] = 0;
+            call("DrawTextA", 5, (uint32_t[]){ dc, hle_scratch_copy("Go", 3), -1, A(r), 0x420 });   /* DT_CALCRECT | DT_SINGLELINE */
+            ok("DT_CALCRECT measures", r[2] > 0 && r[3] > 0);
+        } else {
+            printf("(no TrueType font: 8bpp text not checked)\n");
+        }
+        hle_gdi_release_dc(dc);
     }
 
     printf("%s: %d failure(s)\n", fails ? "FAIL" : "ok", fails);

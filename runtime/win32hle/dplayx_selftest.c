@@ -2,7 +2,9 @@
  * dplayx_selftest.c - the local DirectPlay session and the served file
  * version, from a synthetic lifted guest: create by ordinal, QueryInterface
  * to the version-4 layout, caps and a player, no sessions; then read
- * dplayx.dll's file version the way a title's startup check does.
+ * dplayx.dll's file version the way a title's startup check does, and
+ * kernel32.dll's; then the lobby: not lobbied, and a method that must pop
+ * exactly its own arguments.
  */
 #define RECOMP_GENERATED_CODE
 #define _GNU_SOURCE
@@ -19,8 +21,8 @@ static void ok(const char *w, int c) { if (!c) { printf("FAIL %s\n", w); fails++
     uint32_t _cf = 0; uint32_t _flag_k = FK_NONE; uint32_t _flag_a = 0, _flag_b = 0; RECOMP_ENTER(va)
 
 static uint32_t V_Create, V_LobbyCreate, V_VerSize, V_VerInfo, V_VerQuery;
-static uint32_t g_out, g_caps, g_id, g_path, g_verblk, g_qout, g_qlen;
-static int created, qi_swapped, caps_ok, player_ok, ver_ok;
+static uint32_t g_out, g_caps, g_id, g_path, g_kpath, g_verblk, g_qout, g_qlen;
+static int created, qi_swapped, caps_ok, player_ok, ver_ok, kver_ok, notlobbied, wait_balanced;
 
 static void guest(void) {
     GUEST_PROLOGUE(ENTRY_VA);
@@ -69,6 +71,24 @@ static void guest(void) {
     ver_ok = (vs >= 92 && got == 1 && eax == 1 && ffi && ffi[0] == 0xFEEF04BDu &&
               (ffi[2] >> 16) == 5 && (ffi[2] & 0xFFFF) == 3 && MEM32(g_qlen) == 52);
 
+    /* kernel32.dll answers as XP's own copy: 5.1 */
+    PUSH32(esp, g_verblk); PUSH32(esp, vs); PUSH32(esp, 0); PUSH32(esp, g_kpath);
+    RECOMP_ICALL(V_VerInfo);
+    kver_ok = eax == 1 && MEM32(g_verblk + 40) == 0xFEEF04BDu && MEM32(g_verblk + 48) == ((5u << 16) | 1u);
+
+    /* the lobby: not lobbied, and WaitForConnectionSettings(this, flags) pops its two */
+    PUSH32(esp, 0); PUSH32(esp, 0); PUSH32(esp, 0); PUSH32(esp, g_out); PUSH32(esp, 0);
+    RECOMP_ICALL(V_LobbyCreate);
+    uint32_t lb = MEM32(g_out), lvt = MEM32(lb);
+    MEM32(g_qlen) = 123;
+    PUSH32(esp, g_qlen); PUSH32(esp, 0); PUSH32(esp, 0); PUSH32(esp, lb);
+    RECOMP_ICALL(MEM32(lvt + 8 * 4));                    /* GetConnectionSettings */
+    notlobbied = eax == 0x8877042Eu && MEM32(g_qlen) == 0;
+    uint32_t before = esp;
+    PUSH32(esp, 0); PUSH32(esp, lb);
+    RECOMP_ICALL(MEM32(lvt + 18 * 4));                   /* WaitForConnectionSettings */
+    wait_balanced = esp == before;
+
     eax = 0;
 }
 
@@ -78,6 +98,7 @@ const uint32_t recomp_dispatch_count = 1;
 int main(void) {
     g_out = hle_va(hle_alloc(4)), g_caps = hle_va(hle_alloc(64)), g_id = hle_va(hle_alloc(4));
     g_path = hle_guest_strdup("C:\\WINDOWS\\SYSTEM32\\dplayx.dll");
+    g_kpath = hle_guest_strdup("kernel32.dll");
     g_verblk = hle_va(hle_alloc(256)), g_qout = hle_va(hle_alloc(4)), g_qlen = hle_va(hle_alloc(4));
     win32hle_register(win32hle_dplayx);
     win32hle_register(win32hle_advapi32);
@@ -97,6 +118,9 @@ int main(void) {
     ok("GetCaps keeps dwSize", caps_ok);
     ok("CreatePlayer assigns id 1", player_ok);
     ok("dplayx.dll file version 5.3 served", ver_ok);
+    ok("kernel32.dll file version 5.1 served", kver_ok);
+    ok("the lobby says not lobbied", notlobbied);
+    ok("WaitForConnectionSettings pops (this, flags)", wait_balanced);
     printf("dplayx_selftest: %s\n", fails ? "FAIL" : "PASS");
     return fails != 0;
 }

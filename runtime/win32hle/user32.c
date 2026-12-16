@@ -2145,15 +2145,34 @@ static void u_SystemParametersInfoA(void) {           /* (action, uiparam, pvpar
         if (pv) put_rect(pv, 0, 0, g_screen_w, g_screen_h);
         RET(1, 4);
     case 16: case 17:                                 /* SPI_GET/SETSCREENSAVEACTIVE */
-        if (A32(0) == 16 && pv) MEM8(pv) = 0;
+        if (A32(0) == 16 && pv) MEM32(pv) = 0;           /* a BOOL */
         RET(1, 4);
-    case 59: case 60:                                 /* SPI_GET/SETMOUSESPEED */
-        if (A32(0) == 59 && pv) MEM32(pv) = 10;
+    case 0x53: case 0x54:                             /* SPI_GETLOWPOWERACTIVE, SPI_GETPOWEROFFACTIVE */
+        if (pv) MEM32(pv) = 0;
         RET(1, 4);
-    case 104:                                         /* SPI_GETSCREENREADER */
-        if (pv) MEM8(pv) = 0;
+    case 0x55: case 0x56:                             /* SPI_SETLOWPOWERACTIVE, SPI_SETPOWEROFFACTIVE */
         RET(1, 4);
-    case 8193: RET(1, 4);                             /* SPI_SETFLATMENU */
+    case 0x46:                                        /* SPI_GETSCREENREADER */
+        if (pv) MEM32(pv) = 0;
+        RET(1, 4);
+    case 0x68:                                        /* SPI_GETWHEELSCROLLLINES */
+        if (pv) MEM32(pv) = 3;
+        RET(1, 4);
+    case 0x6E:                                        /* SPI_GETSHOWIMEUI: on, as Windows starts */
+        if (pv) MEM32(pv) = 1;
+        RET(1, 4);
+    case 0x6F:                                        /* SPI_SETSHOWIMEUI */
+        RET(1, 4);
+    case 0x70:                                        /* SPI_GETMOUSESPEED */
+        if (pv) MEM32(pv) = 10;
+        RET(1, 4);
+    case 0x71:                                        /* SPI_SETMOUSESPEED */
+        RET(1, 4);
+    case 0x1022:                                      /* SPI_GETFLATMENU */
+        if (pv) MEM32(pv) = 0;
+        RET(1, 4);
+    case 0x1023: case 0x2001:                         /* SPI_SETFLATMENU, SPI_SETFOREGROUNDLOCKTIMEOUT */
+        RET(1, 4);
     default:
         { static uint32_t seen[16]; static int nseen;
           int known = 0; for (int i = 0; i < nseen; i++) known |= seen[i] == A32(0);
@@ -2481,14 +2500,19 @@ static void u_UnionRect(void) {
 static void u_AdjustWindowRect(void)   { RET(1, 3); }    /* no non-client area here */
 static void u_AdjustWindowRectEx(void) { RET(1, 4); }
 
-/* text: one fixed-pitch measure for everything (the game draws its own) */
+/* text: drawn by gdidc.c with the DC's font, colours and clip */
 static void u_DrawTextA(void) {                          /* (hdc, text, n, rect, format) */
+    RET(hle_gdi_draw_text(A32(0), ASTR(1), (int)A32(2), A32(3), A32(4), 0, 0, 0), 5);
+}
+static void u_DrawTextExA(void) {                        /* (hdc, text, n, rect, format, DRAWTEXTPARAMS*) */
+    uint32_t p = A32(5);
+    int tab = 0, lm = 0, rm = 0;
+    if (p && MEM32(p) >= 20) tab = (int)MEM32(p + 4), lm = (int)MEM32(p + 8), rm = (int)MEM32(p + 12);
     const char *s = ASTR(1);
     int n = (int)A32(2);
-    uint32_t r = A32(3);
-    if (n < 0) n = s ? (int)strlen(s) : 0;
-    if (r && (A32(4) & 0x400u)) MEM32(r + 8) = MEM32(r) + (uint32_t)(n * 6), MEM32(r + 12) = MEM32(r + 4) + 13;   /* DT_CALCRECT */
-    RET(13, 5);
+    uint32_t h = hle_gdi_draw_text(A32(0), s, n, A32(3), A32(4) & 0xFFFFu, lm, rm, (A32(4) & 0x80u) ? tab : 0);   /* DT_TABSTOP */
+    if (p && MEM32(p) >= 20) MEM32(p + 16) = (uint32_t)(n < 0 ? (s ? (int)strlen(s) : 0) : n);   /* uiLengthDrawn */
+    RET(h, 6);
 }
 
 /* wsprintfA is cdecl: the caller pops, so only the return address goes. */
@@ -2637,6 +2661,6 @@ const win32hle_shim win32hle_user32[] = {
     { "ImmGetContext", m_ret0_1 }, { "ImmAssociateContext", m_ret0_2 }, { "ImmNotifyIME", m_ret0_4 },
     { "ImmSetOpenStatus", m_ret1_2 }, { "ImmGetCompositionStringA", m_ret0_4 }, { "ImmGetCandidateListA", m_ret0_4 },
     { "ImmReleaseContext", m_ret1_2 },
-    { "DrawTextA", u_DrawTextA }, { "wsprintfA", u_wsprintfA }, { "wvsprintfA", u_wvsprintfA },
+    { "DrawTextA", u_DrawTextA }, { "DrawTextExA", u_DrawTextExA }, { "wsprintfA", u_wsprintfA }, { "wvsprintfA", u_wvsprintfA },
     { 0, 0 }
 };

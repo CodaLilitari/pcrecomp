@@ -690,7 +690,14 @@ static void sf_GetDC(void) {
     ACCESS();
     surf_t *s = S(A32(0));
     TOUCH(s);
-    if (A32(1)) MEM32(A32(1)) = hle_gdi_surface_dc(s->px, s->w, s->h, s->pitch, s->bpp);
+    if (A32(1)) {
+        uint32_t dc = hle_gdi_surface_dc(s->px, s->w, s->h, s->pitch, s->bpp);
+        /* an 8bpp surface's text needs palette indices: its own palette, or
+         * the primary's, which an offscreen surface's DC uses on Windows too */
+        uint32_t pal = s->palette ? s->palette : g_primary ? g_primary->palette : 0;
+        if (s->bpp == 8 && pal) hle_gdi_dc_palette(dc, P(pal)->entries);
+        MEM32(A32(1)) = dc;
+    }
     RET(DD_OK, 2);
 }
 static void sf_GetOverlayPosition(void) { RET(DDERR_UNSUPPORTED, 3); }
