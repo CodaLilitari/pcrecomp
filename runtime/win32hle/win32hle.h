@@ -353,7 +353,21 @@ extern void (*hle_dd_primary_hook)(void);            /* the primary's pixels or 
 int  hle_dd_flipping(void);                          /* 1 inside that hook for a Flip: a frame to show, each one */
 int  hle_dd_surface_pixels(uint32_t obj, uint8_t **px, int *w, int *h, int *pitch, int *bpp);   /* 0: not a surface */
 void hle_dsound_set_master(float gain);              /* 0 mutes */
+void hle_dsound_set_wave_gain(float gain);           /* WinMM waveOut / mixer SFX bus gain (0..1) */
+float hle_dsound_get_wave_gain(void);
 int  hle_dsound_buffer_gains(uint32_t buffer, float *l, float *r);   /* a buffer's (or its 3D interface's) left and right gains, for tests */
+typedef struct {
+    uint64_t mix_frames;                             /* total stereo output frames mixed */
+    uint64_t buf_nonzero_frames;                     /* frames with non-zero DirectSound buffer mix */
+    uint64_t stream_nonzero_frames;                  /* frames with non-zero host stream mix */
+    float    buf_peak;                               /* peak |sample| from DirectSound buffers */
+    float    stream_peak;                            /* peak |sample| from host streams */
+    double   buf_energy;                             /* sum of squared samples from DirectSound buffers */
+    double   stream_energy;                          /* sum of squared samples from host streams */
+    uint32_t buffers_created;                        /* secondary buffers created */
+    uint32_t plays;                                  /* IDirectSoundBuffer::Play calls */
+} hle_dsound_stats_t;
+void hle_dsound_get_stats(hle_dsound_stats_t *out, int reset);
 /* A host's answer to IDirectDrawSurface::QueryInterface for an interface the
  * surface does not serve itself (a Direct3D texture, a device): the object
  * (AddRef'd), or 0. */
@@ -361,13 +375,22 @@ extern uint32_t (*hle_dd_surface_qi_hook)(uint32_t surface, const uint8_t *iid);
 /* The same for IDirectDraw::QueryInterface (IDirect3D3, say). */
 extern uint32_t (*hle_dd_qi_hook)(const uint8_t *iid);
 void hle_dsound_register_com(void);                  /* CoCreateInstance(CLSID_DirectSound) (recomp_host_init) */
-/* A host's own sound (a movie's), mixed with the game's buffers: interleaved
- * s16 pushed at its own rate. */
+/* A host's own sound (a movie's or CD music), mixed with the game's buffers:
+ * interleaved s16 pushed at its own rate. */
 int  hle_audio_stream_open(int rate, int channels);   /* an id, or -1 with no audio */
 void hle_audio_stream_push(int id, const int16_t *pcm, int frames);
 int  hle_audio_stream_queued(int id);                 /* frames pushed and not yet played */
+void hle_audio_stream_clear(int id);                  /* drop queued frames immediately */
 void hle_audio_stream_gain(int id, float gain);
 void hle_audio_stream_close(int id);
+/* MCI CD-Audio music playback (mci_cdaudio.c, wired into winmm.c). */
+void     hle_mci_set_cd_gain(float gain);             /* WinMM mixer / aux CD audio bus gain (0..1) */
+float    hle_mci_get_cd_gain(void);
+int      hle_mci_set_cd_path(const char *path);       /* explicit track dir or .cue; NULL restores auto-discovery */
+void     hle_mci_shutdown(void);                      /* stop CD feeder thread and close stream */
+uint32_t hle_mci_send_command(uint32_t id, uint32_t msg, uint32_t flags, uint32_t parm_va);
+uint32_t hle_mci_send_string(const char *cmd, char *ret, uint32_t nret, uint32_t cb_hwnd);
+int      hle_mci_get_error_string(uint32_t err, char *out, uint32_t len);
 int  hle_file_fd(uint32_t handle);                    /* a file HANDLE's descriptor, or -1 */
 extern const win32hle_shim win32hle_mss[];            /* Miles: file helpers, an MP3 ASI codec on ffmpeg (mss.c) */
 extern const win32hle_shim win32hle_bink[];           /* binkw32 on ffmpeg (bink.c; stubs without HLE_WITH_FFMPEG) */

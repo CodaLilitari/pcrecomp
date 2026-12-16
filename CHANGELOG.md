@@ -6,6 +6,24 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- win32hle: portable MCI CD-Audio playback (`runtime/win32hle/mci_cdaudio.c`) and a clean-room,
+  zero-dependency pure-C Ogg Vorbis I streaming decoder (`runtime/win32hle/vorbis_dec.{h,c}`),
+  wired into `mciSendCommandA`, `mciSendStringA`, and `mciGetErrorStringA`. Auto-discovers
+  `MUSIC/TrackNN.ogg` (with virtual data Track 1 when audio tracks start at Track 2),
+  `TrackNN.wav`, or Red Book BIN/CUE disc images case-insensitively, supports TMSF/MSF/ms time
+  formats, `MCI_OPEN`/`CLOSE`/`SET`/`STATUS`/`PLAY`/`SEEK`/`STOP`/`PAUSE`/`RESUME`, and posts
+  `MM_MCINOTIFY` on completion/abort/supersede while streaming decoded stereo PCM into
+  `hle_audio_stream_*`.
+- win32hle: virtual WinMM audio mixer (`mixerGetNumDevs`, `mixerGetDevCapsA`, `mixerOpen`,
+  `mixerClose`, `mixerGetID`, `mixerGetLineInfoA`, `mixerGetLineControlsA`,
+  `mixerGetControlDetailsA`, `mixerSetControlDetails`) and `aux*` / `waveOut*Volume` controls
+  mapping Speakers, WaveOut (`hle_dsound_set_wave_gain`), CompactDisc (`hle_mci_set_cd_gain`), and
+  Synthesizer lines cleanly onto linear `[0..65535]` bus gains, plus `__cdecl` `MCIWndCreateA`
+  returning `0` alongside `ICInfo` for clean AVI intro skipping. Selftest:
+  `runtime/win32hle/mci_audio_selftest.c`.
+- win32hle: DirectSound mixer telemetry (`hle_dsound_get_stats`, `HLE_AUDIOTRACE=1`), optional WAV
+  mix capture (`HLE_AUDIO_DUMP=<path.wav>`), separate Wave bus gain (`hle_dsound_set_wave_gain`),
+  and `hle_audio_stream_clear` for instant pause/seek flush.
 - win32hle: portable guest SEH and EH landing-pad support (`runtime/win32hle/seh.c`). Provides the
   `recomp_eh_push`/`pop`/`owner`/`resume`/`find` landing-pad stack (retiring external `eh_shim.c`
   stubs), wires `recomp_eh_jump_hook` and `recomp_trap_hook`, and implements `RaiseException`,
@@ -59,6 +77,12 @@ versions follow [SemVer](https://semver.org/).
   parameters keep their `int (__cdecl *)(...)` form.
 
 ### Fixed
+- win32hle `dsound.c`: raised secondary buffer limit from 256 to 1,024, added linear interpolation
+  for resampled buffers and host streams, restored creation frequency on
+  `SetFrequency(DSBFREQUENCY_ORIGINAL)` (`0`), clamped positive volume attenuation to `0`, matched
+  `Lock(DSBLOCK_FROMWRITECURSOR)` to `GetCurrentPosition` when stopped, guarded thread-safe reads
+  in `GetCurrentPosition` and `hle_audio_stream_gain`, and cleared `looping`/`mixed` on
+  `DuplicateSoundBuffer`. Selftest: `runtime/win32hle/dsound_selftest.c`.
 - win32hle: `LoadStringA` (`hle_load_string`) now masks `uID` to 16 bits (`id &= 0xFFFFu`, matching Win32
   `MAKEINTRESOURCE((LOWORD(uID) >> 4) + 1)`) and bounds-checks string-table block offsets, fixing both the
   `LoadStringA(id=-1)` crash (where `id/16 + 1 >= 0x10000` was dereferenced as a string pointer) and

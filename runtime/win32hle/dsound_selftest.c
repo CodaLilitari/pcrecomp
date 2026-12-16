@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include "win32hle.h"
 #include "host.h"
 
@@ -144,6 +145,126 @@ int main(void) {
     gains(tc, &l, &r);
     ok("...and not the next one", near(l, 1) && near(r, 1));
     ok("3D interface Release frees both", release("IDirectSound3DBuffer::Release", t) == 0);
+
+    /* ---- 2D PCM playback, formats, volume, frequency, Lock/GetCurrentPosition, wave gain ---- */
+    /* 16-bit stereo 22050 Hz looping buffer */
+    {
+        uint16_t *wfx = (uint16_t *)hle_alloc(18);
+        wfx[0] = 1; wfx[1] = 2; wfx[6] = 4; wfx[7] = 16;
+        uint32_t rate = 22050, avg = 22050 * 4;
+        memcpy(wfx + 2, &rate, 4); memcpy(wfx + 4, &avg, 4);
+        uint32_t *desc = (uint32_t *)hle_alloc(20), *bout = (uint32_t *)hle_alloc(4);
+        desc[0] = 20; desc[1] = 0xE0u; desc[2] = 44100; desc[3] = 0; desc[4] = A(wfx);
+        uint32_t ac[4] = { ds, A(desc), A(bout), 0 };
+        ok("CreateSoundBuffer 16b stereo", call("IDirectSound::CreateSoundBuffer", 4, ac) == 0 && *bout);
+        uint32_t sbuf = *bout;
+
+        /* SetVolume dB attenuation (-600 hundredths of dB ~= 0.501) */
+        uint32_t sv[2] = { sbuf, (uint32_t)-600 };
+        call("IDirectSoundBuffer::SetVolume", 2, sv);
+        gains(sbuf, &l, &r);
+        ok("SetVolume -600 cB ~= 0.5", fabsf(l - 0.5012f) < 0.01f && near(l, r));
+        sv[1] = 0;
+        call("IDirectSoundBuffer::SetVolume", 2, sv);
+        gains(sbuf, &l, &r);
+        ok("SetVolume 0 restores unity", near(l, 1.0f) && near(r, 1.0f));
+
+        /* SetFrequency + DSBFREQUENCY_ORIGINAL (0) restore */
+        uint32_t *fq = (uint32_t *)hle_alloc(4);
+        uint32_t sf[2] = { sbuf, 44100 };
+        call("IDirectSoundBuffer::SetFrequency", 2, sf);
+        uint32_t gf[2] = { sbuf, A(fq) };
+        call("IDirectSoundBuffer::GetFrequency", 2, gf);
+        ok("SetFrequency 44100", *fq == 44100);
+        sf[1] = 0;
+        call("IDirectSoundBuffer::SetFrequency", 2, sf);
+        call("IDirectSoundBuffer::GetFrequency", 2, gf);
+        ok("SetFrequency(0) restores original 22050", *fq == 22050);
+
+        /* Lock(DSBLOCK_FROMWRITECURSOR) while stopped starts at offset 0 (matching GetCurrentPosition) */
+        uint32_t *p1 = (uint32_t *)hle_alloc(4), *n1 = (uint32_t *)hle_alloc(4);
+        uint32_t *p2 = (uint32_t *)hle_alloc(4), *n2 = (uint32_t *)hle_alloc(4);
+        uint32_t lk[8] = { sbuf, 1234, 44100, A(p1), A(n1), A(p2), A(n2), 1u /* DSBLOCK_FROMWRITECURSOR */ };
+        ok("Lock FROMWRITECURSOR stopped", call("IDirectSoundBuffer::Lock", 8, lk) == 0 && *n1 == 44100 && *n2 == 0);
+        int16_t *pcm = (int16_t *)hle_ptr(*p1);
+        for (uint32_t i = 0; i < 44100 / 4; i++) {
+            int16_t v = (int16_t)(16000.0 * sin(2.0 * 3.14159265 * 440.0 * (double)i / 22050.0));
+            pcm[2 * i] = v;
+            pcm[2 * i + 1] = (int16_t)(-v);
+        }
+        uint32_t ul[5] = { sbuf, *p1, *n1, *p2, *n2 };
+        ok("Unlock", call("IDirectSoundBuffer::Unlock", 5, ul) == 0);
+
+        /* Play looping and verify cursor advances + mixer records real non-zero PCM energy */
+        hle_dsound_get_stats(NULL, 1);
+        hle_dsound_set_wave_gain(1.0f);
+        uint32_t pl[4] = { sbuf, 0, 0, 1u /* DSBPLAY_LOOPING */ };
+        ok("Play looping", call("IDirectSoundBuffer::Play", 4, pl) == 0);
+        uint32_t *st = (uint32_t *)hle_alloc(4);
+        uint32_t gs[2] = { sbuf, A(st) };
+        call("IDirectSoundBuffer::GetStatus", 2, gs);
+        ok("GetStatus playing|looping", *st == 5u);
+
+        usleep(120000);
+        uint32_t *pc = (uint32_t *)hle_alloc(4), *wc = (uint32_t *)hle_alloc(4);
+        uint32_t gp[3] = { sbuf, A(pc), A(wc) };
+        call("IDirectSoundBuffer::GetCurrentPosition", 3, gp);
+        ok("looping play cursor advanced", *pc > 0);
+        hle_dsound_stats_t dstats;
+        hle_dsound_get_stats(&dstats, 0);
+        ok("mixer mixed non-zero 16-bit PCM", dstats.buf_nonzero_frames > 0 && dstats.buf_peak > 0.2f);
+
+        /* Wave bus gain = 0 mutes DirectSound buffers cleanly */
+        hle_dsound_set_wave_gain(0.0f);
+        usleep(60000);
+        hle_dsound_get_stats(NULL, 1);
+        usleep(80000);
+        hle_dsound_get_stats(&dstats, 0);
+        ok("wave_gain=0 mutes DirectSound buffers", dstats.buf_nonzero_frames == 0 && dstats.buf_peak == 0.0f);
+        hle_dsound_set_wave_gain(1.0f);
+
+        call("IDirectSoundBuffer::Stop", 1, &sbuf);
+        call("IDirectSoundBuffer::GetStatus", 2, gs);
+        ok("GetStatus stopped after Stop", *st == 0u);
+        release("IDirectSoundBuffer::Release", sbuf);
+    }
+
+    /* 8-bit mono 11025 Hz one-shot buffer completes cleanly and resets playing flag */
+    {
+        uint16_t *wfx = (uint16_t *)hle_alloc(18);
+        wfx[0] = 1; wfx[1] = 1; wfx[6] = 1; wfx[7] = 8;
+        uint32_t rate = 11025, avg = 11025;
+        memcpy(wfx + 2, &rate, 4); memcpy(wfx + 4, &avg, 4);
+        uint32_t *desc = (uint32_t *)hle_alloc(20), *bout = (uint32_t *)hle_alloc(4);
+        desc[0] = 20; desc[1] = 0xE0u; desc[2] = 600; desc[3] = 0; desc[4] = A(wfx); /* ~54 ms */
+        uint32_t ac[4] = { ds, A(desc), A(bout), 0 };
+        ok("CreateSoundBuffer 8b mono", call("IDirectSound::CreateSoundBuffer", 4, ac) == 0 && *bout);
+        uint32_t b8 = *bout;
+
+        uint32_t *p1 = (uint32_t *)hle_alloc(4), *n1 = (uint32_t *)hle_alloc(4);
+        uint32_t *p2 = (uint32_t *)hle_alloc(4), *n2 = (uint32_t *)hle_alloc(4);
+        uint32_t lk[8] = { b8, 0, 600, A(p1), A(n1), A(p2), A(n2), 2u /* ENTIREBUFFER */ };
+        ok("Lock 8b", call("IDirectSoundBuffer::Lock", 8, lk) == 0 && *n1 == 600);
+        uint8_t *pcm8 = (uint8_t *)hle_ptr(*p1);
+        for (uint32_t i = 0; i < 600; i++)
+            pcm8[i] = (uint8_t)(128 + (int)(80.0 * sin(2.0 * 3.14159265 * 880.0 * (double)i / 11025.0)));
+
+        hle_dsound_get_stats(NULL, 1);
+        uint32_t pl[4] = { b8, 0, 0, 0 }; /* one-shot */
+        ok("Play 8b one-shot", call("IDirectSoundBuffer::Play", 4, pl) == 0);
+        uint32_t *st = (uint32_t *)hle_alloc(4);
+        uint32_t gs[2] = { b8, A(st) };
+        for (int tries = 0; tries < 40; tries++) {
+            usleep(15000);
+            call("IDirectSoundBuffer::GetStatus", 2, gs);
+            if (*st == 0) break;
+        }
+        ok("8b one-shot finished automatically", *st == 0u);
+        hle_dsound_stats_t dstats;
+        hle_dsound_get_stats(&dstats, 0);
+        ok("mixer mixed non-zero 8-bit PCM", dstats.buf_nonzero_frames > 0 && dstats.buf_peak > 0.2f);
+        release("IDirectSoundBuffer::Release", b8);
+    }
 
     printf(fails ? "dsound_selftest: %d failed\n" : "dsound_selftest: ok\n", fails);
     return fails != 0;
