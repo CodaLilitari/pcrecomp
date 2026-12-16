@@ -785,6 +785,51 @@ static int g_dx3_said;                                   /* once-only notes, by 
 /* A host's look at each batch (a recorder, a redraw elsewhere): the execute
  * buffer as the game wrote it and its D3DEXECUTEDATA, before it runs. */
 void (*hle_d3d_execute_hook)(uint32_t device, const uint8_t *buffer, uint32_t size, const uint32_t *execute_data);
+void (*hle_d3d_execute_done_hook)(uint32_t device);
+/* The device behind an object a host hands back, or NULL: either device
+ * face's table (DirectX 6's, DirectX 3's), never a guess from the value. */
+static d3ddev_t *dev_of(uint32_t device) {
+    if (!device || (MEM32(device) != g_vt_dev && MEM32(device) != g_vt_dev1)) return NULL;
+    return DEV(device);
+}
+static int pixels_of(surf_t *s, hle_d3d_pixels_t *out) {
+    if (!s || !s->px || !out) return 0;
+    out->px = s->px;
+    out->w = s->w, out->h = s->h, out->pitch = s->pitch, out->bpp = s->bpp;
+    out->rmask = s->rmask, out->gmask = s->gmask, out->bmask = s->bmask, out->amask = s->amask;
+    out->ck_src = s->ck_src, out->ck_lo = s->ck_lo, out->ck_hi = s->ck_hi;
+    out->gen = s->gen;
+    out->surface = s->self;
+    return 1;
+}
+int hle_d3d_texture_pixels(uint32_t handle, hle_d3d_pixels_t *out) {
+    if (!handle || !out) return 0;
+    int live = 0;
+    for (int i = 0; i < g_ntex; i++) if (g_tex_obj[i] == handle) { live = 1; break; }
+    if (!live) return 0;                                 /* released, or never a texture: TEX() would read freed memory */
+    flush();
+    return pixels_of(hle_dd_surf(TEX(handle)->surface), out);
+}
+int hle_d3d_target_pixels(uint32_t device, hle_d3d_pixels_t *out) {
+    d3ddev_t *d = dev_of(device);
+    if (!d) return 0;
+    flush();
+    return pixels_of(hle_dd_surf(d->target), out);
+}
+int hle_d3d_state(uint32_t device, hle_d3d_state_t *out) {
+    d3ddev_t *d = dev_of(device);
+    if (!d || !out) return 0;
+    memcpy(out->rs, d->rs, sizeof out->rs);
+    memcpy(out->tss, d->tss, sizeof out->tss);
+    out->tex[0] = d->tex[0], out->tex[1] = d->tex[1];
+    out->target = d->target;
+    vp_t *v = d->viewport ? VP(d->viewport) : NULL;
+    out->vp_x = v ? v->x : 0, out->vp_y = v ? v->y : 0, out->vp_w = v ? v->w : 0, out->vp_h = v ? v->h : 0;
+    out->vp_cx = v ? v->cx : -1, out->vp_cy = v ? v->cy : 1, out->vp_cw = v ? v->cw : 2, out->vp_ch = v ? v->ch : 2;
+    out->vp_minz = v ? v->minz : 0, out->vp_maxz = v ? v->maxz : 1;
+    out->tlv = d->tlv, out->ntlv = d->ntlv;
+    return 1;
+}
 static void dx3_note(int bit, const char *what) {
     if (!(g_dx3_said & bit)) { g_dx3_said |= bit; fprintf(stderr, "[d3d] DirectX 3: %s\n", what); }
 }
@@ -993,6 +1038,7 @@ static void dv1_Execute(void) {                          /* (this, execute buffe
         }
     }
     T("Execute: %u vertices copied, %u states, %u triangles\n", copied, states, tris);
+    if (hle_d3d_execute_done_hook) { flush(); hle_d3d_execute_done_hook(A32(0)); }
     RET(D3D_OK, 4);
 }
 

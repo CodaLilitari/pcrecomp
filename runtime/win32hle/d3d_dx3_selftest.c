@@ -16,7 +16,9 @@
  *     colour keying starts on (COLORKEYENABLE turns it off);
  *   - a bad buffer draws nothing it should not: an instruction running past
  *     the end, a triangle naming vertices never processed;
- *   - a host's hook sees each buffer before it runs.
+ *   - a host's hook sees each buffer before it runs, and a second the
+ *     drawn target as it ends; a texture handle gives its pixels and key,
+ *     a device its state, and a value that is neither gives nothing.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -107,6 +109,15 @@ static uint8_t g_hook_first;
 static void on_execute(uint32_t device, const uint8_t *buffer, uint32_t size, const uint32_t *ed) {
     g_hooked++, g_hook_dev = device, g_hook_size = size, g_hook_verts = ed[2];
     g_hook_first = buffer[ed[3]];                        /* the first instruction's opcode */
+}
+static int g_done;
+static uint32_t g_done_dev;
+static uint16_t g_done_px;
+static void on_done(uint32_t device) {                   /* the batch's picture, as a recorder takes it */
+    hle_d3d_pixels_t pi;
+    g_done++, g_done_dev = device;
+    if (hle_d3d_target_pixels(device, &pi) && pi.bpp == 16)
+        g_done_px = ((const uint16_t *)(pi.px + (size_t)3 * (size_t)pi.pitch))[3];
 }
 static uint8_t *g_w, *g_base;                            /* writing into the locked buffer */
 static void ins(uint8_t op, uint8_t size, uint16_t count) { g_w[0] = op, g_w[1] = size, g_w[2] = (uint8_t)count, g_w[3] = (uint8_t)(count >> 8); g_w += 4; }
@@ -214,6 +225,7 @@ int main(void) {
 
     /* a flat red triangle over the top left half */
     hle_d3d_execute_hook = on_execute;
+    hle_d3d_execute_done_hook = on_done;
     fill(rt, 0);
     begin();
     tlv(1, 1, 0xFFFF0000u, 0, 0), tlv(15, 1, 0xFFFF0000u, 0, 0), tlv(1, 15, 0xFFFF0000u, 0, 0), tlv(15, 15, 0xFFFF0000u, 0, 0);
@@ -226,7 +238,9 @@ int main(void) {
     ok("the triangle is drawn", at(rt, 3, 3) == 0xF800);
     ok("...and nothing after EXIT", at(rt, 13, 13) == 0);
     ok("the hook saw the buffer", g_hooked == 1 && g_hook_dev == g_dev && g_hook_size == 4096 && g_hook_verts == 4 && g_hook_first == 9);
+    ok("the done hook saw the drawn batch", g_done == 1 && g_done_dev == g_dev && g_done_px == 0xF800);
     hle_d3d_execute_hook = NULL;
+    hle_d3d_execute_done_hook = NULL;
     uint32_t *back = (uint32_t *)hle_alloc(48);
     memset(back, 0, 48);
     back[0] = 48;
@@ -263,6 +277,20 @@ int main(void) {
         if (pass == 0) ok("its keyed texel is not (keying starts on)", at(rt, 2, 2) == 0x8410);
         else ok("...and is with COLORKEYENABLE off", at(rt, 2, 2) == 0x07E0);
     }
+
+    /* for a recorder: a handle's pixels, a device's state, and refusal of
+     * what is neither (handles are guest values: never trusted) */
+    hle_d3d_pixels_t pi;
+    ok("texture pixels from the handle", hle_d3d_texture_pixels(handle, &pi) && pi.w == 2 && pi.h == 2 && pi.bpp == 16 && pi.surface == dst);
+    ok("...the loaded texels", ((const uint16_t *)pi.px)[0] == 0x07E0 && ((const uint16_t *)pi.px)[1] == 0x001F);
+    ok("...and its colour key", pi.ck_src && pi.ck_lo == 0x07E0 && pi.ck_hi == 0x07E0);
+    ok("a bad handle gives nothing", !hle_d3d_texture_pixels(0, &pi) && !hle_d3d_texture_pixels(0x12345u, &pi));
+    hle_d3d_state_t ds;
+    ok("device state", hle_d3d_state(g_dev, &ds) && ds.tex[0] == handle && ds.target == rt && ds.ntlv == 4 && ds.vp_w == 16);
+    ok("...as it stands (keying off, wrap effective)", ds.rs[41] == 0 && ds.tss[0][13] == 1 && ds.tss[0][14] == 1);
+    ok("...with the processed vertices", ds.tlv && ((const float *)(const void *)ds.tlv)[0] == 0.0f);
+    ok("no state for a non-device", !hle_d3d_state(rt, &ds));
+    ok("no target for a non-device", !hle_d3d_target_pixels(rt, &pi));
 
     /* a bad buffer: nothing past the end, no vertex never processed */
     fill(rt, 0);

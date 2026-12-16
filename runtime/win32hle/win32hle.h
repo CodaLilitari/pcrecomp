@@ -383,6 +383,42 @@ extern int hle_d3d_dx3;
  * D3DEXECUTEDATA (12 dwords: vertex offset and count at 1 and 2, the
  * instructions' offset and length at 3 and 4). For a recorder. */
 extern void (*hle_d3d_execute_hook)(uint32_t device, const uint8_t *buffer, uint32_t size, const uint32_t *execute_data);
+/* Called as such an Execute ends, its drawing flushed into the render
+ * target, so a recorder can take the batch's picture (the target's pixels
+ * through hle_d3d_target_pixels) before anything else draws. */
+extern void (*hle_d3d_execute_done_hook)(uint32_t device);
+/* A surface's pixels as the host may read them: valid until the next guest
+ * call, so a host copying them does it now. gen changes when the pixels or
+ * the colour key do; surface is the DirectDraw surface object behind them
+ * (the identity two texture faces of one surface share). */
+typedef struct {
+    const uint8_t *px;
+    int w, h, pitch, bpp;
+    uint32_t rmask, gmask, bmask, amask;
+    int ck_src; uint32_t ck_lo, ck_hi;
+    uint32_t gen;
+    uint32_t surface;
+} hle_d3d_pixels_t;
+/* The pixels a texture handle (from IDirect3DTexture::GetHandle, as
+ * TEXTUREHANDLE takes) names, level 0: 0 when it is not a live texture. */
+int hle_d3d_texture_pixels(uint32_t handle, hle_d3d_pixels_t *out);
+/* A device's render target, its pending drawing flushed first. */
+int hle_d3d_target_pixels(uint32_t device, hle_d3d_pixels_t *out);
+/* A device's drawing state, for a recorder joining mid-run: the render
+ * states and both texture stages as they stand, the bound textures and
+ * target, the current viewport, and the DirectX 3 device's processed
+ * vertices (D3DTLVERTEX, ntlv of them), which persist across batches. */
+typedef struct {
+    uint32_t rs[256];
+    uint32_t tss[2][32];
+    uint32_t tex[2];
+    uint32_t target;
+    int vp_x, vp_y, vp_w, vp_h;
+    float vp_cx, vp_cy, vp_cw, vp_ch, vp_minz, vp_maxz;
+    const uint8_t *tlv;
+    uint32_t ntlv;
+} hle_d3d_state_t;
+int hle_d3d_state(uint32_t device, hle_d3d_state_t *out);   /* 0: not a device */
 void hle_dsound_register_com(void);                  /* CoCreateInstance(CLSID_DirectSound) (recomp_host_init) */
 /* A host's own sound (a movie's), mixed with the game's buffers: interleaved
  * s16 pushed at its own rate. */
