@@ -50,12 +50,71 @@ def u16(b, o):
     return struct.unpack_from(">H", b, o)[0]
 
 
+# cfront operator names, as CodeWarrior writes them
+OPERATORS = {
+    "__nw": "operator new", "__dl": "operator delete", "__nwa": "operator new[]",
+    "__dla": "operator delete[]", "__as": "operator=", "__eq": "operator==", "__ne": "operator!=",
+    "__lt": "operator<", "__gt": "operator>", "__le": "operator<=", "__ge": "operator>=",
+    "__pl": "operator+", "__mi": "operator-", "__ml": "operator*", "__dv": "operator/",
+    "__md": "operator%", "__vc": "operator[]", "__cl": "operator()", "__rf": "operator->",
+    "__apl": "operator+=", "__ami": "operator-=", "__aml": "operator*=", "__adv": "operator/=",
+    "__nt": "operator!", "__aa": "operator&&", "__oo": "operator||", "__pp": "operator++",
+    "__mm": "operator--", "__ls": "operator<<", "__rs": "operator>>", "__ad": "operator&",
+    "__or": "operator|", "__er": "operator^", "__co": "operator~",
+}
+
+
+def _fmt_arg(arg, ud):
+    """One parameter type the way C++ is usually written: `const char*`, `void**`,
+    `const _GUID&`, `char* const*`, `int (__cdecl*)(int)`."""
+    q = ud.Arg.Qualifier
+    t = arg.typename
+    if isinstance(t, ud.FunctionType):
+        params = _fmt_params(t.arg_types, ud)
+        member = t.class_type + "::" if t.is_member else ""
+        out = "%s (%s %s*)(%s)" % (t.return_type, t.call_conv, member, params)
+    else:
+        out = t
+    applied = False
+    for k in arg.qualifiers[::-1]:          # innermost first
+        if k == q.CONST:
+            out = ("const " + out) if not applied else (out + " const")
+        else:
+            out += "*" if k == q.POINTER else "&"
+        applied = True
+    return out
+
+
+def _fmt_params(args, ud):
+    if len(args) == 1 and args[0].typename == "void" and not args[0].qualifiers:
+        return ""
+    return ", ".join(_fmt_arg(a, ud) for a in args)
+
+
 def demangle(name):
-    """CodeWarrior/cfront names through tools/cpp/mac_unmangler; raw if it can't."""
+    """CodeWarrior/cfront names through tools/cpp/mac_unmangler; raw if it can't.
+
+    The unmangler parses; the text is written here, in the usual C++ style
+    (`f(const char*, void**)`, `g()`), so that names from every tool that
+    demangles compare as plain strings.
+    """
     bare = name.lstrip(".")
     try:
-        from mac_unmangler import UnmangledDetails
-        return str(UnmangledDetails(bare))
+        from mac_unmangler import UnmangledDetails as ud
+        d = ud(bare)
+        if d.function_name == "__ct":
+            fn = d.type_name
+        elif d.function_name == "__dt":
+            fn = "~" + d.type_name
+        else:
+            fn = OPERATORS.get(d.function_name, d.function_name)
+        sig = "%s(%s)%s" % (fn, _fmt_params(d.args, ud) if d.function_name != "__dt" else "",
+                            " const" if d.isconst else "")
+        if hasattr(d, "namespace"):
+            return "%s::%s::%s" % (d.namespace, d.type_name, sig)
+        if hasattr(d, "type_name"):
+            return "%s::%s" % (d.type_name, sig)
+        return sig
     except Exception:  # noqa: BLE001 - not every symbol is mangled
         return bare
 

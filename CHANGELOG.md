@@ -20,6 +20,13 @@ versions follow [SemVer](https://semver.org/).
   the source-order check. Seeded with its own best names plus vtable and AI-table names, the Galactic
   Battlegrounds run grows from 3,308 to about 5,100 named functions.
 
+### Changed
+- tools/pef/pef.py `demangle()` writes names in the usual C++ style: `f(const char*, void**)`,
+  `const _GUID&`, `g()` rather than `g(void)`, and cfront operators by their C++ names
+  (`__as` is `operator=`, `__ml` is `operator*`). `mac_unmangler` still does the parsing; only the text
+  changed, so that names from every tool in a pipeline compare as plain strings. Function pointer
+  parameters keep their `int (__cdecl *)(...)` form.
+
 ### Fixed
 - tools/cpp/mac_unmangler.py: a name whose argument types contain `__` (`HWND__`, `HFONT__`) was left
   mangled, because the function name was split only when the symbol held exactly one `__`. It now ends
