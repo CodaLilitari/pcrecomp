@@ -419,6 +419,15 @@ typedef struct {
     uint32_t ntlv;
 } hle_d3d_state_t;
 int hle_d3d_state(uint32_t device, hle_d3d_state_t *out);   /* 0: not a device */
+/* Enhanced rendering (the software rasteriser only): draw each batch a
+ * second time into a target of w x h -- a host asks for its window's size --
+ * with the CPU's drawing laid over it, and hand the composite to the
+ * presenter (hle_screen_picture_hook) at each Flip. 0 x 0 (the default)
+ * turns it off; the game's own surfaces are never touched by it. */
+void hle_d3d_render_size(int w, int h);
+/* The latest composite, XRGB8888: 1 and the picture, or 0 before the first
+ * Flip (or with enhanced rendering off). seq counts the Flips composed. */
+int hle_d3d_enhanced_frame(const uint32_t **px, int *w, int *h, unsigned *seq);
 void hle_dsound_register_com(void);                  /* CoCreateInstance(CLSID_DirectSound) (recomp_host_init) */
 /* A host's own sound (a movie's), mixed with the game's buffers: interleaved
  * s16 pushed at its own rate. */
@@ -480,6 +489,11 @@ extern void (*hle_screen_frame_hook)(const uint8_t *px, int w, int h, int pitch,
 void hle_screen_hold(uint32_t ms);
 void hle_screen_present(void);
 extern int (*hle_screen_compose_hook)(const uint8_t *px16, int pitch, int w, int h, uint32_t *out);   /* a 2x picture */
+/* Preferred over both when it returns 1: a whole picture of its own size
+ * (XRGB8888, tightly packed) to show in the frame's place -- a renderer's
+ * output at the window's resolution, where compose and overlay are fixed
+ * multiples of the game's. */
+extern int (*hle_screen_picture_hook)(const uint32_t **px, int *w, int *h);
 /* Preferred over compose_hook when set: the presenter scales the 1x frame and
  * blends this 2w x 2h ARGB8888 overlay (units' 2x pixels, transparent
  * elsewhere) over it, so the CPU does not upscale the whole frame. *dx..*dh

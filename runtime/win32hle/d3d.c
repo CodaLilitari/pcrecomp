@@ -51,10 +51,19 @@ static void line(const rstate_t *st, const rvert_t *a, const rvert_t *b) {
     if (hle_d3d_gpu) hle_d3d_gpu->line(st, a, b); else d3d_raster_submit_line(st, a, b);
 }
 
+/* Enhanced rendering, ahead of its block by the drawing: the size a host
+ * asked for (0: off), the vertex scale of the pass being emitted, and the
+ * pieces clear() mirrors into the scaled target. */
+static int g_enh_w, g_enh_h;
+static float g_vscale_x = 1, g_vscale_y = 1;             /* vertex() applies it; 1 but in the scaled pass */
+struct d3ddev_s;
+static void enh_clear_rect(struct d3ddev_s *d, surf_t *t, int l, int tp, int r, int b, uint32_t flags, uint32_t argb, float z);
+static void enh_after_clear(struct d3ddev_s *d, surf_t *t);
+
 /* ---- the device ---- */
 #define NRS 256
 #define NTSS 32
-typedef struct {
+typedef struct d3ddev_s {
     uint32_t self, target;                               /* the render target's surface object */
     uint32_t rs[NRS];
     uint32_t tss[2][NTSS];
@@ -65,6 +74,15 @@ typedef struct {
     uint32_t prims, tris;
     uint8_t *tlv;                                        /* DirectX 3: the processed vertices (D3DTLVERTEX), host memory */
     uint32_t ntlv;
+    /* Enhanced rendering (hle_d3d_render_size): the batches again, into a
+     * bigger target of our own. enh_e is the target as this layer last
+     * left it, so what differs from it is the CPU's drawing. */
+    surf_t *enh_t;                                       /* the target enh_s shadows */
+    surf_t *enh_s, *enh_z;                               /* the scaled target and its z-buffer */
+    uint8_t *enh_e;                                      /* enh_t's pixels as the layer left them */
+    int enh_fresh;                                       /* enh_e is current (else the next sync paints all) */
+    uint32_t *enh_c;                                     /* the composite, XRGB8888 at the render size */
+    unsigned enh_seq;                                    /* the Flips composed */
 } d3ddev_t;
 typedef struct {
     uint32_t self, device;
@@ -431,7 +449,9 @@ static void clear(vp_t *v, uint32_t nrects, uint32_t rects, uint32_t flags, uint
             for (int y = tp; y < b && y < zb->h; y++)
                 for (int x = l; x < r && x < zb->w; x++) ((uint16_t *)(zb->px + (size_t)y * (size_t)zb->pitch))[x] = zv;
         }
+        enh_clear_rect(d, t, l, tp, r, b, flags, argb, z);   /* the scaled target clears with it */
     }
+    enh_after_clear(d, t);
     if (!hle_d3d_gpu) hle_dd_mark(t);
 }
 static void vp_Clear(void) {                             /* (this, count, rects, flags): the background material */
@@ -670,11 +690,186 @@ static int vertex(d3ddev_t *d, const float *mvp, uint32_t fvf, const uint8_t *p,
     o->sr = (float)((spec >> 16) & 0xFF) / 255.f, o->sg = (float)((spec >> 8) & 0xFF) / 255.f;
     o->sb = (float)(spec & 0xFF) / 255.f, o->fog = (float)(spec >> 24) / 255.f;
     o->u = u, o->v = vv;
+    o->x *= g_vscale_x, o->y *= g_vscale_y;              /* the enhanced pass's scale; 1 otherwise */
     return 1;
 }
-/* Draw `count` vertices (or `nidx` of them through 16-bit indices) as a
- * primitive type: 1 points, 2 lines, 3 a strip of lines, 4 triangles, 5 a
- * strip, 6 a fan. */
+/* ---- enhanced rendering: the batches again, at the host's size ---- */
+static d3ddev_t *g_enh_dev;                              /* the device the composite comes from */
+static surf_t *enh_surf_new(int w, int h, int bpp, const surf_t *like) {
+    surf_t *s = (surf_t *)calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->w = w, s->h = h, s->bpp = bpp, s->pitch = w * (bpp / 8);
+    s->own_px = s->px = (uint8_t *)calloc((size_t)s->pitch * (size_t)h, 1);
+    if (!s->px) { free(s); return NULL; }
+    if (like) s->rmask = like->rmask, s->gmask = like->gmask, s->bmask = like->bmask, s->amask = like->amask;
+    return s;
+}
+static void enh_surf_free(surf_t *s) { if (s) { free(s->own_px); free(s); } }
+/* The scaled target for this device and target surface, made or remade when
+ * either changes. 0: enhanced rendering is off, or not for this surface. */
+static int enh_ensure(d3ddev_t *d, surf_t *t) {
+    if (!g_enh_w || !g_enh_h || hle_d3d_gpu || !t || !t->px || t->w <= 0 || t->h <= 0) return 0;
+    if (t->bpp != 16 && t->bpp != 32) return 0;
+    if (d->enh_t == t && d->enh_s && d->enh_s->w == g_enh_w && d->enh_s->h == g_enh_h && d->enh_s->bpp == t->bpp) return 1;
+    enh_surf_free(d->enh_s), enh_surf_free(d->enh_z);
+    free(d->enh_e), free(d->enh_c);
+    d->enh_s = enh_surf_new(g_enh_w, g_enh_h, t->bpp, t);
+    d->enh_z = enh_surf_new(g_enh_w, g_enh_h, 16, NULL);
+    d->enh_e = (uint8_t *)malloc((size_t)t->pitch * (size_t)t->h);
+    d->enh_c = (uint32_t *)malloc((size_t)g_enh_w * (size_t)g_enh_h * 4);
+    d->enh_t = (d->enh_s && d->enh_z && d->enh_e && d->enh_c) ? t : NULL;
+    d->enh_fresh = 0, d->enh_seq = 0;
+    if (d->enh_t) g_enh_dev = d;
+    return d->enh_t != NULL;
+}
+/* enh_e becomes the target as it now stands (the layer has just drawn). */
+static void enh_ack(d3ddev_t *d) {
+    surf_t *t = d->enh_t;
+    for (int y = 0; y < t->h; y++) memcpy(d->enh_e + (size_t)y * (size_t)t->pitch, t->px + (size_t)y * (size_t)t->pitch, (size_t)t->pitch);
+    d->enh_fresh = 1;
+}
+/* What in src (the target, or the front a Flip just made of it) is not as
+ * the layer left it is the CPU's drawing: paint it into the scaled target,
+ * each pixel over the rectangle it scales to. */
+static void enh_sync(d3ddev_t *d, surf_t *src) {
+    surf_t *t = d->enh_t, *s = d->enh_s;
+    if (!src || src->w != t->w || src->h != t->h || src->bpp != t->bpp || !src->px) return;
+    int all = !d->enh_fresh;
+    for (int y = 0; y < t->h; y++) {
+        int y0 = y * s->h / t->h, y1 = (y + 1) * s->h / t->h;
+        if (y1 <= y0) y1 = y0 + 1;
+        const uint8_t *sp = src->px + (size_t)y * (size_t)src->pitch, *ep = d->enh_e + (size_t)y * (size_t)t->pitch;
+        for (int x = 0; x < t->w; x++) {
+            uint32_t v;
+            if (t->bpp == 16) { v = ((const uint16_t *)sp)[x]; if (!all && v == ((const uint16_t *)ep)[x]) continue; }
+            else { v = ((const uint32_t *)sp)[x]; if (!all && v == ((const uint32_t *)ep)[x]) continue; }
+            int x0 = x * s->w / t->w, x1 = (x + 1) * s->w / t->w;
+            if (x1 <= x0) x1 = x0 + 1;
+            for (int yy = y0; yy < y1 && yy < s->h; yy++) {
+                uint8_t *dp = s->px + (size_t)yy * (size_t)s->pitch;
+                for (int xx = x0; xx < x1 && xx < s->w; xx++)
+                    if (s->bpp == 16) ((uint16_t *)dp)[xx] = (uint16_t)v; else ((uint32_t *)dp)[xx] = v;
+            }
+        }
+    }
+    if (all) enh_ack(d);
+}
+static void enh_build(d3ddev_t *d, surf_t *src) {
+    enh_sync(d, src);
+    surf_t *s = d->enh_s;
+    int fast565 = s->bpp == 16 && s->rmask == 0xF800 && s->gmask == 0x07E0 && s->bmask == 0x001F;
+    int fast32 = s->bpp == 32 && s->rmask == 0x00FF0000 && s->gmask == 0x0000FF00 && s->bmask == 0x000000FF;
+    for (int y = 0; y < s->h; y++) {
+        const uint8_t *sp = s->px + (size_t)y * (size_t)s->pitch;
+        uint32_t *dp = d->enh_c + (size_t)y * (size_t)s->w;
+        for (int x = 0; x < s->w; x++) {
+            if (fast565) {
+                uint32_t v = ((const uint16_t *)sp)[x], r = v >> 11, g = v >> 5 & 63, b = v & 31;
+                dp[x] = 0xFF000000u | (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
+            } else if (fast32) {
+                dp[x] = ((const uint32_t *)sp)[x] | 0xFF000000u;
+            } else {
+                float o[4];
+                d3d_texel(s, x, y, o, NULL);
+                dp[x] = 0xFF000000u | (uint32_t)(o[0] * 255 + .5f) << 16 | (uint32_t)(o[1] * 255 + .5f) << 8 | (uint32_t)(o[2] * 255 + .5f);
+            }
+        }
+    }
+    d->enh_seq++;
+}
+static void enh_clear_rect(d3ddev_t *d, surf_t *t, int l, int tp, int r, int b, uint32_t flags, uint32_t argb, float z) {
+    if (!enh_ensure(d, t)) return;
+    surf_t *s = d->enh_s, *zb = d->enh_z;
+    int sl = l * s->w / t->w, st = tp * s->h / t->h, sr = (r * s->w + t->w - 1) / t->w, sb = (b * s->h + t->h - 1) / t->h;
+    if (sl < 0) sl = 0;
+    if (st < 0) st = 0;
+    if (sr > s->w) sr = s->w;
+    if (sb > s->h) sb = s->h;
+    if (flags & 1) {
+        uint32_t c = d3d_pack(s, (float)((argb >> 16) & 0xFF) / 255.f, (float)((argb >> 8) & 0xFF) / 255.f,
+                              (float)(argb & 0xFF) / 255.f, (float)(argb >> 24) / 255.f);
+        for (int y = st; y < sb; y++)
+            for (int x = sl; x < sr; x++) {
+                if (s->bpp == 16) ((uint16_t *)(s->px + (size_t)y * (size_t)s->pitch))[x] = (uint16_t)c;
+                else ((uint32_t *)(s->px + (size_t)y * (size_t)s->pitch))[x] = c;
+            }
+    }
+    if (flags & 2) {
+        uint16_t zv = (uint16_t)((z < 0 ? 0 : z > 1 ? 1 : z) * 65535.f);
+        for (int y = st; y < sb; y++)
+            for (int x = sl; x < sr; x++) ((uint16_t *)(zb->px + (size_t)y * (size_t)zb->pitch))[x] = zv;
+    }
+}
+static void enh_after_clear(d3ddev_t *d, surf_t *t) { if (d && d->enh_t == t) enh_ack(d); }
+static void (*g_enh_prev_flip)(surf_t *front, surf_t *back);
+static void enh_flip(surf_t *front, surf_t *back) {
+    d3ddev_t *d = g_enh_dev;
+    if (d && d->enh_t && d->enh_t == back && front) {
+        enh_build(d, front);                             /* front holds the finished frame */
+        enh_ack(d);                                      /* back holds the old front now: the new baseline */
+    }
+    if (g_enh_prev_flip) g_enh_prev_flip(front, back);
+}
+static int enh_picture(const uint32_t **px, int *w, int *h) { return hle_d3d_enhanced_frame(px, w, h, NULL); }
+int hle_d3d_enhanced_frame(const uint32_t **px, int *w, int *h, unsigned *seq) {
+    d3ddev_t *d = g_enh_dev;
+    if (!d || !d->enh_t || !d->enh_c) return 0;
+    if (!d->enh_seq) enh_build(d, d->enh_t);             /* no Flip yet: compose what stands */
+    if (px) *px = d->enh_c;
+    if (w) *w = g_enh_w;
+    if (h) *h = g_enh_h;
+    if (seq) *seq = d->enh_seq;
+    return 1;
+}
+void hle_d3d_render_size(int w, int h) {
+    if (w <= 0 || h <= 0) w = h = 0;
+    g_enh_w = w, g_enh_h = h;
+    if (w) {
+        if (hle_dd_flip_hook != enh_flip) g_enh_prev_flip = hle_dd_flip_hook, hle_dd_flip_hook = enh_flip;
+        hle_screen_picture_hook = enh_picture;
+    } else if (hle_screen_picture_hook == enh_picture) {
+        hle_screen_picture_hook = NULL;
+    }
+}
+
+/* Emit `count` vertices (or `nidx` of them through 16-bit indices) as a
+ * primitive type -- 1 points, 2 lines, 3 a strip of lines, 4 triangles, 5 a
+ * strip, 6 a fan -- into a state; the triangles emitted. */
+static uint32_t emit_prims(d3ddev_t *d, rstate_t *st, uint32_t type, uint32_t fvf, const uint8_t *verts,
+                           const uint16_t *idx, uint32_t n, uint32_t stride, const float *mvp) {
+    uint32_t tris = 0;
+#define V(i, out) vertex(d, mvp, fvf, verts + (size_t)stride * (size_t)(idx ? idx[i] : (i)), out)
+    rvert_t a, b, c;
+    switch (type) {
+    case 4:
+        for (uint32_t i = 0; i + 2 < n; i += 3)
+            if (V(i, &a) && V(i + 1, &b) && V(i + 2, &c)) tri(st, &a, &b, &c), tris++;
+        break;
+    case 5:
+        for (uint32_t i = 0; i + 2 < n; i++)
+            if (V(i, &a) && V(i + 1, &b) && V(i + 2, &c)) {
+                if (i & 1) tri(st, &b, &a, &c); else tri(st, &a, &b, &c);
+                tris++;
+            }
+        break;
+    case 6:
+        if (n >= 3 && V(0, &a))
+            for (uint32_t i = 1; i + 1 < n; i++)
+                if (V(i, &b) && V(i + 1, &c)) tri(st, &a, &b, &c), tris++;
+        break;
+    case 2:
+        for (uint32_t i = 0; i + 1 < n; i += 2) if (V(i, &a) && V(i + 1, &b)) line(st, &a, &b);
+        break;
+    case 3:
+        for (uint32_t i = 0; i + 1 < n; i++) if (V(i, &a) && V(i + 1, &b)) line(st, &a, &b);
+        break;
+    case 1:
+        for (uint32_t i = 0; i < n; i++) if (V(i, &a)) line(st, &a, &a);
+        break;
+    }
+#undef V
+    return tris;
+}
 static void draw(d3ddev_t *d, uint32_t type, uint32_t fvf, const uint8_t *verts, uint32_t nverts,
                  const uint16_t *idx, uint32_t nidx) {
     rstate_t st;
@@ -686,37 +881,29 @@ static void draw(d3ddev_t *d, uint32_t type, uint32_t fvf, const uint8_t *verts,
     mul(d->world, d->view, vm);
     mul(vm, d->proj, mvp);
     d->prims++;
-#define V(i, out) vertex(d, mvp, fvf, verts + (size_t)stride * (size_t)(idx ? idx[i] : (i)), out)
-    rvert_t a, b, c;
-    switch (type) {
-    case 4:
-        for (uint32_t i = 0; i + 2 < n; i += 3)
-            if (V(i, &a) && V(i + 1, &b) && V(i + 2, &c)) tri(&st, &a, &b, &c), d->tris++;
-        break;
-    case 5:
-        for (uint32_t i = 0; i + 2 < n; i++)
-            if (V(i, &a) && V(i + 1, &b) && V(i + 2, &c)) {
-                if (i & 1) tri(&st, &b, &a, &c); else tri(&st, &a, &b, &c);
-                d->tris++;
-            }
-        break;
-    case 6:
-        if (n >= 3 && V(0, &a))
-            for (uint32_t i = 1; i + 1 < n; i++)
-                if (V(i, &b) && V(i + 1, &c)) tri(&st, &a, &b, &c), d->tris++;
-        break;
-    case 2:
-        for (uint32_t i = 0; i + 1 < n; i += 2) if (V(i, &a) && V(i + 1, &b)) line(&st, &a, &b);
-        break;
-    case 3:
-        for (uint32_t i = 0; i + 1 < n; i++) if (V(i, &a) && V(i + 1, &b)) line(&st, &a, &b);
-        break;
-    case 1:
-        for (uint32_t i = 0; i < n; i++) if (V(i, &a)) line(&st, &a, &a);
-        break;
-    }
-#undef V
+    int enh = enh_ensure(d, st.target);
+    if (enh) { flush(); enh_sync(d, st.target); }        /* the CPU's work first: the batch draws over it */
+    d->tris += emit_prims(d, &st, type, fvf, verts, idx, n, stride, mvp);
     if (!hle_d3d_gpu) hle_dd_mark(st.target);
+    if (enh) {
+        flush(), enh_ack(d);
+        float kx = (float)g_enh_w / (float)st.target->w, ky = (float)g_enh_h / (float)st.target->h;
+        rstate_t st2 = st;
+        st2.target = d->enh_s, st2.zbuf = st.zbuf ? d->enh_z : NULL;
+        st2.clip_l = (int)(st.clip_l * kx), st2.clip_t = (int)(st.clip_t * ky);
+        st2.clip_r = (int)(st.clip_r * kx + .5f), st2.clip_b = (int)(st.clip_b * ky + .5f);
+        if (st2.clip_l < 0) st2.clip_l = 0;
+        if (st2.clip_t < 0) st2.clip_t = 0;
+        if (st2.clip_r > g_enh_w) st2.clip_r = g_enh_w;
+        if (st2.clip_b > g_enh_h) st2.clip_b = g_enh_h;
+        if (st2.clip_r <= st2.clip_l || st2.clip_b <= st2.clip_t)
+            st2.clip_l = st2.clip_t = 0, st2.clip_r = g_enh_w, st2.clip_b = g_enh_h;
+        d3d_raster_prepare(&st2);
+        g_vscale_x = kx, g_vscale_y = ky;
+        emit_prims(d, &st2, type, fvf, verts, idx, n, stride, mvp);
+        g_vscale_x = g_vscale_y = 1;
+        flush();
+    }
 }
 static void dv_DrawPrimitive(void) {                     /* (this, type, fvf, verts, count, flags) */
     draw(DEV(A32(0)), A32(1), A32(2), (const uint8_t *)APTR(3), A32(4), NULL, 0);

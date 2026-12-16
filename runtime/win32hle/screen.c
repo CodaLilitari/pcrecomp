@@ -123,6 +123,9 @@ void (*hle_screen_frame_hook)(const uint8_t *px, int w, int h, int pitch, int bp
 /* A host's own picture at twice the size (an HD layer): fills out with 2w x
  * 2h XRGB from the 16-bit frame and returns 1, or returns 0 for the 1x. */
 int (*hle_screen_compose_hook)(const uint8_t *px16, int pitch, int w, int h, uint32_t *out);
+/* A renderer's own picture at its own size, preferred over compose and the
+ * overlay: XRGB8888, tightly packed, shown in the frame's place. */
+int (*hle_screen_picture_hook)(const uint32_t **px, int *w, int *h);
 static uint32_t *g_hd;
 static size_t g_hd_n;
 /* The HD overlay (hle_screen_overlay_hook): a 2x ARGB layer blended over the
@@ -379,25 +382,30 @@ static void present(int flip) {
     }
 #endif
     int hd = 0, ov = 0, ovx = 0, ovy = 0, ovw = 0, ovh = 0;
-    if (bpp == 16 && hle_screen_overlay_hook) {        /* 1x base scaled on the GPU + an Nx overlay */
+    const uint32_t *pic = NULL;
+    int pw = 0, ph = 0;
+    int have_pic = bpp == 16 && hle_screen_picture_hook && hle_screen_picture_hook(&pic, &pw, &ph) && pic && pw > 0 && ph > 0;
+    if (!have_pic && bpp == 16 && hle_screen_overlay_hook) {        /* 1x base scaled on the GPU + an Nx overlay */
         if (g_ov_n < (size_t)w * h * 9) {              /* sized for the largest scale (3x) */
             free(g_ov); g_ov_n = (size_t)w * h * 9; g_ov = (uint32_t *)calloc(g_ov_n, 4);
             if (g_ov_tex) { SDL_DestroyTexture(g_ov_tex); g_ov_tex = NULL; }
         }
         ov = g_ov ? hle_screen_overlay_hook(px, pitch, w, h, g_ov, &ovx, &ovy, &ovw, &ovh) : 0;
     }
-    if (!ov && bpp == 16 && hle_screen_compose_hook) { /* the old full 2x compose (other titles) */
+    if (!have_pic && !ov && bpp == 16 && hle_screen_compose_hook) { /* the old full 2x compose (other titles) */
         if (g_hd_n < (size_t)w * h * 4) { free(g_hd); g_hd_n = (size_t)w * h * 4; g_hd = (uint32_t *)malloc(g_hd_n * 4); }
         hd = g_hd && hle_screen_compose_hook(px, pitch, w, h, g_hd);
     }
-    int fmt = bpp == 16 && !hd ? SDL_PIXELFORMAT_RGB565 : SDL_PIXELFORMAT_RGB888;
-    int tw = hd ? 2 * w : w, th = hd ? 2 * h : h;
+    int fmt = bpp == 16 && !hd && !have_pic ? SDL_PIXELFORMAT_RGB565 : SDL_PIXELFORMAT_RGB888;
+    int tw = have_pic ? pw : hd ? 2 * w : w, th = have_pic ? ph : hd ? 2 * h : h;
     if (!g_tex || g_tex_w != tw || g_tex_h != th || g_tex_fmt != fmt) {
         if (g_tex) SDL_DestroyTexture(g_tex);
         g_tex = SDL_CreateTexture(g_ren, (Uint32)fmt, SDL_TEXTUREACCESS_STREAMING, tw, th);
         g_tex_w = tw, g_tex_h = th, g_tex_fmt = fmt;
     }
-    if (hd) {
+    if (have_pic) {
+        SDL_UpdateTexture(g_tex, NULL, pic, tw * 4);
+    } else if (hd) {
         SDL_UpdateTexture(g_tex, NULL, g_hd, tw * 4);
     } else if (bpp == 8) {
         if (g_conv_n < (size_t)w * h) { free(g_conv); g_conv_n = (size_t)w * h; g_conv = (uint32_t *)malloc(g_conv_n * 4); }

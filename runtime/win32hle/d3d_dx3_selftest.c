@@ -18,7 +18,9 @@
  *     the end, a triangle naming vertices never processed;
  *   - a host's hook sees each buffer before it runs, and a second the
  *     drawn target as it ends; a texture handle gives its pixels and key,
- *     a device its state, and a value that is neither gives nothing.
+ *     a device its state, and a value that is neither gives nothing;
+ *   - enhanced rendering draws the batch again at the size a host asks
+ *     for, the CPU's drawing over it, the game's surface untouched.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -291,6 +293,28 @@ int main(void) {
     ok("...with the processed vertices", ds.tlv && ((const float *)(const void *)ds.tlv)[0] == 0.0f);
     ok("no state for a non-device", !hle_d3d_state(rt, &ds));
     ok("no target for a non-device", !hle_d3d_target_pixels(rt, &pi));
+
+    /* enhanced rendering: the batch again at the size asked, the CPU's
+     * drawing over it, the game's surface exactly as without it */
+    const uint32_t *epx = NULL;
+    int ew = 0, eh = 0;
+    ok("no enhanced frame before a size is asked", !hle_d3d_enhanced_frame(&epx, &ew, &eh, NULL));
+    hle_d3d_render_size(32, 32);
+    fill(rt, 0);
+    begin();
+    tlv(1, 1, 0xFFFF0000u, 0, 0), tlv(15, 1, 0xFFFF0000u, 0, 0), tlv(1, 15, 0xFFFF0000u, 0, 0), tlv(15, 15, 0xFFFF0000u, 0, 0);
+    ins(9, 16, 1), w32(2), w16(0), w16(0), w32(4), w32(0);
+    ins(8, 8, 3), state(9, 1), state(22, 1), state(1, 0);
+    ins(3, 8, 1), w16(0), w16(1), w16(2), w16(0);
+    ins(11, 0, 0);
+    run(4);
+    ok("the game's picture is as it was", at(rt, 3, 3) == 0xF800 && at(rt, 13, 13) == 0);
+    pixels(rt, &p)[13 * p + 13] = 0x07E0;                /* one CPU pixel, after the batch */
+    ok("an enhanced frame at the asked size", hle_d3d_enhanced_frame(&epx, &ew, &eh, NULL) && ew == 32 && eh == 32);
+    ok("the triangle drawn there too", epx[6 * 32 + 6] == 0xFFFF0000u && epx[7 * 32 + 7] == 0xFFFF0000u);
+    ok("the CPU's pixel over it, scaled", epx[26 * 32 + 26] == 0xFF00FF00u && epx[27 * 32 + 27] == 0xFF00FF00u);
+    ok("nothing where nothing was drawn", epx[20 * 32 + 20] == 0xFF000000u);
+    hle_d3d_render_size(0, 0);
 
     /* a bad buffer: nothing past the end, no vertex never processed */
     fill(rt, 0);
