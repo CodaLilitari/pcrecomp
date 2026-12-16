@@ -22,9 +22,18 @@ unwrappers, and the game projects that built them.
 
 ## Contributors
 
-### CodaLilitari ([@CodaLilitari](https://github.com/CodaLilitari)), with Red (Claude, Anthropic)
+### CodaLilitari ([@CodaLilitari](https://github.com/CodaLilitari)), with Red (Claude, Anthropic) and Muse Code (muse-wonder-full-1.0, Meta)
 The classic Mac OS PowerPC (PEF) front end and the Mac-to-PC name matcher in `tools/pef/`, written by
 Red in CodaLilitari's sessions for Star Wars: Galactic Battlegrounds.
+
+**Galactic Battlegrounds to its main menu**: a local DirectPlay session in win32hle (`dplayx.c`:
+IDirectPlay, IDirectPlay4A and the lobby, by ordinal and by name, with empty enumerations, plus its
+selftest), a served file version for the system DLLs the layer implements (the game checks
+`dplayx.dll` for DirectPlay 6.1a by file version, and the layer is that DLL), and the single calls
+the bring-up named: `GetPriorityClass`, `IsDBCSLeadByte`, `SystemParametersInfoA`,
+`Get/SetClassLongA`, `IsIconic`/`IsZoomed`, `mciSendCommandA` and `ICInfo`. With them,
+`Battlegrounds.exe`, lifted with the recovered Mac names, runs headless on Linux to its 800x600 main
+menu. Written by Muse Code in CodaLilitari's sessions.
 
 ### Chris Pressland ([@cpressland](https://github.com/cpressland))
 **native32 under Wine** (#55): found why lifted programs could not take a
