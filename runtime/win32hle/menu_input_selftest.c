@@ -335,6 +335,55 @@ int main(void) {
     if (ic) hle_gdi_release_dc(ic);
     ok("WinExec returns > 31", call("WinExec", 2, (uint32_t[]){ hle_guest_strdup("noop"), 1 }) > 31u);
 
+    /* ---- 5. LoadStringA high-word masking & GetTempPathA / GetTempFileNameA ---- */
+    uint32_t sbuf = hle_va(hle_alloc(32));
+    MEM8(sbuf) = 'X';
+    ok("LoadStringA(id=-1) returns 0 without crashing",
+       call("LoadStringA", 4, (uint32_t[]){ 0, 0xFFFFFFFFu, sbuf, 32 }) == 0u && MEM8(sbuf) == 0);
+    /* Build a synthetic 3-level RT_STRING resource tree for block (0x89D9/16)+1 = 0x89E, slot 9 = "Hello" */
+    uint32_t smod = hle_va(hle_alloc(0x400));
+    memset(hle_ptr(smod), 0, 0x400);
+    uint32_t rva = 0x100u;                                        /* resource dir RVA */
+    /* Level 1 (type = RT_STRING = 6) -> Level 2 at +0x20 */
+    MEM16(smod + rva + 14) = 1;
+    MEM32(smod + rva + 16) = 6u;
+    MEM32(smod + rva + 20) = 0x80000000u | 0x20u;
+    /* Level 2 (block ID = (0x89D9 >> 4) + 1 = 0x89E) -> Level 3 at +0x40 */
+    MEM16(smod + rva + 0x20 + 14) = 1;
+    MEM32(smod + rva + 0x20 + 16) = (0x89D9u >> 4) + 1u;
+    MEM32(smod + rva + 0x20 + 20) = 0x80000000u | 0x40u;
+    /* Level 3 (lang 0x0409) -> data entry at +0x60 */
+    MEM16(smod + rva + 0x40 + 14) = 1;
+    MEM32(smod + rva + 0x40 + 16) = 0x0409u;
+    MEM32(smod + rva + 0x40 + 20) = 0x60u;
+    /* Data entry -> UTF-16 string block at RVA 0x200, size 48 */
+    MEM32(smod + rva + 0x60 + 0) = 0x200u;
+    MEM32(smod + rva + 0x60 + 4) = 48u;
+    /* 9 empty strings (2 bytes each = 18 bytes), then slot 9: len=5, "Hello" */
+    uint32_t sblk = smod + 0x200u + 18u;
+    MEM16(sblk) = 5;
+    const char *hello = "Hello";
+    for (int i = 0; i < 5; i++) MEM16(sblk + 2u + 2u * (uint32_t)i) = (uint16_t)hello[i];
+    hle_module_add("synth_str.dll", smod, rva, 0x300u, 0);
+    uint32_t n1 = call("LoadStringA", 4, (uint32_t[]){ smod, 0x89D9u, sbuf, 32 });
+    ok("LoadStringA loads normal 16-bit string ID", n1 == 5u && !strcmp((const char *)hle_ptr(sbuf), "Hello"));
+    MEM8(sbuf) = 0;
+    uint32_t n2 = call("LoadStringA", 4, (uint32_t[]){ smod, 0x289D9u, sbuf, 32 });
+    ok("LoadStringA masks high-word flag (0x289D9 -> 0x89D9)", n2 == 5u && !strcmp((const char *)hle_ptr(sbuf), "Hello"));
+    ok("LoadStringA(smod, -1) returns 0 without crashing",
+       call("LoadStringA", 4, (uint32_t[]){ smod, 0xFFFFFFFFu, sbuf, 32 }) == 0u && MEM8(sbuf) == 0);
+
+    uint32_t tdir = hle_va(hle_alloc(260)), tfile = hle_va(hle_alloc(260));
+    uint32_t tlen = call("GetTempPathA", 2, (uint32_t[]){ 260, tdir });
+    const char *td = (const char *)hle_ptr(tdir);
+    ok("GetTempPathA returns trailing-slash path", tlen > 0 && (td[tlen - 1] == '\\' || td[tlen - 1] == '/'));
+    uint32_t uniq = call("GetTempFileNameA", 4, (uint32_t[]){ tdir, hle_guest_strdup("tst"), 0, tfile });
+    const char *tf = (const char *)hle_ptr(tfile);
+    char tf_host[1024];
+    ok("GetTempFileNameA creates real file without double backslash",
+       uniq != 0 && strlen(tf) > 2 && strstr(tf + 2, "\\\\") == NULL && hle_host_path(tf, tf_host, sizeof tf_host));
+    call("DeleteFileA", 1, (uint32_t[]){ tfile });
+
     printf("menu_input_selftest: %s (%d failure(s))\n", fails ? "FAIL" : "ok", fails);
     return fails != 0;
 }

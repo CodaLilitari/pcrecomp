@@ -162,6 +162,9 @@ static int cached_stat(const char *path, int *is_dir) {
     size_t dl = (size_t)(slash - path);
     if (dl >= sizeof dir) return 0;
     memcpy(dir, path, dl), dir[dl] = 0;
+#ifdef _WIN32
+    if (dl == 2 && dir[1] == ':' && dl + 2 < sizeof dir) dir[2] = '/', dir[3] = 0;
+#endif
     return dir_find(dl ? dir : "/", slash + 1, name, sizeof name, is_dir) && !strcmp(name, slash + 1);
 }
 
@@ -381,6 +384,23 @@ static int host_path_plain(const char *guest, char *out, size_t n) {
     if (((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':') {
         int drv = (p[0] | 0x20) - 'a';
         const char *root = drive_root(drv);
+#ifdef _WIN32
+        if (!root && drv != 'z' - 'a') {
+            cbuf[0] = (char)('A' + drv); cbuf[1] = ':'; cbuf[2] = '/'; cbuf[3] = 0;
+            const char *q = p + 2;
+            while (*q == '\\' || *q == '/') q++;
+            int has_sub = strchr(q, '\\') != NULL || strchr(q, '/') != NULL;
+            if (drv != 'c' - 'a') {
+                if (access(cbuf, F_OK) == 0) root = cbuf;
+            } else if (has_sub || access(cbuf, W_OK) == 0) {
+                root = cbuf;
+            } else {
+                char probe[768];
+                snprintf(probe, sizeof probe, "C:/%s", q);
+                if (access(probe, F_OK) == 0) root = cbuf;
+            }
+        }
+#endif
         if (!root && drv == 'c' - 'a') root = default_c_root(cbuf, sizeof cbuf);
         if (!root) return 0;
         anchor = *root ? root : "/";

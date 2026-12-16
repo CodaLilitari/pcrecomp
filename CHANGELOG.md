@@ -59,6 +59,14 @@ versions follow [SemVer](https://semver.org/).
   parameters keep their `int (__cdecl *)(...)` form.
 
 ### Fixed
+- win32hle: `LoadStringA` (`hle_load_string`) now masks `uID` to 16 bits (`id &= 0xFFFFu`, matching Win32
+  `MAKEINTRESOURCE((LOWORD(uID) >> 4) + 1)`) and bounds-checks string-table block offsets, fixing both the
+  `LoadStringA(id=-1)` crash (where `id/16 + 1 >= 0x10000` was dereferenced as a string pointer) and
+  high-word-flagged string IDs used by campaign/mission screens; `GetTempPathA` and `GetTempFileNameA` now
+  resolve to the host's real temp directory without double separators and create the temp file when
+  `uUnique == 0`; and `hle_path.c` on `_WIN32` now resolves unmapped real Windows drive paths (such as
+  `%TEMP%` under `C:\Users\...`) to `X:/` instead of remapping them under `cwd` while preserving the
+  read-only `C:\` root fallback. Selftest: `menu_input_selftest.c`.
 - tools/lift (`drive32.py`, `generate.py`, `lift32.py`), `tools/disasm/disasm32.py`, and
   `recomp_types.h`: general coroutine stack save/restore lifting for streaming decoders and fibers
   that suspend by saving their inner guest call stack and resume later by pushing it back onto

@@ -475,14 +475,61 @@ static void k_GetLogicalDriveStringsA(void) {          /* (n, buf): "C:\" ... */
 }
 static void k_GetTempFileNameA(void) {                   /* (dir, prefix, unique, out) */
     static unsigned n;
-    unsigned u = A32(2) ? A32(2) : (++n & 0xFFFF);
-    snprintf(ASTR(3), 260, "%s\\%.3s%04X.TMP", ASTR(0) ? ASTR(0) : ".", ASTR(1) ? ASTR(1) : "", u);
+    const char *dir = ASTR(0), *pfx = ASTR(1);
+    char *out = ASTR(3);
+    if (!dir || !*dir) dir = ".";
+    if (!pfx) pfx = "";
+    size_t dlen = strlen(dir);
+    const char *sep = (dlen > 0 && (dir[dlen - 1] == '\\' || dir[dlen - 1] == '/')) ? "" : "\\";
+    uint32_t req = A32(2);
+    unsigned u = req ? (req & 0xFFFFu) : 1u;
+    char name[260];
+    if (!req) {
+        unsigned pid = (unsigned)getpid() & 0xFFFFu;
+        for (int tries = 0; tries < 256; tries++) {
+            u = ((++n ^ pid) & 0xFFFFu);
+            if (!u) u = 1u;
+            snprintf(name, sizeof name, "%s%s%.3s%04X.TMP", dir, sep, pfx, u);
+            char host[1024];
+            if (hle_host_path(name, host, sizeof host)) continue;
+            host[0] = 0;
+            hle_host_path_for_write(name, host, sizeof host, 0);
+            if (host[0]) {
+                FILE *f = fopen(host, "wb");
+                if (f) { fclose(f); hle_path_changed(); break; }
+            }
+            break;
+        }
+    } else {
+        snprintf(name, sizeof name, "%s%s%.3s%04X.TMP", dir, sep, pfx, u);
+    }
+    if (out) snprintf(out, 260, "%s", name);
     RET(u, 4);
 }
 static void k_GetLogicalDrives(void) { RET(hle_drive_mask(), 0); }
 static void k_GetWindowsDirectoryA(void) { snprintf(ASTR(0), A32(1), "C:\\WINDOWS"); RET(10, 2); }
 static void k_GetSystemDirectoryA(void)  { snprintf(ASTR(0), A32(1), "C:\\WINDOWS\\SYSTEM32"); RET(19, 2); }
-static void k_GetTempPathA(void) { snprintf(ASTR(1), A32(0), "C:\\WINDOWS\\TEMP\\"); RET(16, 2); }
+static void k_GetTempPathA(void) {                       /* (nBufferLength, lpBuffer) */
+    const char *t = getenv("TMPDIR");
+    if (!t || !*t) t = getenv("TEMP");
+    if (!t || !*t) t = getenv("TMP");
+#ifdef _WIN32
+    if (!t || !*t) t = ".";
+#else
+    if (!t || !*t) t = "/tmp";
+#endif
+    char g[1024];
+    hle_guest_path(t, g, sizeof g);
+    size_t len = strlen(g);
+    if (len == 0 || (g[len - 1] != '\\' && g[len - 1] != '/')) {
+        if (len + 1 < sizeof g) g[len++] = '\\', g[len] = 0;
+    }
+    uint32_t cap = A32(0);
+    char *out = ASTR(1);
+    if (!out || cap <= len) RET((uint32_t)(len + 1), 2);
+    memcpy(out, g, len + 1);
+    RET((uint32_t)len, 2);
+}
 static void k_GetComputerNameA(void) { if (A32(1) && MEM32(A32(1)) > 5) { strcpy(ASTR(0), "HLEPC"); MEM32(A32(1)) = 5; RET(1, 2); } RET(0, 2); }
 
 /* --- SEH / error hooks: implemented in seh.c --- */
