@@ -30,7 +30,7 @@ import lift32
 from pe_analyze import analyze_pe, build_iat_map
 from lift32 import Lifter
 from capstone import Cs, CS_ARCH_X86, CS_MODE_32
-from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_CS
+from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_CS, X86_REG_EBP, X86_REG_ESP
 from disasm32 import decode
 
 
@@ -419,9 +419,219 @@ def abi_scan(instructions, va, leaders=()):
     return [own, sorted(set(calls)), sorted(tails), h]
 
 
+def stack_profile(instructions, entry):
+    """Lightweight intra-body stack-delta summary for shared-epilogue detection.
+
+    Walks `instructions` from `entry` tracking the net change to `esp` relative
+    to entry (0), or `'restore'` once `esp` is reloaded from memory/a register
+    or torn down by a `leave` without a local `mov ebp, esp`.
+
+    Returns `(ret_deltas, out_jmps, direct_calls, has_push)`:
+      * `ret_deltas`: set of deltas (int or `'restore'`) reaching a `ret`/`retn`
+      * `out_jmps`: list of `(target_va_or_None, delta)` leaving the body
+      * `direct_calls`: set of direct `call` targets
+      * `has_push`: True if the body pushes or adjusts `esp` downward
+    """
+    if not instructions:
+        return set(), [], set(), False
+    by_va = {i.address: idx for idx, i in enumerate(instructions)}
+    if entry not in by_va:
+        return set(), [], set(), False
+    has_mov_ebp_esp = any(
+        i.mnemonic == 'mov' and len(i.operands) == 2
+        and i.operands[0].type == X86_OP_REG and i.operands[0].reg == X86_REG_EBP
+        and i.operands[1].type == X86_OP_REG and i.operands[1].reg == X86_REG_ESP
+        for i in instructions
+    )
+
+    def step(ins, d):
+        m = ins.mnemonic
+        ops = ins.operands
+        if d == 'restore':
+            return 'restore'
+        if m == 'push':
+            return d - (2 if ops and ops[0].size == 2 else 4)
+        if m == 'pop':
+            return d + (2 if ops and ops[0].size == 2 else 4)
+        if m in ('pushad', 'pushal'):
+            return d - 32
+        if m in ('popad', 'popal'):
+            return d + 32
+        if m in ('pushaw', 'pusha'):
+            return d - 16
+        if m in ('popaw', 'popa'):
+            return d + 16
+        if m in ('pushfd', 'pushf'):
+            return d - 4
+        if m in ('popfd', 'popf'):
+            return d + 4
+        if m == 'sub' and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ESP:
+            if ops[1].type == X86_OP_IMM:
+                val = ops[1].imm & 0xFFFFFFFF
+                if val >= 0x80000000:
+                    val -= 0x100000000
+                return d - val
+            return 'restore'
+        if m == 'add' and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ESP:
+            if ops[1].type == X86_OP_IMM:
+                val = ops[1].imm & 0xFFFFFFFF
+                if val >= 0x80000000:
+                    val -= 0x100000000
+                return d + val
+            return 'restore'
+        if m == 'lea' and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ESP:
+            if ops[1].type == X86_OP_MEM and ops[1].mem.base == X86_REG_ESP and ops[1].mem.index == 0:
+                return d + ops[1].mem.disp
+            return 'restore'
+        if m == 'leave':
+            return 0 if has_mov_ebp_esp else 'restore'
+        if m in ('mov', 'and', 'xchg') and ops and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ESP:
+            return 'restore'
+        return d
+
+    visited = {}
+    work = [(by_va[entry], 0)]
+    ret_deltas = set()
+    out_jmps = []
+    direct_calls = set()
+    has_push = False
+    while work:
+        idx, d = work.pop()
+        seen_d = visited.setdefault(idx, set())
+        if d in seen_d or len(seen_d) >= 2:
+            continue
+        seen_d.add(d)
+        ins = instructions[idx]
+        if ins.is_call:
+            t = ins.get_branch_target()
+            if t is not None:
+                direct_calls.add(t)
+        if ins.is_ret:
+            ret_deltas.add(d)
+            continue
+        nd = step(ins, d)
+        if isinstance(nd, int) and isinstance(d, int) and nd < d:
+            has_push = True
+        if ins.is_uncond_jump:
+            t = ins.get_branch_target()
+            if t is not None and t in by_va:
+                work.append((by_va[t], nd))
+            else:
+                out_jmps.append((t, nd))
+            continue
+        if ins.is_cond_jump:
+            t = ins.get_branch_target()
+            if t is not None and t in by_va:
+                work.append((by_va[t], nd))
+            else:
+                out_jmps.append((t, nd))
+        if ins.mnemonic in ('int3', 'hlt'):
+            continue
+        nxt = ins.end_address
+        if nxt in by_va:
+            work.append((by_va[nxt], nd))
+        else:
+            out_jmps.append((nxt, nd))
+    return ret_deltas, out_jmps, direct_calls, has_push
+
+
+def shared_epilogue_plan(profiles, owner=None):
+    """Identify shared epilogues and ancestor frame owners across an image.
+
+    A shared epilogue is a lifted body whose `ret` pops more bytes than it
+    pushed (`ret_delta > 0`) or follows a non-local `esp` restore (`'restore'`).
+    When an internal helper called from an ancestor jumps to such an epilogue,
+    a plain C `return` would land back inside the helper's caller instead of
+    the ancestor's caller. Giving the ancestor a landing pad (RECOMP_EH_RET_FRAME)
+    and checking `recomp_eh_owner(ret_esp - 1)` at the epilogue's `ret` unwinds
+    every intermediate lifted frame cleanly without per-binary patches.
+
+    Returns `(epilogues, eh_owners)`:
+      * `epilogues`: body VAs that should emit RECOMP_EH_RET_CHECK on `ret`
+      * `eh_owners`: body VAs that should emit an unwind-return landing pad
+    """
+    own = owner or {}
+    epilogues = set()
+    epi_min_pop = {}
+    callers = {}
+    for a, (ret_d, _out_j, dcalls, _hp) in profiles.items():
+        pos = [d for d in ret_d if isinstance(d, int) and d > 0]
+        if pos or 'restore' in ret_d:
+            epilogues.add(a)
+            if pos:
+                epi_min_pop[a] = min(pos)
+        for c in dcalls:
+            callers.setdefault(own.get(c, c), set()).add(a)
+
+    # Pure epilogue trampolines (`mov eax, -1; jmp shared_epilogue`) inherit
+    # epilogue status for reverse-caller matching, though only bodies with a
+    # `ret` actually emit RECOMP_EH_RET_CHECK.
+    epi_tramp = set(epilogues)
+    tramp_pop = dict(epi_min_pop)
+    changed = True
+    while changed:
+        changed = False
+        for a, (ret_d, out_j, _dc, _hp) in profiles.items():
+            if a in epi_tramp or ret_d:
+                continue
+            for t, d in out_j:
+                if t is None:
+                    continue
+                to = own.get(t, t)
+                if to in epi_tramp and (d == 'restore' or (isinstance(d, int) and d >= 0)):
+                    epi_tramp.add(a)
+                    if to in tramp_pop:
+                        tramp_pop[a] = tramp_pop[to] + (d if isinstance(d, int) else 0)
+                    changed = True
+                    break
+
+    eh_owners = set()
+    # Rule 1: bodies that push a frame and exit via jump/indirect-jump with no
+    # `ret` of their own (e.g. coroutine/state-machine dispatchers whose
+    # epilogue lives in another body).
+    for a, (ret_d, out_j, _dc, _hp) in profiles.items():
+        if not ret_d and any(isinstance(d, int) and d < 0 for _, d in out_j):
+            eh_owners.add(a)
+
+    # Rule 2: called helpers that jump into a shared epilogue without having
+    # pushed enough bytes for that epilogue (or after restoring `esp`). Walk
+    # their callers upward so ancestors with their own `ret` get a pad too.
+    jump_to_epi_helpers = set()
+    for a, (_ret_d, out_j, _dc, _hp) in profiles.items():
+        if a not in callers:
+            continue
+        for t, d in out_j:
+            if t is None:
+                continue
+            to = own.get(t, t)
+            if to not in epi_tramp:
+                continue
+            if d == 'restore' or (to in tramp_pop and isinstance(d, int) and d > -tramp_pop[to]):
+                jump_to_epi_helpers.add(a)
+                break
+
+    frontier = set(jump_to_epi_helpers)
+    seen = set(frontier)
+    for _depth in range(6):
+        nxt = set()
+        for h in frontier:
+            for c in callers.get(h, ()):
+                if c in seen:
+                    continue
+                seen.add(c)
+                nxt.add(c)
+                if c in profiles and profiles[c][3]:
+                    eh_owners.add(c)
+        if not nxt:
+            break
+        frontier = nxt
+
+    return epilogues, eh_owners
+
+
 def lift_function_linear(lifter, name, instructions, leaders, func_start,
                          indirect_targets=None, eh_resume=None, alias_entries=None,
-                         eh_off=None):
+                         eh_off=None, eh_ret=False, unwind_ret=False):
     """Lift a linearly-disassembled function to C code.
 
     The preamble comes from `lift32.FUNCTION_LOCALS`, not from a list written
@@ -466,12 +676,15 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     if entry_reads_flags(instructions):
         lines.append('    RECOMP_FLAGS_IN();   /* the entry reads flags its caller or jumper set */')
     eh = sorted(a for a in (eh_resume or ()) if a in {i.address for i in instructions})
+    has_pad = bool(eh or eh_ret)
     if eh and eh_off is not None:
         lines.append('    static const uint32_t _eh_at[] = { %s, 0 };'
                      % ', '.join('0x%08Xu' % a for a in eh))
         lines.append('    RECOMP_EH_FRAME(%du, _eh_at);' % eh_off)
     elif eh:
         lines.append('    RECOMP_EH_ENTER();')
+    elif eh_ret:
+        lines.append('    RECOMP_EH_RET_FRAME();')
     if eh:
         leaders = set(leaders) | set(eh)
     aliases = sorted(a for a in (alias_entries or ()) if a in {i.address for i in instructions})
@@ -571,8 +784,10 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
 
     lifter._branch_targets = targets | leaders
     lifter._body_addrs = addrs
+    lifter._unwind_ret = bool(unwind_ret)
     skip = False
-    for k, insn in enumerate(instructions):
+    try:
+      for k, insn in enumerate(instructions):
         if label_all or insn.address in leaders:
             lines.append(f'L_{insn.address:08X}:')
             if label_all or insn.address in targets:
@@ -614,6 +829,8 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
             t = gaps[k]
             lines.append(f'    goto L_{t:08X}; /* falls through past a gap */' if t in addrs else
                          f'    RECOMP_ITAIL(0x{t:08X}u); return; /* falls through past a gap */')
+    finally:
+      lifter._unwind_ret = False
 
     # A body that runs off its end falls through into whatever the catalog
     # starts there -- typically an epilogue MSVC shares between two paths and
@@ -662,10 +879,14 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
 
     # With RECOMP_LOCAL_REGS every exit writes the registers back (the macro
     # is empty otherwise), including a body that runs off its closing brace.
-    leave = 'RECOMP_EH_LEAVE(); ' if eh else ''
+    leave = 'RECOMP_EH_LEAVE(); ' if has_pad else ''
     lines.append(f'    {leave}RECOMP_REGS_OUT();')
     lines.append('}')
     out = re.sub(r'\breturn;', '{ %sRECOMP_REGS_OUT(); return; }' % leave, '\n'.join(lines))
+    if has_pad:
+        # A body with a local _ehf frame must not use musttail on tail jumps,
+        # which would destroy _ehf before calling the target and skip RECOMP_EH_LEAVE.
+        out = out.replace('RECOMP_ITAIL(', 'RECOMP_ITAIL_CALL(')
     # x87 slots through _ST(i)/_STI(i) (recomp_types.h): the ring's st(i),
     # or under RECOMP_X87_LOCAL a local while the function pushed it
     out = re.sub(r'(?<![\w])_st\[(\d+)\]', r'_ST(\1)', out)

@@ -44,7 +44,8 @@ from capstone.x86 import X86_OP_IMM, X86_OP_MEM
 import pefile
 
 from generate import (EXTENT_REACH, alias_stub, find_splits, true_extent,
-                      linear_disassemble_function, lift_function_linear, write_chunk)
+                      linear_disassemble_function, lift_function_linear,
+                      shared_epilogue_plan, stack_profile, write_chunk)
 from lift32 import Lifter
 from eh32 import frame as eh_frame
 from pe_analyze import analyze_pe, build_iat_map
@@ -153,8 +154,9 @@ def lift_image(img, catalog, out, seeds=(), split=400, log=print, precise_carry=
     # own. Each one becomes an entry, or the jump ends in ITAIL.
     arms_out = set()
 
-    def lift(addr, w, aliases=None):
-        name = 'sub_%08X' % addr
+    prepared, profiles = {}, {}
+
+    def prepare(addr, w, aliases=None):
         end, clean, reached, _ = w
         st['no_terminator'] += not clean
         try:
@@ -180,12 +182,27 @@ def lift_image(img, catalog, out, seeds=(), split=400, log=print, precise_carry=
                 eh = sorted(set(eh or ()) | set(sj))
                 off = 1 if off is None else off
                 st['setjmp'] = st.get('setjmp', 0) + len(sj)
-            body = (lift_function_linear(lifter, name, insns, leaders, addr, eh_resume=eh, eh_off=off,
-                                         alias_entries=aliases, indirect_targets=ind) if insns
-                    else 'void %s(void) { }\n' % name)
+            prepared[addr] = (insns, leaders, ind, eh, off, aliases, None)
+            if insns:
+                profiles[addr] = stack_profile(insns, addr)
         except Exception as e:                      # noqa: BLE001 -- counted, not hidden
-            body = '/* ERROR %s: %s */\nvoid %s(void) { }\n' % (name, e, name)
+            prepared[addr] = (None, None, None, None, None, aliases, e)
+
+    def emit(addr, eh_ret=False, unwind_ret=False):
+        name = 'sub_%08X' % addr
+        insns, leaders, ind, eh, off, aliases, err = prepared[addr]
+        if err is not None:
+            body = '/* ERROR %s: %s */\nvoid %s(void) { }\n' % (name, err, name)
             st['errors'] += 1
+        else:
+            try:
+                body = (lift_function_linear(lifter, name, insns, leaders, addr, eh_resume=eh, eh_off=off,
+                                             alias_entries=aliases, indirect_targets=ind,
+                                             eh_ret=eh_ret, unwind_ret=unwind_ret) if insns
+                        else 'void %s(void) { }\n' % name)
+            except Exception as e:                  # noqa: BLE001 -- counted, not hidden
+                body = '/* ERROR %s: %s */\nvoid %s(void) { }\n' % (name, e, name)
+                st['errors'] += 1
         for m in re.findall(r'UNIMPLEMENTED: (\w+)', body):
             st['unimplemented'][m] = st['unimplemented'].get(m, 0) + 1
         bodies[addr] = body
@@ -212,31 +229,48 @@ def lift_image(img, catalog, out, seeds=(), split=400, log=print, precise_carry=
         if host(a) is None:
             w = walked.pop(a, None) or walk(a)
             outside |= w[3]
-            lift(a, w, inside.get(a))
+            prepare(a, w, inside.get(a))
+    alias_candidates = {}
     for a in sorted(byaddr):
         h = host(a)
         if h is None:
             continue
-        if 'case 0x%08Xu:' % a in bodies.get(h, ''):
-            bodies[a] = alias_stub('sub_%08X' % a, a, 'sub_%08X' % h)
-            st['alias_stubs'] += 1
+        h_insns = prepared[h][0] if h in prepared else None
+        if h_insns and any(i.address == a for i in h_insns):
+            alias_candidates[a] = h
         else:                                       # the host has no label there: a copy
             w = walk(a)
             outside |= w[3]
-            lift(a, w)
+            prepare(a, w)
     # Later rounds: targets outside the catalog, lifted as their own bodies.
     outside |= arms_out
-    todo = sorted(t for t in outside if cs <= t < ce and t not in bodies)
+    todo = sorted(t for t in outside if cs <= t < ce and t not in prepared and t not in alias_candidates)
     while todo:
         outside = set()
         for t in todo:
             lifter.lifted.add(t)
             w = walk(t)
             outside |= w[3]
-            lift(t, w)
+            prepare(t, w)
         st['added'] += len(todo)
         outside |= arms_out
-        todo = sorted(t for t in outside if cs <= t < ce and t not in bodies)
+        todo = sorted(t for t in outside if cs <= t < ce and t not in prepared and t not in alias_candidates)
+
+    # Identify shared epilogues and ancestor frame owners across the whole
+    # image before emitting C so non-local jumps into shared epilogues unwind
+    # cleanly across intermediate lifted frames.
+    epilogues, eh_owners = shared_epilogue_plan(profiles, owner)
+    for addr in sorted(prepared):
+        emit(addr, eh_ret=(addr in eh_owners), unwind_ret=(addr in epilogues))
+    for a, h in sorted(alias_candidates.items()):
+        if 'case 0x%08Xu:' % a in bodies.get(h, ''):
+            bodies[a] = alias_stub('sub_%08X' % a, a, 'sub_%08X' % h)
+            st['alias_stubs'] += 1
+        else:
+            w = walk(a)
+            prepare(a, w)
+            emit(a, eh_ret=(a in eh_owners), unwind_ret=(a in epilogues))
+    prepared.clear()
 
     entries = sorted(bodies)
     files = 0

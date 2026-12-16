@@ -1558,6 +1558,18 @@ static __attribute__((noinline, cold, unused)) void recomp_itail_miss(uint32_t v
     else if (!RECOMP_EH_MISS(_va)) recomp_itail_miss(_va); \
 } while(0)
 
+/* Tail dispatch from a function that owns a stack-allocated recomp_ehframe_t:
+ * must NOT use musttail, which would tear down this C frame (destroying _ehf)
+ * and skip RECOMP_EH_LEAVE() on normal return. */
+#define RECOMP_ITAIL_CALL(target_va) do { \
+    uint32_t _va = (uint32_t)(target_va); \
+    RECOMP_ICALL_TRACE(_va); \
+    recomp_func_t _fn = RECOMP_RESOLVE_SITE(_va); \
+    if (_fn) { RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT(); (_fn)(); RECOMP_REGS_IN(); } \
+    else if (_va == RECOMP_RETADDR) { } \
+    else if (!RECOMP_EH_MISS(_va)) recomp_itail_miss(_va); \
+} while(0)
+
 /* `push target; ret` (Lifter dos=True): a jump to a computed address. Its own
  * name, so generate.py does not take it for an intra-function indirect jump. */
 #define RECOMP_RET_JUMP(target_va) RECOMP_ITAIL(target_va)
@@ -1624,9 +1636,40 @@ void recomp_eh_resume(recomp_ehframe_t* f, uint32_t resume);
     _ehf.off = (off_);                                                        \
     _ehf.resume_at = (list_);                                                 \
     recomp_eh_push(&_ehf);                                                    \
-    if (setjmp(_ehf.jb)) { RECOMP_REGS_IN(); _flag_k = FK_NONE; RECOMP_X87_CLEAR(); \
-                           _itail_tgt = _ehf.resume; goto _ljump; }
+    if (setjmp(_ehf.jb)) {                                                    \
+        if (!_ehf.resume) { RECOMP_EH_LEAVE(); return; }                      \
+        RECOMP_REGS_IN(); _flag_k = FK_NONE; RECOMP_X87_CLEAR();              \
+        _itail_tgt = _ehf.resume; goto _ljump;                                \
+    }
+/* Unwind-only landing pad for a function whose frame may be torn down and
+ * returned from by a separate shared-epilogue body (possibly reached through
+ * nested helper calls). Needs no _ljump label: on unwind, the epilogue already
+ * executed `ret` and published registers/flags, so this frame simply pops its
+ * pad and returns to its caller. off=1 never matches a 4-byte-aligned ebp. */
+#define RECOMP_EH_RET_FRAME()                                                 \
+    recomp_ehframe_t _ehf;                                                    \
+    _ehf.entry_esp = g_esp;                                                   \
+    _ehf.func = g_cur_func;                                                   \
+    _ehf.off = 1u;                                                            \
+    _ehf.resume_at = NULL;                                                    \
+    recomp_eh_push(&_ehf);                                                    \
+    if (setjmp(_ehf.jb)) { RECOMP_EH_LEAVE(); return; }
 #define RECOMP_EH_LEAVE() recomp_eh_pop(&_ehf)
+/* Shared-epilogue non-local return: check whether the guest esp right BEFORE
+ * popping the return address (`ret_esp_`) matches an active ancestor landing
+ * pad (`entry_esp == ret_esp_`, `func != g_cur_func`). If so, unwind directly
+ * to that ancestor's exit via recomp_eh_resume(f, 0), skipping intermediate
+ * lifted frames whose guest stack frames have already been popped. */
+#define RECOMP_EH_RET_CHECK(ret_esp_) do {                                    \
+    uint32_t _eh_re = (uint32_t)(ret_esp_);                                   \
+    if (_eh_re) {                                                             \
+        recomp_ehframe_t *_ef = recomp_eh_owner(_eh_re - 1u);                 \
+        if (_ef && _ef->entry_esp == _eh_re && _ef->func != g_cur_func) {     \
+            RECOMP_REGS_OUT();                                                \
+            recomp_eh_resume(_ef, 0u);                                        \
+        }                                                                     \
+    }                                                                         \
+} while (0)
 /* A backward branch in lifted code: a loop. Every RECOMP_YIELD_EVERY of them,
  * hand the machine to other guest threads if the host has a way to
  * (native32_yield). A lifted spin-wait makes no native call, and native32
