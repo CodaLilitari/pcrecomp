@@ -6,6 +6,20 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- win32hle: real TCP/IP LAN DirectPlay provider in `runtime/win32hle/dplayx.c` (replacing the
+  local-only stub), portable across 32-bit flat, 64-bit `HLE_BASED=1`, Linux, macOS, and Windows
+  MinGW64 using POSIX/Winsock2 sockets and pthreads. Implements `IDirectPlay` (v1),
+  `IDirectPlay2`/`3`/`4` (A & W), `IDirectPlayLobby`/`2`/`3` (A & W), `DirectPlayEnumerateA`/`W`,
+  `CoCreateInstance(CLSID_DirectPlay / CLSID_DirectPlayLobby)` with non-corrupting per-interface
+  `QueryInterface`, `EnumConnections`, `CreateAddress`/`CreateCompoundAddress`/`EnumAddress`
+  (`DPAID_INet`/`DPAID_INetW`/`DPAID_INetPort`), `InitializeConnection`, `PCRECOMP_DPLAY_HOST` /
+  `PCRECOMP_DPLAY_PORT` / `HLE_DPTRACE=1`, TCP star host/relay (`Open` CREATE/JOIN, `Close`), UDP
+  broadcast + unicast session discovery (`EnumSessions` sync & async), players/groups/names/data,
+  unicast & `DPID_ALLPLAYERS` `Send`/`SendEx`/`Receive` with system messages
+  (`DPSYS_CREATEPLAYERORGROUP`, `DPSYS_DESTROYPLAYERORGROUP`, `DPSYS_SETSESSIONDESC`,
+  `DPSYS_SETPLAYERORGROUPNAME`, `DPSYS_SETPLAYERORGROUPDATA`, `DPSYS_SESSIONLOST`, `DPSYS_HOST`,
+  group membership) and `hEvent` signaling. Expanded `runtime/win32hle/dplayx_selftest.c` to test
+  a real two-process TCP/IP loopback session end-to-end.
 - win32hle: portable guest SEH and EH landing-pad support (`runtime/win32hle/seh.c`). Provides the
   `recomp_eh_push`/`pop`/`owner`/`resume`/`find` landing-pad stack (retiring external `eh_shim.c`
   stubs), wires `recomp_eh_jump_hook` and `recomp_trap_hook`, and implements `RaiseException`,
