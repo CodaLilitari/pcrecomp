@@ -15,6 +15,17 @@ versions follow [SemVer](https://semver.org/).
   some builds lay a file out backwards) and gap filling, and writes names for `tools/pe/merge_names.py`.
   Westlake's Star Wars: Galactic Battlegrounds 1.1.1 carries 8,359 names; on a first pass they name
   3,308 of the PC v1.1 exe's 7,393 functions. Selftests: `pef.py --selftest`, `match.py --selftest`.
+- tools/pef/match.py `--seeds`: start from pairs already known elsewhere (vtables, registration tables,
+  an earlier run). Seeds anchor the call graph and the gap fill like string anchors and are exempt from
+  the source-order check. Seeded with its own best names plus vtable and AI-table names, the Galactic
+  Battlegrounds run grows from 3,308 to about 5,100 named functions.
+
+### Fixed
+- tools/cpp/mac_unmangler.py: a name whose argument types contain `__` (`HWND__`, `HFONT__`) was left
+  mangled, because the function name was split only when the symbol held exactly one `__`. It now ends
+  at the first `__` followed by a class or an argument list: 203 unreadable names in Galactic
+  Battlegrounds drop to 25 (templates and static initializers).
+- tools/pef/pef.py `--selftest` now runs under `python -I`.
 - native32: MCI `cdaudio` from the player's BIN/CUE (`native32_cdaudio`, `runtime/native32/mcicd32.c`
   with `runtime/cdda`). `mciSendCommandA` to the cdaudio device is answered from the CUE's track table
   (TMSF, MSF and milliseconds; status, play, stop, pause, resume) and the play is mixed into a waveOut

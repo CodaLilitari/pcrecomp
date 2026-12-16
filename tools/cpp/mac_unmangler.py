@@ -211,14 +211,16 @@ class UnmangledDetails:
         mangled = mangled.strip()
         mangled = mangled.lstrip(".")
 
-        # Get the function name
-        if mangled.startswith("__") and "__" in mangled[2:] and "___" not in mangled[2:] and mangled[2:].count("__") == 1:
-            function_name, mangled = tuple(mangled[2:].split("__", 1))
-            self.function_name = "__" + function_name
-        elif "__" in mangled and "___" not in mangled and mangled.count("__") == 1:
-            self.function_name, mangled = tuple(mangled.split("__", 1))
-        else:
+        # Get the function name: it ends at the first "__" that a class
+        # (length digit or Q) or an argument list (F) follows. Type names may
+        # contain "__" themselves (HWND__, HFONT__), so the count can't be 1.
+        start = 2 if mangled.startswith("__") else 1
+        cut = mangled.find("__", start)
+        while cut != -1 and not (mangled[cut + 2:cut + 3].isdigit() or mangled[cut + 2:cut + 3] in ("Q", "F")):
+            cut = mangled.find("__", cut + 1)
+        if cut == -1:
             raise NotImplementedError(mangled)
+        self.function_name, mangled = mangled[:cut], mangled[cut + 2:]
 
         # Get the signature
         while mangled:

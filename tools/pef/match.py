@@ -30,6 +30,7 @@ program's shape:
 tools/pe/merge_names.py.
 """
 import argparse
+import csv
 import collections
 import json
 import math
@@ -42,7 +43,7 @@ def canon(s):
     return " ".join(s.replace("\r", " ").replace("\n", " ").split())
 
 
-def match(pc, mac, log=print):
+def match(pc, mac, log=print, seeds=None):
     pc_str, mac_str = collections.defaultdict(set), collections.defaultdict(set)
     for a, v in pc.items():
         for s in v["strings"]:
@@ -64,6 +65,17 @@ def match(pc, mac, log=print):
         result[p] = (m, "strings", n)
         taken[m] = p
     log(f"string anchors: {len(result)}")
+    # Seeds: pairs already known from elsewhere (an earlier run's best names,
+    # vtables, registration tables). They anchor the call graph and the gap
+    # fill like string anchors, and the source-order check leaves them alone.
+    nseed = 0
+    for p, m in (seeds or {}).items():
+        if p in pc and m in mac and p not in result and m not in taken:
+            result[p] = (m, "seed", 0)
+            taken[m] = p
+            nseed += 1
+    if seeds is not None:
+        log(f"seeds: {nseed} of {len(seeds)}")
 
     pc_callers, mac_callers = collections.defaultdict(set), collections.defaultdict(set)
     for a, v in pc.items():
@@ -137,7 +149,7 @@ def match(pc, mac, log=print):
     dropped = 0
     for p in sorted(result, key=lambda q: pi[q]):
         m, how, sc = result[p]
-        if how == "strings" and sc >= 2:
+        if how == "seed" or (how == "strings" and sc >= 2):
             continue
         c = consistent(p, m)
         if c is not None and c < 0.5:
@@ -183,6 +195,16 @@ def selftest():
     got = {p: m for p, (m, _, _) in r.items()}
     want = {0x1000 + 16 * i: 0x100 + 24 * (5 - i) for i in range(6)}
     assert got == want, {hex(k): hex(v) for k, v in got.items()}
+    # seeds stand in for the string anchors: the same answer from two seeds,
+    # and a seed survives even where nothing else supports it
+    for k in pc:
+        pc[k]["strings"] = []
+    for k in mac:
+        mac[k]["strings"] = []
+    r = match(pc, mac, log=lambda *_: None, seeds={0x1000: 0x100 + 24 * 5, 0x1050: 0x100})
+    got = {p: m for p, (m, _, _) in r.items()}
+    assert got == want, {hex(k): hex(v) for k, v in got.items()}
+    assert r[0x1000][1] == "seed" and r[0x1010][1] == "order"
     print("match selftest: OK")
 
 
@@ -192,6 +214,7 @@ def main(argv=None):
     ap.add_argument("mac_xrefs", nargs="?", help="xrefs.py output")
     ap.add_argument("--tsv", help="pc address, mac start, how, score, mangled, demangled, sizes")
     ap.add_argument("--names-json", help="{pc address: {name, mangled, how, score}} for merge_names.py")
+    ap.add_argument("--seeds", help="TSV with pc_address and mac_name (mangled) columns: known pairs to start from")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args(argv)
     if a.selftest:
@@ -201,7 +224,17 @@ def main(argv=None):
         ap.error("pc_xrefs and mac_xrefs required")
     pc = {int(k): v for k, v in json.load(open(a.pc_xrefs))["functions"].items()}
     mac = {int(k): v for k, v in json.load(open(a.mac_xrefs))["functions"].items()}
-    r = match(pc, mac)
+    seeds = None
+    if a.seeds:
+        by_name = collections.defaultdict(list)
+        for k, v in mac.items():
+            by_name[v["name"].lstrip(".")].append(k)
+        seeds = {}
+        for row in csv.DictReader(open(a.seeds), delimiter="\t"):
+            ms = by_name.get((row.get("mac_name") or row.get("mangled") or "").lstrip("."), [])
+            if len(ms) == 1:
+                seeds[int(row["pc_address"], 16)] = ms[0]
+    r = match(pc, mac, seeds=seeds)
     print(f"named {len(r):,} of {len(pc):,} PC functions ({100 * len(r) / max(1, len(pc)):.1f}%)")
     if a.tsv:
         with open(a.tsv, "w") as f:

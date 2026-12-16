@@ -431,6 +431,7 @@ def selftest():
     assert p.toc() == 0x10
     assert [i["name"] for i in p.loader["imports"]] == ["TestFunc"]
     assert p.loader["imports"][0]["lib"] == "TestLib"
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python -I drops it
     from xrefs import function_refs
     refs = function_refs(p, rows)
     assert refs[0]["strings"] == ["Hello PEF"] and refs[0]["calls"] == [b_start], refs[0]
