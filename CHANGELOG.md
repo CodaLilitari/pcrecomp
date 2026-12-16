@@ -6,6 +6,19 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- win32hle d3d: Direct3D as DirectX 2 and 3 had it, for a host that sets `hle_d3d_dx3` (off by
+  default, so a game that would take another path on seeing a 3D card sees none). `IDirect3D` from
+  `IDirectDraw::QueryInterface`, with two devices enumerated (RGB Emulation, then the HAL) in
+  DirectX 3's 172-byte descriptions; a device from the render target surface's `QueryInterface` with
+  the device's GUID; `IDirect3DTexture` (`GetHandle`, `Load`, the handle `TEXTUREHANDLE` takes);
+  `IDirect3DMaterial`; texture formats as `DDSURFACEDESC`s; and execute buffers, run by
+  `IDirect3DDevice::Execute`: `PROCESSVERTICES` copying transformed, lit vertices (`D3DTLVERTEX`),
+  `STATERENDER`, `TRIANGLE` and `EXIT`, drawn by the DirectX 6 code's rasteriser or GPU back end.
+  Colour keying starts on for these devices, as on Windows. `IDirectDraw::GetCaps` reports `DDCAPS_3D`
+  for the driver, and the shade caps add flat RGB and flat fog. Not done: transforming and lighting
+  (`D3DVERTEX`, `D3DLVERTEX`, the matrix and light instructions), points, lines, spans, texture loads
+  and branches in a buffer, picking, and `SwapTextureHandles` (each answered, and the instructions
+  named once on stderr). Hellbender's Direct3D renderer runs on it. `d3d_dx3_selftest.c`.
 - win32hle winmm: waveOut plays. `waveOutWrite`'s buffers go to one of dsound.c's host streams
   (`hle_audio_stream_*`: mixed with DirectSound's, at the master level), and each header comes back
   (`WHDR_DONE`, and the `WOM_DONE` the open asked for: a function, a window's message or an event) when

@@ -363,6 +363,10 @@ static void dd_GetCaps(void) {                           /* (this, &driver, &hel
         MEM32(c + 24) = 0x00000004u | 0x00000040u;       /* DDPCAPS_8BIT, PRIMARYSURFACE */
         MEM32(c + 60) = 256u << 20, MEM32(c + 64) = 192u << 20;   /* video memory: 256 MB, 192 free */
         if (size >= 108) MEM32(c + 104) = DDSCAPS_PRIMARYSURFACE | DDSCAPS_OFFSCREENPLAIN | DDSCAPS_FLIP | DDSCAPS_SYSTEMMEMORY | DDSCAPS_VIDEOMEMORY;
+        if (hle_d3d_dx3 && k == 1) {                     /* a 3D device, for DirectX 2 and 3's Direct3D (d3d.c) */
+            MEM32(c + 4) |= 0x00000001u;                 /* DDCAPS_3D */
+            if (size >= 108) MEM32(c + 104) |= 0x00001000u | 0x00002000u;   /* DDSCAPS_TEXTURE, DDSCAPS_3DDEVICE */
+        }
     }
     RET(DD_OK, 3);
 }

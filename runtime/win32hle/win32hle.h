@@ -373,6 +373,11 @@ int  hle_dsound_buffer_gains(uint32_t buffer, float *l, float *r);   /* a buffer
 extern uint32_t (*hle_dd_surface_qi_hook)(uint32_t surface, const uint8_t *iid);
 /* The same for IDirectDraw::QueryInterface (IDirect3D3, say). */
 extern uint32_t (*hle_dd_qi_hook)(const uint8_t *iid);
+/* Nonzero: serve Direct3D as DirectX 2 and 3 had it (IDirect3D, devices from
+ * a surface's QueryInterface, IDirect3DTexture, execute buffers), and report
+ * DDCAPS_3D from IDirectDraw::GetCaps. Off by default: a game that sees a 3D
+ * device may take another path, so a host asks for it (d3d.c). */
+extern int hle_d3d_dx3;
 void hle_dsound_register_com(void);                  /* CoCreateInstance(CLSID_DirectSound) (recomp_host_init) */
 /* A host's own sound (a movie's), mixed with the game's buffers: interleaved
  * s16 pushed at its own rate. */

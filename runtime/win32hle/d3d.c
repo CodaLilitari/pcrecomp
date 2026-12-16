@@ -1,7 +1,10 @@
 /*
  * d3d.c - Direct3D as DirectX 6 has it (IDirect3D3, IDirect3DDevice3 and
  * their viewports, materials, textures and vertex buffers), drawn in
- * software by d3d_raster.c into the DirectDraw surfaces of ddraw.c.
+ * software by d3d_raster.c into the DirectDraw surfaces of ddraw.c. And, for
+ * a host that sets hle_d3d_dx3, as DirectX 2 and 3 had it: IDirect3D,
+ * IDirect3DDevice (made from a surface) and IDirect3DTexture, drawing with
+ * execute buffers (the "DirectX 2 and 3" part below).
  *
  * One device is offered, a "HAL" with hardware rasterisation as a 1999 game
  * expects to find, and texture formats 565, 1555, 4444 and 8888. Vertices
@@ -32,6 +35,11 @@ static int trace(void) { if (g_trace < 0) g_trace = getenv("HLE_D3DTRACE") != NU
 
 static uint32_t g_vt_d3d, g_vt_dev, g_vt_vp, g_vt_tex, g_vt_mat, g_vt_vb, g_vt_light;
 static uint32_t g_d3d;                                   /* the one IDirect3D3 */
+static uint32_t g_vt_d3d1, g_vt_dev1, g_vt_tex1, g_vt_mat1, g_vt_eb;
+static uint32_t g_d3d1;                                  /* the one IDirect3D (DirectX 2 and 3) */
+/* DirectX 2 and 3's Direct3D, served when a host sets this: IDirectDraw then
+ * reports DDCAPS_3D, and the shade caps gain flat RGB and flat fog. */
+int hle_d3d_dx3;
 
 /* The renderer: a GPU's (d3d_gpu.h), else the software rasteriser. */
 const d3d_gpu_t *hle_d3d_gpu;
@@ -55,6 +63,8 @@ typedef struct {
     float world[16], view[16], proj[16];
     int scene;
     uint32_t prims, tris;
+    uint8_t *tlv;                                        /* DirectX 3: the processed vertices (D3DTLVERTEX), host memory */
+    uint32_t ntlv;
 } d3ddev_t;
 typedef struct {
     uint32_t self, device;
@@ -90,6 +100,7 @@ static void put_primcaps(uint32_t p) {
     MEM32(p + 16) = 0x1FFF, MEM32(p + 20) = 0x1FFF;                          /* every blend */
     MEM32(p + 24) = 0xFF;                                                     /* every alpha compare */
     MEM32(p + 28) = 0x00000008u | 0x00000200u | 0x00004000u | 0x00080000u;  /* gouraud RGB, specular, alpha, fog */
+    if (hle_d3d_dx3) MEM32(p + 28) |= 0x00000002u | 0x00040000u;             /* flat RGB, flat fog: DirectX 3 games ask */
     MEM32(p + 32) = 0x00000001u | 0x00000002u | 0x00000004u | 0x00000008u | 0x00000040u;   /* PERSPECTIVE POW2 ALPHA TRANSPARENCY SQUAREONLY */
     MEM32(p + 36) = 0x0303033Fu;                                             /* nearest, linear, mipmaps */
     MEM32(p + 40) = 0xFF;                                                     /* every legacy texture blend */
@@ -272,11 +283,14 @@ static void d3_EvictManagedTextures(void) { RET(D3D_OK, 1); }
 #define MAX_TEX 4096
 static uint32_t g_tex_surf[MAX_TEX], g_tex_obj[MAX_TEX];
 static int g_ntex;
-static uint32_t texture_for(uint32_t surface) {
-    for (int i = 0; i < g_ntex; i++) if (g_tex_surf[i] == surface) { MEM32(g_tex_obj[i] + 4)++; return g_tex_obj[i]; }
+/* The texture face of a surface, one for each interface's table (vt):
+ * IDirect3DTexture2's, or IDirect3DTexture's (DirectX 2 and 3). */
+static uint32_t texture_for(uint32_t surface, uint32_t vt) {
+    for (int i = 0; i < g_ntex; i++)
+        if (g_tex_surf[i] == surface && MEM32(g_tex_obj[i]) == vt) { MEM32(g_tex_obj[i] + 4)++; return g_tex_obj[i]; }
     tex_t *t = (tex_t *)hle_alloc(sizeof *t);
     t->surface = surface;
-    uint32_t o = new_obj(g_vt_tex, hle_va(t));
+    uint32_t o = new_obj(vt, hle_va(t));
     t->self = o;
     MEM32(surface + 4)++;                                /* the texture holds its surface */
     if (g_ntex < MAX_TEX) g_tex_surf[g_ntex] = surface, g_tex_obj[g_ntex++] = o;
@@ -297,7 +311,7 @@ static void tx_Release(void) {
 static void tx_QueryInterface(void) {                    /* the texture, or the surface it is */
     tex_t *t = TEX(A32(0));
     uint32_t d1 = MEM32(A32(1));
-    if (d1 == 0x93281502u) { MEM32(A32(2)) = A32(0); MEM32(A32(0) + 4)++; RET(D3D_OK, 3); }
+    if (d1 == 0x93281502u || d1 == 0x2CDCD9E0u) { MEM32(A32(2)) = A32(0); MEM32(A32(0) + 4)++; RET(D3D_OK, 3); }   /* Texture2, Texture */
     if (d1 == 0 || d1 == 0x6C14DB81u || d1 == 0x57805885u || d1 == 0xDA044E00u || d1 == 0x0B2B8630u) {
         MEM32(A32(2)) = t->surface; MEM32(t->surface + 4)++; RET(D3D_OK, 3);
     }
@@ -482,10 +496,11 @@ static void dv_EndScene(void) {
     d->scene = 0;
     if (hle_d3d_gpu) hle_d3d_gpu->end_scene(hle_dd_surf(d->target)); else d3d_raster_flush();
     static int fps = -1;
-    static uint32_t t0, frames, tris0;
+    static uint32_t t0, frames, tris0, dev;
     if (fps < 0) fps = getenv("HLE_D3DFPS") != NULL;
     if (fps) {                                           /* HLE_D3DFPS: scenes a second, every five */
         uint32_t now = hle_ticks_ms();
+        if (d->self != dev) dev = d->self, t0 = 0, frames = 0;   /* counted per device */
         frames++;
         if (!t0) t0 = now, tris0 = d->tris;
         else if (now - t0 >= 5000) {
@@ -515,9 +530,7 @@ static void dv_SetRenderTarget(void) {
 }
 static void dv_GetRenderTarget(void) { uint32_t t = DEV(A32(0))->target; MEM32(A32(1)) = t; if (t) MEM32(t + 4)++; RET(D3D_OK, 2); }
 static void dv_GetRenderState(void) { uint32_t s = A32(1); MEM32(A32(2)) = s < NRS ? DEV(A32(0))->rs[s] : 0; RET(D3D_OK, 3); }
-static void dv_SetRenderState(void) {
-    d3ddev_t *d = DEV(A32(0));
-    uint32_t s = A32(1), v = A32(2);
+static void set_rs(d3ddev_t *d, uint32_t s, uint32_t v) {
     if (s < NRS) d->rs[s] = v;
     if (s == 1) d->tex[0] = v;                           /* TEXTUREHANDLE: the texture object */
     if (s == 21) {                                       /* TEXTUREMAPBLEND, as stage 0's operations */
@@ -530,8 +543,8 @@ static void dv_SetRenderState(void) {
         case 8: t[1] = 7, t[2] = 2, t[3] = 0, t[4] = 3, t[6] = 0; break;       /* ADD */
         }
     }
-    RET(D3D_OK, 3);
 }
+static void dv_SetRenderState(void) { set_rs(DEV(A32(0)), A32(1), A32(2)); RET(D3D_OK, 3); }
 static void dv_GetLightState(void) { MEM32(A32(2)) = 0; RET(D3D_OK, 3); }
 static float *transform(d3ddev_t *d, uint32_t type) {
     return type == 1 ? d->world : type == 2 ? d->view : type == 3 ? d->proj : NULL;
@@ -757,6 +770,228 @@ static void vb_GetVertexBufferDesc(void) {
 }
 
 /* ---- the vtables ---- */
+/* ---- DirectX 2 and 3 ----
+ * IDirect3D from IDirectDraw::QueryInterface, a device from the render
+ * target surface's QueryInterface with the device's GUID, textures from a
+ * surface's QueryInterface, and drawing by execute buffers: a block of
+ * vertices and a list of instructions, run by IDirect3DDevice::Execute.
+ * Served when a host sets hle_d3d_dx3. The device, viewport and texture
+ * state is the DirectX 6 code's; only the faces differ. */
+
+typedef struct { uint32_t self, size, data; uint32_t ed[12]; } eb_t;   /* data: the buffer (guest); ed: D3DEXECUTEDATA */
+#define EB(o) ((eb_t *)hle_ptr(MEM32((o) + 8)))
+#define TLV_MAX 65536u                                   /* processed vertices a device keeps */
+static int g_dx3_said;                                   /* once-only notes, by bit */
+static void dx3_note(int bit, const char *what) {
+    if (!(g_dx3_said & bit)) { g_dx3_said |= bit; fprintf(stderr, "[d3d] DirectX 3: %s\n", what); }
+}
+
+static uint32_t device1_for(uint32_t surface) {
+    d3ddev_t *d = (d3ddev_t *)hle_alloc(sizeof *d);
+    dev_reset(d);
+    d->rs[41] = 1;                                       /* COLORKEYENABLE starts on for these devices, as on Windows (Wine's ddraw1 tests) */
+    d->target = surface;
+    MEM32(surface + 4)++;
+    surf_t *t = hle_dd_surf(surface);
+    if (t && !t->zbuf) d->rs[7] = 0;
+    uint32_t o = new_obj(g_vt_dev1, hle_va(d));
+    d->self = o;
+    if (!hle_d3d_gpu) hle_dd_access_hook = d3d_raster_flush;
+    fprintf(stderr, "[d3d] DirectX 3 device %dx%d%s\n", t ? t->w : 0, t ? t->h : 0, t && t->zbuf ? " with a z-buffer" : "");
+    return o;
+}
+
+/* IDirect3D */
+static void d31_QueryInterface(void) {
+    uint32_t d1 = MEM32(A32(1));
+    if (d1 == 0 || d1 == 0x3BBA0080u) { MEM32(A32(2)) = A32(0); MEM32(A32(0) + 4)++; RET(D3D_OK, 3); }
+    MEM32(A32(2)) = 0;
+    RET(E_NOINTERFACE, 3);
+}
+/* As d3_EnumDevices, with DirectX 3's 172-byte descriptions. */
+static void d31_EnumDevices(void) {                      /* (this, callback, ctx) */
+    static uint32_t guid[2], name[2];
+    if (!guid[0]) {
+        guid[0] = hle_va(hle_alloc(16)), memcpy(hle_ptr(guid[0]), IID_RGB, 16);
+        guid[1] = hle_va(hle_alloc(16)), memcpy(hle_ptr(guid[1]), IID_HAL, 16);
+        name[0] = hle_guest_strdup("RGB Emulation"), name[1] = hle_guest_strdup("Direct3D HAL");
+    }
+    for (int i = 0; i < 2; i++) {
+        uint32_t mark = hle_scratch_mark(), hal = hle_scratch(172), hel = hle_scratch(172);
+        MEM32(hal) = MEM32(hel) = 172;
+        put_devdesc(hal, i == 1);
+        put_devdesc(hel, i == 0);
+        if (i == 0) MEM32(hel + 12) &= ~0x00080000u;
+        uint32_t a[6] = { guid[i], name[i], name[i], hal, hel, A32(2) };
+        uint32_t more = hle_call_guest(A32(1), 6, a);
+        hle_scratch_release(mark);
+        if (!more) break;
+    }
+    RET(D3D_OK, 3);
+}
+static void d31_FindDevice(void) {                       /* (this, search, result): D3DFINDDEVICERESULT with 172-byte descriptions */
+    uint32_t r = A32(2);
+    if (!r) RET(DDERR_INVALIDPARAMS, 3);
+    memcpy(hle_ptr(r + 4), IID_HAL, 16);
+    MEM32(r + 20) = 172, put_devdesc(r + 20, 1);
+    MEM32(r + 20 + 172) = 172, put_devdesc(r + 20 + 172, 0);
+    RET(D3D_OK, 3);
+}
+static void d31_CreateMaterial(void) {
+    mat_t *m = (mat_t *)hle_alloc(sizeof *m);
+    uint32_t o = new_obj(g_vt_mat1, hle_va(m));
+    m->self = o;
+    MEM32(A32(1)) = o;
+    RET(D3D_OK, 3);
+}
+
+/* IDirect3DDevice */
+static void dv1_QueryInterface(void) {
+    uint32_t d1 = MEM32(A32(1));
+    if (d1 == 0 || d1 == 0x64108800u) { MEM32(A32(2)) = A32(0); MEM32(A32(0) + 4)++; RET(D3D_OK, 3); }   /* IDirect3DDevice */
+    MEM32(A32(2)) = 0;
+    RET(E_NOINTERFACE, 3);
+}
+static void dv1_Release(void) {
+    uint32_t self = A32(0), n = --MEM32(self + 4);
+    if (!n) { free(DEV(self)->tlv); hle_free(DEV(self)); hle_com_free(self); }
+    RET(n, 1);
+}
+static void dv1_GetDirect3D(void) { MEM32(A32(1)) = g_d3d1; MEM32(g_d3d1 + 4)++; RET(D3D_OK, 2); }
+/* Formats as DDSURFACEDESCs, the pixel format at +0x48, as DirectX 3 hands them. */
+static void dv1_EnumTextureFormats(void) {               /* (this, callback, ctx) */
+    static const uint32_t f[][6] = {
+        { 0x40, 16, 0xF800, 0x07E0, 0x001F, 0 },                         /* RGB 565 */
+        { 0x41, 16, 0x7C00, 0x03E0, 0x001F, 0x8000 },                   /* ARGB 1555 */
+        { 0x41, 16, 0x0F00, 0x00F0, 0x000F, 0xF000 },                   /* ARGB 4444 */
+        { 0x41, 32, 0xFF0000, 0xFF00, 0xFF, 0xFF000000u },              /* ARGB 8888 */
+    };
+    uint32_t mark = hle_scratch_mark(), sd = hle_scratch(108);
+    for (int i = 0; i < 4; i++) {
+        memset(hle_ptr(sd), 0, 108);
+        MEM32(sd) = 108, MEM32(sd + 4) = 0x00001001u;    /* DDSD_CAPS | DDSD_PIXELFORMAT */
+        put_pixfmt(sd + 0x48, f[i][0], (int)f[i][1], f[i][2], f[i][3], f[i][4], f[i][5]);
+        MEM32(sd + 0x68) = 0x00001000u;                  /* DDSCAPS_TEXTURE */
+        uint32_t a[2] = { sd, A32(2) };
+        if (!hle_call_guest(A32(1), 2, a)) break;
+    }
+    hle_scratch_release(mark);
+    RET(D3D_OK, 3);
+}
+static void dv1_CreateMatrix(void) { static uint32_t next = 1; if (A32(1)) MEM32(A32(1)) = next++; RET(D3D_OK, 2); }
+
+/* IDirect3DExecuteBuffer */
+static void dv1_CreateExecuteBuffer(void) {              /* (this, &D3DEXECUTEBUFFERDESC, &out, outer) */
+    uint32_t desc = A32(1), size = desc ? MEM32(desc + 12) : 0;
+    if (!size || size > (64u << 20)) RET(DDERR_INVALIDPARAMS, 4);
+    eb_t *e = (eb_t *)hle_alloc(sizeof *e);
+    e->size = size;
+    e->data = hle_va(hle_alloc(size));
+    uint32_t o = new_obj(g_vt_eb, hle_va(e));
+    e->self = o;
+    T("CreateExecuteBuffer %u bytes -> 0x%08X\n", size, o);
+    MEM32(A32(2)) = o;
+    RET(D3D_OK, 4);
+}
+static void eb_Release(void) {
+    uint32_t self = A32(0), n = --MEM32(self + 4);
+    if (!n) { eb_t *e = EB(self); hle_free(hle_ptr(e->data)); hle_free(e); hle_com_free(self); }
+    RET(n, 1);
+}
+static void eb_Lock(void) {                              /* (this, &D3DEXECUTEBUFFERDESC) */
+    eb_t *e = EB(A32(0));
+    uint32_t d = A32(1);
+    if (d) MEM32(d + 4) |= 0x1u | 0x4u, MEM32(d + 12) = e->size, MEM32(d + 16) = e->data;   /* D3DDEB_BUFSIZE, D3DDEB_LPDATA */
+    RET(D3D_OK, 2);
+}
+static void eb_SetExecuteData(void) {                    /* (this, &D3DEXECUTEDATA) */
+    eb_t *e = EB(A32(0));
+    uint32_t n = A32(1) ? MEM32(A32(1)) : 0;
+    if (n > sizeof e->ed) n = sizeof e->ed;
+    memset(e->ed, 0, sizeof e->ed);
+    if (n) memcpy(e->ed, hle_ptr(A32(1)), n);
+    RET(D3D_OK, 2);
+}
+static void eb_GetExecuteData(void) {
+    eb_t *e = EB(A32(0));
+    uint32_t n = A32(1) ? MEM32(A32(1)) : 0;
+    if (n > sizeof e->ed) n = sizeof e->ed;
+    if (n > 4) memcpy((uint8_t *)hle_ptr(A32(1)) + 4, (const uint8_t *)e->ed + 4, n - 4);
+    RET(D3D_OK, 2);
+}
+
+/* IDirect3DDevice::Execute: the instructions in order. The vertices come
+ * transformed and lit (D3DTLVERTEX): PROCESSVERTICES with COPY puts them in
+ * the device's array, TRIANGLE draws from it with the states STATERENDER
+ * set. Transforming and lighting (D3DVERTEX, D3DLVERTEX) are not done. */
+static void dv1_Execute(void) {                          /* (this, execute buffer, viewport, flags) */
+    d3ddev_t *d = DEV(A32(0));
+    eb_t *e = A32(1) ? EB(A32(1)) : NULL;
+    if (!e) RET(DDERR_INVALIDPARAMS, 4);
+    if (A32(2)) d->viewport = A32(2), VP(A32(2))->device = A32(0);
+    if (!d->tlv) d->tlv = (uint8_t *)calloc(TLV_MAX, 32);
+    const uint8_t *buf = (const uint8_t *)hle_ptr(e->data);
+    uint32_t voff = e->ed[1], vcount = e->ed[2], ioff = e->ed[3], ilen = e->ed[4];
+    if (voff > e->size || (uint64_t)voff + (uint64_t)vcount * 32u > e->size) vcount = 0;
+    if (ioff > e->size || (uint64_t)ioff + ilen > e->size) ilen = 0;
+    const uint8_t *p = buf + ioff, *end = buf + ioff + ilen;
+    static uint16_t idx[3 * 65536];
+    uint32_t copied = 0, states = 0, tris = 0;
+    while (p + 4 <= end) {
+        uint8_t op = p[0], sz = p[1];
+        uint16_t cnt = (uint16_t)(p[2] | p[3] << 8);
+        const uint8_t *q = p + 4;
+        p = q + (size_t)sz * cnt;
+        if (p > end) break;
+        if (op == 11) break;                             /* D3DOP_EXIT */
+        switch (op) {
+        case 9:                                          /* D3DOP_PROCESSVERTICES */
+            for (uint32_t k = 0; k < cnt; k++, q += sz) {
+                uint32_t flags, n;
+                uint16_t start, dest;
+                memcpy(&flags, q, 4), memcpy(&start, q + 4, 2), memcpy(&dest, q + 6, 2), memcpy(&n, q + 8, 4);
+                if ((flags & 7u) != 2u) dx3_note(1, "PROCESSVERTICES to transform or light: copied as they are");
+                if ((uint32_t)start + n > vcount || (uint32_t)dest + n > TLV_MAX) continue;
+                memcpy(d->tlv + (size_t)dest * 32u, buf + voff + (size_t)start * 32u, (size_t)n * 32u);
+                if ((uint32_t)dest + n > d->ntlv) d->ntlv = (uint32_t)dest + n;
+                copied += n;
+            }
+            break;
+        case 8:                                          /* D3DOP_STATERENDER */
+            for (uint32_t k = 0; k < cnt; k++, q += sz) {
+                uint32_t s, v;
+                memcpy(&s, q, 4), memcpy(&v, q + 4, 4);
+                set_rs(d, s, v);
+            }
+            states += cnt;
+            break;
+        case 3: {                                        /* D3DOP_TRIANGLE: wV1, wV2, wV3, wFlags */
+            uint32_t n = 0;
+            for (uint32_t k = 0; k < cnt; k++, q += sz) {
+                uint16_t a, b, c;
+                memcpy(&a, q, 2), memcpy(&b, q + 2, 2), memcpy(&c, q + 4, 2);
+                if (a >= d->ntlv || b >= d->ntlv || c >= d->ntlv) continue;
+                idx[n++] = a, idx[n++] = b, idx[n++] = c;
+            }
+            if (n) draw(d, 4, 0x1C4u, d->tlv, d->ntlv, idx, n);   /* XYZRHW, DIFFUSE, SPECULAR, TEX1 */
+            tris += n / 3;
+            break;
+        }
+        case 14: break;                                  /* D3DOP_SETSTATUS */
+        case 4: case 5: case 6: case 7:                  /* the matrices, transform and light states */
+            dx3_note(2, "matrices and transform or light states: ignored (vertices come transformed)");
+            break;
+        default: {
+            char what[64];
+            snprintf(what, sizeof what, "instruction %u: not run", op);
+            dx3_note(4, what);
+        }
+        }
+    }
+    T("Execute: %u vertices copied, %u states, %u triangles\n", copied, states, tris);
+    RET(D3D_OK, 4);
+}
+
 static void vtables(void) {
     if (g_vt_d3d) return;
     static const win32hle_shim d3[] = {
@@ -812,6 +1047,43 @@ static void vtables(void) {
         { "IDirect3DViewport3::SetBackgroundDepth2", ok2 },
         { "IDirect3DViewport3::GetBackgroundDepth2", vp_GetBackgroundDepth },
         { "IDirect3DViewport3::Clear2", vp_Clear2 }, { 0, 0 } };
+    static const win32hle_shim d31[] = {
+        { "IDirect3D::QueryInterface", d31_QueryInterface }, { "IDirect3D::AddRef", hle_com_AddRef },
+        { "IDirect3D::Release", d3_Release }, { "IDirect3D::Initialize", ok2 },
+        { "IDirect3D::EnumDevices", d31_EnumDevices }, { "IDirect3D::CreateLight", d3_CreateLight },
+        { "IDirect3D::CreateMaterial", d31_CreateMaterial }, { "IDirect3D::CreateViewport", d3_CreateViewport },
+        { "IDirect3D::FindDevice", d31_FindDevice }, { 0, 0 } };
+    static const win32hle_shim dv1[] = {
+        { "IDirect3DDevice::QueryInterface", dv1_QueryInterface }, { "IDirect3DDevice::AddRef", hle_com_AddRef },
+        { "IDirect3DDevice::Release", dv1_Release }, { "IDirect3DDevice::Initialize", ok4 },
+        { "IDirect3DDevice::GetCaps", dv_GetCaps }, { "IDirect3DDevice::SwapTextureHandles", ok3 },
+        { "IDirect3DDevice::CreateExecuteBuffer", dv1_CreateExecuteBuffer }, { "IDirect3DDevice::GetStats", dv_GetStats },
+        { "IDirect3DDevice::Execute", dv1_Execute }, { "IDirect3DDevice::AddViewport", dv_AddViewport },
+        { "IDirect3DDevice::DeleteViewport", dv_DeleteViewport }, { "IDirect3DDevice::NextViewport", dv_NextViewport },
+        { "IDirect3DDevice::Pick", ok5 }, { "IDirect3DDevice::GetPickRecords", ok3 },
+        { "IDirect3DDevice::EnumTextureFormats", dv1_EnumTextureFormats },
+        { "IDirect3DDevice::CreateMatrix", dv1_CreateMatrix }, { "IDirect3DDevice::SetMatrix", ok3 },
+        { "IDirect3DDevice::GetMatrix", ok3 }, { "IDirect3DDevice::DeleteMatrix", ok2 },
+        { "IDirect3DDevice::BeginScene", dv_BeginScene }, { "IDirect3DDevice::EndScene", dv_EndScene },
+        { "IDirect3DDevice::GetDirect3D", dv1_GetDirect3D }, { 0, 0 } };
+    static const win32hle_shim tx1[] = {
+        { "IDirect3DTexture::QueryInterface", tx_QueryInterface }, { "IDirect3DTexture::AddRef", hle_com_AddRef },
+        { "IDirect3DTexture::Release", tx_Release }, { "IDirect3DTexture::Initialize", ok3 },
+        { "IDirect3DTexture::GetHandle", tx_GetHandle }, { "IDirect3DTexture::PaletteChanged", tx_PaletteChanged },
+        { "IDirect3DTexture::Load", tx_Load }, { "IDirect3DTexture::Unload", ok1 }, { 0, 0 } };
+    static const win32hle_shim mt1[] = {
+        { "IDirect3DMaterial::QueryInterface", hle_com_QueryInterface }, { "IDirect3DMaterial::AddRef", hle_com_AddRef },
+        { "IDirect3DMaterial::Release", mt_Release }, { "IDirect3DMaterial::Initialize", ok2 },
+        { "IDirect3DMaterial::SetMaterial", mt_SetMaterial }, { "IDirect3DMaterial::GetMaterial", mt_GetMaterial },
+        { "IDirect3DMaterial::GetHandle", mt_GetHandle }, { "IDirect3DMaterial::Reserve", ok1 },
+        { "IDirect3DMaterial::Unreserve", ok1 }, { 0, 0 } };
+    static const win32hle_shim eb[] = {
+        { "IDirect3DExecuteBuffer::QueryInterface", hle_com_QueryInterface },
+        { "IDirect3DExecuteBuffer::AddRef", hle_com_AddRef }, { "IDirect3DExecuteBuffer::Release", eb_Release },
+        { "IDirect3DExecuteBuffer::Initialize", ok3 }, { "IDirect3DExecuteBuffer::Lock", eb_Lock },
+        { "IDirect3DExecuteBuffer::Unlock", ok1 }, { "IDirect3DExecuteBuffer::SetExecuteData", eb_SetExecuteData },
+        { "IDirect3DExecuteBuffer::GetExecuteData", eb_GetExecuteData }, { "IDirect3DExecuteBuffer::Validate", ok5 },
+        { "IDirect3DExecuteBuffer::Optimize", ok2 }, { 0, 0 } };
     static const win32hle_shim tx[] = {
         { "IDirect3DTexture2::QueryInterface", tx_QueryInterface }, { "IDirect3DTexture2::AddRef", hle_com_AddRef },
         { "IDirect3DTexture2::Release", tx_Release }, { "IDirect3DTexture2::GetHandle", tx_GetHandle },
@@ -839,12 +1111,25 @@ static void vtables(void) {
     g_vt_vb = hle_com_vtable(vb);
     g_d3d = hle_com_new(g_vt_d3d, 12);
     MEM32(g_d3d + 4) = 0;
+    g_vt_d3d1 = hle_com_vtable(d31);
+    g_vt_dev1 = hle_com_vtable(dv1);
+    g_vt_tex1 = hle_com_vtable(tx1);
+    g_vt_mat1 = hle_com_vtable(mt1);
+    g_vt_eb = hle_com_vtable(eb);
+    g_d3d1 = hle_com_new(g_vt_d3d1, 12);
+    MEM32(g_d3d1 + 4) = 0;
 }
 
 uint32_t hle_d3d_query(const uint8_t *iid) {
     uint32_t d1;
     memcpy(&d1, iid, 4);
-    if (d1 != 0xBB223240u) return 0;                     /* IDirect3D3 only */
+    if (d1 == 0x3BBA0080u && hle_d3d_dx3) {             /* IDirect3D: DirectX 2 and 3 */
+        vtables();
+        MEM32(g_d3d1 + 4)++;
+        T("IDirect3D -> 0x%08X\n", g_d3d1);
+        return g_d3d1;
+    }
+    if (d1 != 0xBB223240u) return 0;                     /* IDirect3D3 */
     vtables();
     MEM32(g_d3d + 4)++;
     T("IDirect3D3 -> 0x%08X\n", g_d3d);
@@ -853,7 +1138,12 @@ uint32_t hle_d3d_query(const uint8_t *iid) {
 uint32_t hle_d3d_surface_query(uint32_t surface, const uint8_t *iid) {
     uint32_t d1;
     memcpy(&d1, iid, 4);
+    if (hle_d3d_dx3 && (!memcmp(iid, IID_HAL, 16) || !memcmp(iid, IID_RGB, 16))) {   /* a DirectX 3 device on the surface */
+        vtables();
+        return device1_for(surface);
+    }
+    if (d1 == 0x2CDCD9E0u && hle_d3d_dx3) { vtables(); return texture_for(surface, g_vt_tex1); }   /* IDirect3DTexture */
     if (d1 != 0x93281502u) return 0;                     /* IDirect3DTexture2 */
     vtables();
-    return texture_for(surface);
+    return texture_for(surface, g_vt_tex);
 }
