@@ -198,6 +198,16 @@ static void lock_fill16(uint32_t surf, uint16_t v) {
     call("IDirectDrawSurface::Unlock", 2, ul);
     hle_free(sd);
 }
+static void lock_rect16(uint32_t surf, int l, int t, int r, int b, uint16_t v) {
+    uint32_t *sd = (uint32_t *)hle_alloc(108);
+    memset(sd, 0, 108);
+    sd[0] = 108;
+    uint32_t lk[5] = { surf, 0, A(sd), 1, 0 }, ul[2] = { surf, 0 };
+    ok("Lock", call("IDirectDrawSurface::Lock", 5, lk) == 0 && sd[9]);
+    for (int y = t; y < b; y++) for (int x = l; x < r; x++) ((uint16_t *)hle_ptr(sd[9] + (uint32_t)y * sd[4]))[x] = v;
+    call("IDirectDrawSurface::Unlock", 2, ul);
+    hle_free(sd);
+}
 static uint8_t *g_w, *g_base;                            /* writing into the locked buffer */
 static void ins(uint8_t op, uint8_t size, uint16_t count) { g_w[0] = op, g_w[1] = size, g_w[2] = (uint8_t)count, g_w[3] = (uint8_t)(count >> 8); g_w += 4; }
 static void w32(uint32_t v) { memcpy(g_w, &v, 4); g_w += 4; }
@@ -613,6 +623,35 @@ int main(void) {
            hle_d3d_enhanced_frame(&epx, &ew, &eh, NULL) && ew == 1280 && eh == 960 &&
            g_comp_xoff == 0 && g_comp_midw == 1280 &&
            epx[800 * 1280 + 0] == 0xFF00FF00u && epx[800 * 1280 + 1279] == 0xFF00FF00u);
+
+        /* A dial that the CPU paints beside the 3D, and a needle that 3D draws over the dial, somewhere else in each frame.
+         * Painting the dial again changes nothing in the game's own picture where that buffer had no needle, two frames
+         * ago, nor at the needle's left edge, at x.3, which is in the scaled picture's finer pixels only. */
+        hle_d3d_render_size(1280, 960);
+        for (int f = 0; f < 2; f++) lock_fill16(bb, 0x001F), call("IDirectDrawSurface::Flip", 3, fl);
+        for (int f = 0; f < 5; f++) {
+            float x = 120.3f + 30 * (float)f;
+            begin();
+            tlv(0, 240, 0xFF0000FFu, 0, 0), tlv(640, 240, 0xFF0000FFu, 0, 0), tlv(0, 480, 0xFF0000FFu, 0, 0), tlv(640, 480, 0xFF0000FFu, 0, 0);
+            ins(9, 16, 1), w32(2), w16(0), w16(0), w32(4), w32(0);
+            ins(8, 8, 3), state(9, 1), state(22, 1), state(1, 0);
+            ins(3, 8, 2), w16(0), w16(1), w16(2), w16(0), w16(1), w16(3), w16(2), w16(0);
+            ins(11, 0, 0);
+            run(4);
+            lock_rect16(bb, 100, 100, 400, 200, 0x8410);
+            begin();
+            tlv(x, 120, 0xFFFF0000u, 0, 0), tlv(x + 9, 120, 0xFFFF0000u, 0, 0), tlv(x, 140, 0xFFFF0000u, 0, 0), tlv(x + 9, 140, 0xFFFF0000u, 0, 0);
+            ins(9, 16, 1), w32(2), w16(0), w16(0), w32(4), w32(0);
+            ins(8, 8, 3), state(9, 1), state(22, 1), state(1, 0);
+            ins(3, 8, 2), w16(0), w16(1), w16(2), w16(0), w16(1), w16(3), w16(2), w16(0);
+            ins(11, 0, 0);
+            run(4);
+            ok("Flip with a dial", call("IDirectDrawSurface::Flip", 3, fl) == 0 && hle_d3d_enhanced_frame(&epx, &ew, &eh, NULL));
+            int red = 0, grey = 0, blue = 0, at = 2 * (120 + 30 * f);
+            for (int i = 0; i < 1280 * 960; i++) red += epx[i] == 0xFFFF0000u, grey += epx[i] == 0xFF848284u, blue += epx[i] == 0xFF0000FFu;
+            ok("the needle's edge in the finer pixels", epx[260 * 1280 + at] == 0xFF848284u && epx[260 * 1280 + at + 1] == 0xFFFF0000u);
+            ok("one needle on a clean dial", red == 18 * 40 && red + grey == 600 * 200 && red + grey + blue == 1280 * 960);
+        }
 
         hle_d3d_composite_hook(NULL), hle_d3d_layer_hook(NULL);
         hle_d3d_render_size(0, 0);

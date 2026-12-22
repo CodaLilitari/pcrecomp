@@ -18,7 +18,9 @@
  * host's own pictures in their place (hle_d3d_texture_picture).
  *
  * With antialiasing the target has 2, 4 or 8 samples a pixel. The CPU's
- * pictures cover whole pixels.
+ * pictures between batches cover whole pixels of it, and its picture of the
+ * end, over the finished one, has all its pixels of one size: mixed where two
+ * meet inside a pixel (sdlgpu/pixels.frag).
  *
  * The shaders are SPIR-V, built by sdlgpu/spv.sh, so SDL uses Vulkan, on
  * Linux and Windows. screen.c makes its renderer on the same device and shows
@@ -63,7 +65,8 @@ struct SDL_GPUDevice *hle_sdlgpu_device(void) { return g_dev; }
 static int g_w, g_h;                                     /* 0: not open */
 static SDL_GPUTexture *g_color, *g_depth;                /* what is drawn into, and kept */
 static SDL_GPUTexture *g_out;                            /* a copy with one sample a pixel, for the layer */
-static SDL_GPUTexture *g_layer;                          /* the host's, over the finished picture */
+static SDL_GPUTexture *g_over, *g_layer;                 /* the CPU's and the host's, over the finished picture */
+static struct { int w, h, x_off, mid_w; } g_over_at;     /* the first one's; mid_w 0: none in this frame */
 static SDL_GPUTexture *g_show;                           /* the finished picture: g_color or g_out */
 static int g_fresh;                                      /* g_color has not been cleared yet */
 static int g_depth_fresh;
@@ -72,7 +75,7 @@ static int g_use_z;                                      /* a draw asked for dep
 /* ---- a frame, as kept ---- */
 typedef struct { float p[4], dif[4], spec[4], uv[2]; } gv_t;                        /* draw.vert's inputs */
 typedef struct { int32_t a[4], b[4], c[4], d[4]; float tf[4], fogc[4]; } gu_t;      /* draw.frag's U */
-typedef struct { int32_t at[4], sz[4]; } gp_t;                                      /* pixels.frag's U */
+typedef struct { int32_t at[4], sz[4], part[4]; } gp_t;                             /* pixels.frag's U */
 typedef struct { uint8_t pixels, line, nocolor, blend, src, dst, ztest, zwrite, zfunc; } pkey_t;
 typedef struct {
     pkey_t k;
@@ -299,6 +302,18 @@ static void e_line(const rstate_t *st, const rvert_t *a, const rvert_t *b) {
     corner(a, a), corner(b, b);
 }
 
+/* The part l, t, r, b of a picture w x h over the target, whose height it has
+ * and mid_w of whose width, from x_off on: over whole pixels, or by area. */
+static void lay(SDL_GPUTexture *tx, int w, int h, int l, int t, int r, int b, int x_off, int mid_w, bool whole) {
+    SDL_Rect clip;                                       /* all that l, t, r and b scale to, a pixel's part too */
+    if (!in_target(&clip, x_off + l * mid_w / w, t * g_h / h, x_off + (r * mid_w + w - 1) / w, (b * g_h + h - 1) / h)) return;
+    cmd_t *c = command();
+    c->k.pixels = 1, c->k.blend = 1, c->k.src = 2, c->k.dst = 6;     /* one, and one less the source's alpha */
+    c->tx = tx, c->clip = clip;
+    c->u.pixels = (gp_t){ { x_off, mid_w, g_h, whole }, { w, h, 0, 0 }, { l, t, r, b } };
+    static const float none[4];
+    rect(clip.x, clip.y, clip.x + clip.w, clip.y + clip.h, 0, none);
+}
 /* The CPU's pictures: a texture each, used again in the frames after. */
 static struct { SDL_GPUTexture *tx; int w, h; } g_pic[16];
 static int g_npic;                                       /* taken by this frame */
@@ -316,14 +331,7 @@ static void e_pixels(const uint32_t *argb, int w, int h, int l, int t, int r, in
     if (!tx) return;
     uint32_t *up = (uint32_t *)(void *)stage(tx, l, t, r - l, b - t, 4, over);
     for (int y = t; y < b; y++) memcpy(up + (size_t)(y - t) * (size_t)(r - l), argb + (size_t)y * (size_t)w + l, (size_t)(r - l) * 4);
-    SDL_Rect clip;
-    /* From the first target pixel l and t scale to, to the first beyond r and b. */
-    if (!in_target(&clip, x_off + l * mid_w / w, t * g_h / h, x_off + r * mid_w / w, b * g_h / h)) return;
-    cmd_t *c = command();
-    c->k.pixels = 1, c->tx = tx, c->clip = clip;
-    c->u.pixels = (gp_t){ { x_off, mid_w, g_h, 0 }, { w, h, 0, 0 } };
-    static const float none[4];
-    rect(clip.x, clip.y, clip.x + clip.w, clip.y + clip.h, 0, none);
+    lay(tx, w, h, l, t, r, b, x_off, mid_w, true);
 }
 
 /* ---- pipelines: one for each way of blending and testing ---- */
@@ -394,7 +402,7 @@ static void reset_frame(void) {
     for (size_t i = 0; i < g_njunk; i++) SDL_ReleaseGPUTexture(g_dev, g_junk[i]);
     for (size_t i = 0; i < g_nup; i++) if (g_up[i].own) SDL_ReleaseGPUTransferBuffer(g_dev, g_up[i].own);
     g_njunk = g_nvert = g_ncmd = g_nup = g_nstage = 0;
-    g_npic = 0, g_last_ok = 0, g_frame++;
+    g_npic = 0, g_last_ok = 0, g_over_at.mid_w = 0, g_frame++;
 }
 /* Everything on its way up, into one buffer, and from there by a copy pass. */
 static int send_up(SDL_GPUCommandBuffer *cb) {
@@ -454,19 +462,33 @@ static void run(SDL_GPURenderPass *p, SDL_GPUCommandBuffer *cb, const cmd_t *c, 
         SDL_DrawGPUPrimitives(p, c->count, 1, c->first, 0);
     }
 }
-/* The layer's texture, brought up to date: all of it, or a part. */
-static void layer_up(const uint32_t *px, const int *painted) {
-    int all = !g_layer;
-    SDL_Rect r = { 0, 0, g_w, g_h };
-    if (all) g_layer = texture_new(FORMAT, SDL_GPU_TEXTUREUSAGE_SAMPLER, g_w, g_h, SDL_GPU_SAMPLECOUNT_1);
-    if (!g_layer || (!all && (!painted || !in_target(&r, painted[0], painted[1], painted[2], painted[3])))) return;
-    if (r.w == g_w && r.h == g_h) {
-        ROOM(g_up, g_nup, g_capup, 1);
-        g_up[g_nup++] = (up_t){ g_layer, px, 0, 0, 0, g_w, g_h, 4, true, false, NULL };
-        return;
+/* The texture of a picture that goes over the finished one, brought up to date:
+ * all of it when it is new, else the part that changed. */
+static bool refresh(SDL_GPUTexture **tx, const uint32_t *px, int w, int h, int l, int t, int r, int b) {
+    if (!*tx) {
+        if (!(*tx = texture_new(FORMAT, SDL_GPU_TEXTUREUSAGE_SAMPLER, w, h, SDL_GPU_SAMPLECOUNT_1))) return false;
+        l = t = 0, r = w, b = h;
     }
-    uint8_t *up = stage(g_layer, r.x, r.y, r.w, r.h, 4, false);
-    for (int y = 0; y < r.h; y++) memcpy(up + (size_t)y * (size_t)r.w * 4, px + (size_t)(r.y + y) * (size_t)g_w + r.x, (size_t)r.w * 4);
+    if (l < 0) l = 0;
+    if (t < 0) t = 0;
+    if (r > w) r = w;
+    if (b > h) b = h;
+    if (l >= r || t >= b) return true;
+    if (r - l == w && b - t == h) {
+        ROOM(g_up, g_nup, g_capup, 1);
+        g_up[g_nup++] = (up_t){ *tx, px, 0, 0, 0, w, h, 4, true, false, NULL };
+        return true;
+    }
+    size_t row = (size_t)(r - l) * 4;
+    uint8_t *up = stage(*tx, l, t, r - l, b - t, 4, false);
+    for (int y = t; y < b; y++) memcpy(up + (size_t)(y - t) * row, px + (size_t)y * (size_t)w + l, row);
+    return true;
+}
+static void e_over(const uint32_t *argb, int w, int h, int l, int t, int r, int b, int x_off, int mid_w) {
+    if (!g_w || mid_w <= 0) return;
+    if (g_over && (g_over_at.w != w || g_over_at.h != h)) later(g_over), g_over = NULL;
+    g_over_at.w = w, g_over_at.h = h, g_over_at.x_off = x_off;
+    g_over_at.mid_w = refresh(&g_over, argb, w, h, l, t, r, b) ? mid_w : 0;
 }
 /* Off to the card, where no more than three frames are at a time. A window holds
  * the game back, but nothing does without one, in a replay or an agent's game:
@@ -482,15 +504,13 @@ static bool submit(SDL_GPUCommandBuffer *cb) {
 }
 static void e_finish(const uint32_t *layer, const int *painted) {
     if (!g_w) return;
-    size_t drawn = g_ncmd;                               /* the layer's own command comes after */
-    if (layer) {
-        layer_up(layer, painted);
-        cmd_t *c = command();
-        static const float none[4];
-        c->k.pixels = 1, c->tx = g_layer, c->clip = (SDL_Rect){ 0, 0, g_w, g_h };
-        c->u.pixels = (gp_t){ { 0, g_w, g_h, 0 }, { g_w, g_h, 0, 0 } };
-        rect(0, 0, g_w, g_h, 0, none);
-    }
+    static const int same[4];
+    const int *p4 = painted ? painted : same;
+    const char *how = hle_screen_settings(NULL, NULL);
+    size_t drawn = g_ncmd;                               /* what goes over the picture comes after */
+    if (g_over_at.mid_w) lay(g_over, g_over_at.w, g_over_at.h, 0, 0, g_over_at.w, g_over_at.h, g_over_at.x_off, g_over_at.mid_w, how && !strcmp(how, "nearest"));
+    if (layer && refresh(&g_layer, layer, g_w, g_h, p4[0], p4[1], p4[2], p4[3])) lay(g_layer, g_w, g_h, 0, 0, g_w, g_h, 0, g_w, true);
+    size_t over = g_ncmd - drawn;
     if (g_use_z && !g_depth) g_depth = texture_new(SDL_GPU_TEXTUREFORMAT_D16_UNORM, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, g_w, g_h, g_samples), g_depth_fresh = 1;
     int msaa = g_samples != SDL_GPU_SAMPLECOUNT_1, z = g_use_z && g_depth;
     SDL_GPUCommandBuffer *cb = SDL_AcquireGPUCommandBuffer(g_dev);
@@ -522,7 +542,7 @@ static void e_finish(const uint32_t *layer, const int *painted) {
         if (z) g_depth_fresh = 0;
     }
     g_show = msaa ? g_out : g_color;
-    if (layer && g_layer) {                              /* over a copy: the target itself goes on without it */
+    if (over) {                                          /* over a copy: the target itself goes on without it */
         if (!msaa) {
             SDL_GPUCopyPass *c = SDL_BeginGPUCopyPass(cb);
             SDL_GPUTextureLocation from = { g_color, 0, 0, 0, 0, 0 }, to = { g_out, 0, 0, 0, 0, 0 };
@@ -532,7 +552,7 @@ static void e_finish(const uint32_t *layer, const int *painted) {
         SDL_zero(ct);
         ct.texture = g_out, ct.load_op = SDL_GPU_LOADOP_LOAD, ct.store_op = SDL_GPU_STOREOP_STORE;
         if ((p = SDL_BeginGPURenderPass(cb, &ct, 1, NULL))) {
-            run(p, cb, g_cmd + drawn, 1, 0, 1);
+            run(p, cb, g_cmd + drawn, over, 0, 1);
             SDL_EndGPURenderPass(p);
         }
         g_show = g_out;
@@ -572,7 +592,7 @@ static int e_read(uint32_t *xrgb) {
 /* ---- opening and closing ---- */
 static void e_close(void) {
     if (g_w) reset_frame();
-    SDL_GPUTexture **t[] = { &g_color, &g_depth, &g_out, &g_layer };
+    SDL_GPUTexture **t[] = { &g_color, &g_depth, &g_out, &g_layer, &g_over };
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) if (*t[i]) SDL_ReleaseGPUTexture(g_dev, *t[i]), *t[i] = NULL;
     g_show = NULL, g_w = g_h = 0;
 }
@@ -592,7 +612,7 @@ static int e_open(int w, int h) {
     return 1;
 }
 static int e_current(void) { return g_w && g_samples == g_asked; }
-static const d3d_enh_t k_sdlgpu = { "sdlgpu", e_open, e_close, e_clear, e_triangle, e_line, e_pixels, e_finish, e_texture, e_read, e_current };
+static const d3d_enh_t k_sdlgpu = { "sdlgpu", e_open, e_close, e_clear, e_triangle, e_line, e_pixels, e_over, e_finish, e_texture, e_read, e_current };
 
 static SDL_GPUShader *shader(const uint32_t *code, size_t size, SDL_GPUShaderStage stage, Uint32 samplers) {
     SDL_GPUShaderCreateInfo c;

@@ -1089,6 +1089,13 @@ From #6. Found running SimCity 2000
 
 ### Changed
 
+- win32hle d3d: in the enhanced picture on the graphics card, what the CPU drew last in a frame (a
+  cockpit, instruments, text) is laid over the finished picture in one go, each of its pixels over
+  just the area it scales to (`d3d_enh_t`'s new `over`). At a size that is no multiple of the game's,
+  1080 lines for its 480, the strokes of a letter had been two or three pixels wide by chance; they are
+  even now, and mixed only where two meet inside a pixel. At whole multiples the picture is as before,
+  and with the `nearest` scaling it has whole pixels at any size. `d3d_sdlgpu_selftest.c` compares it
+  with exact sums.
 - `runtime/win32hle/build_selftests.sh` compiles the layer once, in parallel, and links each
   selftest against it, instead of compiling all of it again for each of the 18 tests. A full run
   went from 315 to 14 seconds (gcc, 8 cores). The objects go in a folder of the run's own, so two
@@ -1147,6 +1154,12 @@ From #6. Found running SimCity 2000
 From #9. Found bringing Nocturne (Terminal Reality, Watcom C/C++32) in game.
 
 ### Fixed
+- win32hle d3d: enhanced rendering (`hle_d3d_render_size`) left pieces of earlier frames in what a game
+  draws in 2D, in software and on the card. After a Flip the game goes on in a surface with an older
+  frame, so what it found in place there, and did not change, stayed the newer frame's in the big
+  picture; and where the edge of a triangle lay in a finer pixel only, nothing ever painted over it.
+  Hellbender's compass needle left a trail. The big picture gets the older surface's pixels after each
+  Flip now, where the two differ. `d3d_dx3_selftest.c` has a dial and a needle.
 - win32hle d3d: with no window to hold a game back, a graphics card slower than the game got its frames
   faster than it could draw them, until the memory for them ran out and the program crashed. No more
   than three are under way at a time.

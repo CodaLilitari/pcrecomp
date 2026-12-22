@@ -40,10 +40,15 @@ typedef struct {
     void (*clear)(int l, int t, int r, int b, uint32_t flags, uint32_t argb, float z);   /* flags as above */
     void (*triangle)(const rstate_t *st, const rvert_t *a, const rvert_t *b, const rvert_t *c);
     void (*line)(const rstate_t *st, const rvert_t *a, const rvert_t *b);
-    /* The CPU's drawing: a picture of w by h (0xFFRRGGBB, or 0 where there is
-     * none; nothing outside l, t, r, b) over the target's x_off to x_off +
-     * mid_w, all its height, each pixel over the rectangle it scales to. */
+    /* The CPU's drawing, between batches: a picture of w by h (0xFFRRGGBB, or
+     * 0 where there is none; nothing outside l, t, r, b) into the target's
+     * x_off to x_off + mid_w, all its height, each pixel over the whole ones
+     * of the target that it scales to. */
     void (*pixels)(const uint32_t *argb, int w, int h, int l, int t, int r, int b, int x_off, int mid_w);
+    /* The same as it stands at the end of a frame, all of it (l, t, r, b: what
+     * is not as the last time): laid over the finished picture, for this frame,
+     * each pixel over just as much of it as it scales to. It is read at finish(). */
+    void (*over)(const uint32_t *argb, int w, int h, int l, int t, int r, int b, int x_off, int mid_w);
     /* The frame is done: draw it. layer: a picture of the target's size to
      * lay over it for this frame, or NULL; painted: what of it is not as the
      * last time (left, top, right, bottom), or NULL. */

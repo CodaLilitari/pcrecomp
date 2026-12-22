@@ -62,6 +62,8 @@ static void clear_both(int l, int t, int r, int b, uint32_t flags, uint32_t argb
         }
     hle_d3d_enh->clear(l, t, r, b, flags, argb, z);
 }
+/* A picture that both have to the last bit. */
+static void strips(void) { for (int i = 0; i < 16; i++) clear_both(i * W / 16, 0, (i + 1) * W / 16, H, 1, 0xFF000000u | rnd(1 << 24), 1); }
 static rvert_t corner(void) {
     rvert_t v = { frnd(-20, W + 20), frnd(-20, H + 20), frnd(0, 1), frnd(.2f, 4), frnd(0, 1), frnd(0, 1), frnd(0, 1), frnd(0, 1),
                   frnd(0, .5f), frnd(0, .5f), frnd(0, .5f), frnd(0, 1), frnd(-1, 2), frnd(-1, 2) };
@@ -321,7 +323,8 @@ int main(void) {
         enum { PW = 100, PH = 96 };
         static uint32_t pic[PW * PH];
         int x_off = 35, mid_w = 250;
-        for (int y = 10; y < 80; y++) for (int x = 5; x < 90; x++) pic[y * PW + x] = rnd(3) ? 0xFF000000u | rnd(1 << 24) : 0;
+        strips();
+        for (int y = 10; y < 79; y++) for (int x = 5; x < 89; x++) pic[y * PW + x] = rnd(3) ? 0xFF000000u | rnd(1 << 24) : 0;
         for (int y = 0; y < PH; y++)
             for (int x = 0; x < PW; x++) {
                 if (!pic[y * PW + x]) continue;
@@ -329,10 +332,52 @@ int main(void) {
                     for (int xx = x_off + x * mid_w / PW; xx < x_off + (x + 1) * mid_w / PW; xx++)
                         ((uint32_t *)(void *)(target.px + yy * target.pitch))[xx] = pic[y * PW + x];
             }
-        hle_d3d_enh->pixels(pic, PW, PH, 5, 10, 90, 80, x_off, mid_w);
+        hle_d3d_enh->pixels(pic, PW, PH, 5, 10, 89, 79, x_off, mid_w);
+        check("the CPU's picture", 1, 0);
         random_triangles(&st, 2);
         hle_d3d_enh->pixels(pic, PW, PH, 0, 0, 0, 0, x_off, mid_w);   /* nothing */
-        check("the CPU's picture, and triangles over it", 3, 4 * one);
+        check("and triangles over it", 3, 4 * one);
+    }
+    /* Its picture of the frame's end goes over the finished one, for that frame: here at 5 : 2 and off centre too, but by
+     * area, mixed where two of its pixels, or one and what is under it, meet inside one. */
+    {
+        enum { PW = 100, PH = 96 };
+        static uint32_t pic[PW * PH], under[W * H], first[W * H];
+        int x_off = 35, mid_w = 250;
+        for (int i = 0; i < PW * PH; i++) pic[i] = rnd(3) ? 0xFF000000u | rnd(1 << 24) : 0;
+        strips();
+        memcpy(under, target.px, sizeof under);
+        for (int turn = 0; turn < 3; turn++) {
+            int whole = turn == 2, part = turn == 1;         /* all of it; a part changed; and as the screen's `nearest` has it */
+            hle_screen_scale(whole ? "nearest" : "sharp");
+            if (part) for (int y = 11; y < 40; y++) for (int x = 23; x < 61; x++) pic[y * PW + x] = rnd(2) ? 0xFF000000u | rnd(1 << 24) : 0;
+            for (int yy = 0; yy < H; yy++)
+                for (int xx = x_off; xx < x_off + mid_w; xx++) {
+                    uint32_t *at = (uint32_t *)(void *)(target.px + yy * target.pitch) + xx;
+                    double sum[4] = { 0 }, l = (double)(xx - x_off) * PW / mid_w, r = (double)(xx - x_off + 1) * PW / mid_w, t = (double)yy * PH / H, b = (double)(yy + 1) * PH / H;
+                    for (int y = (int)(t + 1e-9); y < PH && y < b - 1e-9; y++)
+                        for (int x = (int)(l + 1e-9); x < PW && x < r - 1e-9; x++) {
+                            uint32_t c = pic[y * PW + x];
+                            double share = (fmin(r, x + 1) - fmax(l, x)) * (fmin(b, y + 1) - fmax(t, y)) / ((r - l) * (b - t));
+                            if (whole) share = x + 1 >= r - 1e-9 && y + 1 >= b - 1e-9;        /* the last that it touches */
+                            if (c) sum[0] += share * (c >> 16 & 0xFF), sum[1] += share * (c >> 8 & 0xFF), sum[2] += share * (c & 0xFF), sum[3] += share;
+                        }
+                    for (int k = 0; k < 3; k++) sum[k] += (1 - sum[3]) * (*at >> (16 - 8 * k) & 0xFF) + .5;
+                    *at = 0xFF000000u | (uint32_t)sum[0] << 16 | (uint32_t)sum[1] << 8 | (uint32_t)sum[2];
+                }
+            hle_d3d_enh->over(pic, PW, PH, part ? 23 : 0, part ? 11 : 0, part ? 61 : turn ? 0 : PW, part ? 40 : turn ? 0 : PH, x_off, mid_w);
+            check(whole ? "the last picture over it, by whole pixels" : part ? "the last picture with a part changed" : "the last picture over it, by area", 2, 0);
+            memcpy(target.px, under, sizeof under);
+        }
+        check("and gone with the frame", 0, 0);
+        /* A scale that is a whole number, 3 to 1 here, has nothing to mix. */
+        for (int whole = 1; whole >= 0; whole--) {
+            hle_screen_scale(whole ? "nearest" : "sharp");
+            hle_d3d_enh->over(pic, PW, H / 3, 0, 0, PW, H / 3, 10, 3 * PW);
+            hle_d3d_enh->finish(NULL, NULL);
+            ok("the picture at a whole multiple can be read", hle_d3d_enh->read(whole ? first : got));
+        }
+        ok("at a whole multiple both ways are one", !memcmp(first, got, sizeof got) && memcmp(got, under, sizeof got));
     }
     /* A layer goes over the finished picture for that frame, and leaves the target alone. */
     {
