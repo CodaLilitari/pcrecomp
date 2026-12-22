@@ -1,6 +1,6 @@
 /*
- * screen.c - the display and input for a DirectDraw game on win32hle: an SDL2
- * window showing the primary surface (ddraw.c), scaled to the window with its
+ * screen.c - the display and input for a DirectDraw game on win32hle: an SDL
+ * window (hle_sdl.h) showing the primary surface (ddraw.c), scaled to the window with its
  * aspect kept, and SDL's mouse and keyboard turned into the window messages
  * a game's windows get (user32.c's hle_input_*).
  *
@@ -23,11 +23,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
-#include <SDL2/SDL.h>
-#include <SDL2/SDL_ttf.h>
-#include <SDL2/SDL_vulkan.h>
+#include "hle_sdl.h"
+#include "hle_ttf.h"
 #ifdef __APPLE__
+#ifndef HLE_SDL3
 #include <SDL2/SDL_syswm.h>
+#endif
 #include <objc/runtime.h>
 #include <objc/message.h>
 #endif
@@ -680,7 +681,7 @@ static int menu_event(const SDL_Event *e) {
             if (l < 0) menu_close(); else if (row >= 0) menu_choose(l, row);
         } else g_menu_eat_up = 0;
         return 1;
-    case SDL_KEYDOWN: menu_key(e->key.keysym.scancode); return 1;
+    case SDL_KEYDOWN: menu_key(hle_sdl_scancode(e)); return 1;
     case SDL_KEYUP: case SDL_TEXTINPUT: case SDL_MOUSEWHEEL: return 1;
     default: return 0;
     }
@@ -879,10 +880,14 @@ static void warp_to_cursor(void) { int x, y; hle_input_position(&x, &y); warp(x,
 typedef struct { double x, y, w, h; } ns_rect;
 static SDL_Rect g_mac_held;                              /* the picture's rectangle while held; w 0: let go */
 static id mac_window(void) {
+#ifdef HLE_SDL3
+    return g_win ? (id)SDL_GetPointerProperty(SDL_GetWindowProperties(g_win), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL) : NULL;
+#else
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
     if (!g_win || !SDL_GetWindowWMInfo(g_win, &info) || info.subsystem != SDL_SYSWM_COCOA) return NULL;
     return (id)info.info.cocoa.window;
+#endif
 }
 static ns_rect mac_rect(void) {                          /* window points, from the bottom left */
     /* turned over with the content view's own height: SDL's window size
@@ -965,7 +970,7 @@ static void confine_update(void) {
     }
     int rel = want && g_want_rel, rel_changed = rel != g_rel;
     if (rel_changed) {
-        SDL_SetRelativeMouseMode(rel ? SDL_TRUE : SDL_FALSE);
+        hle_sdl_relative_mouse(g_win, rel);
         g_rel = rel, g_rel_fx = g_rel_fy = 0;
         if (!rel && want) warp_to_cursor();              /* the desktop's pointer where the game's cursor is */
         fprintf(stderr, "[screen] mouse %s\n", rel ? "relative: the game has its movement" : "absolute");
@@ -1018,7 +1023,7 @@ void hle_screen_pump(void) {
     while (g_win && SDL_PollEvent(&e)) {
 #ifdef __EMSCRIPTEN__
         if (getenv("RA2_INPUT_TRACE") || g_input_trace) {
-            if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) fprintf(stderr, "[input] key %s scancode %d repeat %d\n", e.type == SDL_KEYDOWN ? "down" : "up", e.key.keysym.scancode, e.key.repeat);
+            if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) fprintf(stderr, "[input] key %s scancode %d repeat %d\n", e.type == SDL_KEYDOWN ? "down" : "up", hle_sdl_scancode(&e), e.key.repeat);
             else if (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) fprintf(stderr, "[input] button %d %s at %d,%d\n", e.button.button, e.type == SDL_MOUSEBUTTONDOWN ? "down" : "up", e.button.x, e.button.y);
         }
 #endif
@@ -1031,18 +1036,18 @@ void hle_screen_pump(void) {
             break;
         }
         case SDL_KEYDOWN: case SDL_KEYUP: {
-            SDL_Scancode sc = e.key.keysym.scancode;
+            SDL_Scancode sc = hle_sdl_scancode(&e);
             /* a key the host keeps for itself (a mod switch): the game never sees it */
             if (hle_screen_key_hook && hle_screen_key_hook((int)sc, e.type == SDL_KEYDOWN)) break;
             /* Ctrl+Cmd (Ctrl+Win, Ctrl+Super), as a virtual machine's: let the mouse go */
-            if (e.type == SDL_KEYDOWN && (e.key.keysym.mod & KMOD_CTRL) && (e.key.keysym.mod & KMOD_GUI)
+            if (e.type == SDL_KEYDOWN && (hle_sdl_keymod(&e) & KMOD_CTRL) && (hle_sdl_keymod(&e) & KMOD_GUI)
                 && (sc == SDL_SCANCODE_LCTRL || sc == SDL_SCANCODE_RCTRL || sc == SDL_SCANCODE_LGUI || sc == SDL_SCANCODE_RGUI)) {
                 if (!g_released) fprintf(stderr, "[screen] mouse let go (" RELEASE_KEYS "); click the window to hold it again\n");
                 g_released = 1;
                 break;
             }
             /* the presenter's keys, the Windows build's: they do not reach the game */
-            if ((sc == SDL_SCANCODE_RETURN && (e.key.keysym.mod & KMOD_ALT)) || sc == SDL_SCANCODE_F11) {
+            if ((sc == SDL_SCANCODE_RETURN && (hle_sdl_keymod(&e) & KMOD_ALT)) || sc == SDL_SCANCODE_F11) {
                 if (e.type == SDL_KEYDOWN) set_fullscreen(!g_fullscreen);
                 break;
             }
@@ -1054,8 +1059,8 @@ void hle_screen_pump(void) {
                 }
                 break;
             }
-            int vk = vk_of(e.key.keysym.scancode);
-            if (vk) hle_input_key(e.type == SDL_KEYDOWN, (uint32_t)vk, scan_of(e.key.keysym.scancode));
+            int vk = vk_of(sc);
+            if (vk) hle_input_key(e.type == SDL_KEYDOWN, (uint32_t)vk, scan_of(sc));
             break;
         }
         case SDL_MOUSEMOTION: {
@@ -1091,17 +1096,17 @@ void hle_screen_pump(void) {
             break;
         }
         case SDL_MOUSEWHEEL: {                           /* a notch is 120, as Windows counts it */
-            int y = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+            int y = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -hle_sdl_wheel(&e) : hle_sdl_wheel(&e);
             if (y) hle_input_wheel(y * 120);
             break;
         }
-        case SDL_WINDOWEVENT:
-            if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) g_menu_depth = 0;   /* placed for the old size */
-            if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || e.window.event == SDL_WINDOWEVENT_MOVED)
-                g_reconfine_at = (SDL_GetTicks() + 300) | 1;
-            if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || e.window.event == SDL_WINDOWEVENT_EXPOSED) g_shown_seq = ~0u;
+        default: {
+            int we = hle_sdl_window_event(&e);
+            if (we & HLE_WIN_SIZE) g_menu_depth = 0;         /* placed for the old size */
+            if (we & (HLE_WIN_SIZE | HLE_WIN_MOVED)) g_reconfine_at = (uint32_t)(SDL_GetTicks() + 300) | 1;
+            if (we & (HLE_WIN_SIZE | HLE_WIN_EXPOSED)) g_shown_seq = ~0u;
             break;
-        default: break;
+        }
         }
     }
     if (hle_screen_poll_hook) hle_screen_poll_hook();
@@ -1206,11 +1211,9 @@ int hle_screen_open(const char *title, int fullscreen, int headless) {
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
     SDL_ShowCursor(SDL_DISABLE);                         /* the game draws its own */
     hle_cursor_hook = warp;
-    SDL_RendererInfo ri;
-    SDL_GetRendererInfo(g_ren, &ri);
     g_video_thread = pthread_self();
     hle_dd_primary_hook = primary_changed;
-    fprintf(stderr, "[screen] %s, renderer %s, scaling %s (F12), fullscreen F11%s\n", SDL_GetCurrentVideoDriver(), ri.name,
+    fprintf(stderr, "[screen] %s, renderer %s, scaling %s (F12), fullscreen F11%s\n", SDL_GetCurrentVideoDriver(), hle_sdl_renderer_name(g_ren),
             k_modes[g_mode], g_confine ? ", mouse held in the picture (" RELEASE_KEYS " lets go)" : "");
     return 0;
 }

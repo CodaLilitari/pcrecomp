@@ -6,15 +6,17 @@
 # guest's 4 GB as one block in the host (based; guest_mem.c), and
 # HLE_MEM_BASE=0x100000000000ull puts that block at a fixed address (the lift's
 # RECOMP_MEM_BASE). Needs SDL2 and
-# SDL2_ttf for the target (README; on a Mac, Homebrew's sdl2 and sdl2_ttf).
+# SDL2_ttf for the target (README; on a Mac, Homebrew's sdl2 and sdl2_ttf), or
+# with HLE_SDL3=1, SDL3 and SDL3_ttf.
 set -u
+if [ "${HLE_SDL3:-0}" = 1 ]; then SDL=sdl3 TTF=sdl3-ttf LSDL=SDL3 SDLV=-DHLE_SDL3; else SDL=sdl2 TTF=SDL2_ttf LSDL=SDL2 SDLV=; fi
 cd "$(dirname "$0")"
 CORE=$(ls *.c | grep -v _selftest.c)
 TMP=${TMPDIR:-/tmp}
 if [ "$(uname -s)" = Darwin ] || [ "${HLE_BASED:-0}" = 1 ]; then
   CC=${CC:-cc}
   ARCH=${HLE_MEM_BASE:+-DRECOMP_MEM_BASE=$HLE_MEM_BASE}
-  LIBS=$(pkg-config --cflags --libs sdl2 SDL2_ttf)
+  LIBS=$(pkg-config --cflags --libs $SDL $TTF)
   TMP=$TMP/hle-based
   mkdir -p "$TMP"
 else
@@ -28,7 +30,7 @@ else
   # replaces that search.
   if [ -z "${HLE_PKG_CONFIG_LIBDIR:-}" ]; then
     HLE_PKG_CONFIG_LIBDIR=
-    for l in libSDL2.so libSDL2_ttf.so; do
+    for l in lib$LSDL.so lib${LSDL}_ttf.so; do
       f=$($CC $ARCH -print-file-name=$l 2>/dev/null)
       case $f in /*) ;; *) continue ;; esac
       d=${f%/*}/pkgconfig
@@ -38,24 +40,24 @@ else
     done
     HLE_PKG_CONFIG_LIBDIR=${HLE_PKG_CONFIG_LIBDIR}/usr/share/pkgconfig
   fi
-  # SDL_ttf.h includes only SDL.h, so the flags of SDL2_ttf's private
+  # SDL_ttf.h includes only SDL.h, so the flags of SDL_ttf's private
   # requirements (freetype2, harfbuzz and theirs) are not needed: pkgconf stops
   # at depth 1 and does not ask for their 32-bit development files. The
   # older pkg-config, without the option, does the whole walk.
   export PKG_CONFIG_LIBDIR=$HLE_PKG_CONFIG_LIBDIR
   # Ubuntu 24.04's pkgconf 1.8.1 answers depth 1 with nothing and no error
-  # (it counts the query itself as a level): an answer without -lSDL2 is no
+  # (it counts the query itself as a level): an answer without -lSDL is no
   # answer, and the whole walk is asked for.
-  LIBS=$(pkg-config --maximum-traverse-depth=1 --cflags --libs sdl2 SDL2_ttf 2>/dev/null)
+  LIBS=$(pkg-config --maximum-traverse-depth=1 --cflags --libs $SDL $TTF 2>/dev/null)
   case $LIBS in
-    *-lSDL2*) ;;
-    *) if ! LIBS=$(pkg-config --cflags --libs sdl2 SDL2_ttf); then
-         echo "No 32-bit SDL2 and SDL2_ttf in $HLE_PKG_CONFIG_LIBDIR: install their 32-bit development packages, with those they require, or set HLE_PKG_CONFIG_LIBDIR" >&2
+    *-l$LSDL*) ;;
+    *) if ! LIBS=$(pkg-config --cflags --libs $SDL $TTF); then
+         echo "No 32-bit $LSDL and ${LSDL}_ttf in $HLE_PKG_CONFIG_LIBDIR: install their 32-bit development packages, with those they require, or set HLE_PKG_CONFIG_LIBDIR" >&2
          exit 1
        fi ;;
   esac
 fi
-CFLAGS="$ARCH -O1 -Wall -Wno-unused-function -Wno-unused-but-set-variable -D_FILE_OFFSET_BITS=64 -I../recomp32 -I../cdda -I."
+CFLAGS="$ARCH $SDLV -O1 -Wall -Wno-unused-function -Wno-unused-but-set-variable -D_FILE_OFFSET_BITS=64 -I../recomp32 -I../cdda -I."
 # The layer is compiled once, in parallel, and each test is linked against it.
 # Each run has its own object folder, so two runs at once cannot mix them.
 OBJ=$(mktemp -d "$TMP/hle-obj.XXXXXX") || exit 1

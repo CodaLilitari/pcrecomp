@@ -20,7 +20,7 @@
 #include <string.h>
 #include <math.h>
 #include <pthread.h>
-#include <SDL2/SDL.h>
+#include "hle_sdl.h"
 #include "win32hle.h"
 
 #define DS_OK               0u
@@ -57,7 +57,6 @@ static struct { float pos[3], front[3], top[3], rolloff, distf; } g_lis = { { 0,
 static pthread_mutex_t g_mix = PTHREAD_MUTEX_INITIALIZER;
 #define MAX_BUFS 256
 static dsbuf *g_buf[MAX_BUFS];
-static SDL_AudioDeviceID g_dev;
 static int g_audio_ok = -1;
 static float g_master = 1.0f;
 static uint64_t g_mix_at;       /* when the last mix ran (SDL's counter) */
@@ -289,27 +288,54 @@ static int audio_open(void) {
     return g_audio_ok = 1;
 }
 #else
+#define MIX_FRAMES 1024                                 /* mixed at a time: 23 ms */
+#ifdef HLE_SDL3
+static SDL_AudioStream *g_dev;
+/* SDL3 asks for so many bytes more; they are made a whole mix at a time. */
+static void SDLCALL feed(void *ud, SDL_AudioStream *out, int more, int total) {
+    uint8_t block[4 * MIX_FRAMES];
+    (void)total;
+    for (; more > 0; more -= (int)sizeof block) {
+        mix(ud, block, (int)sizeof block);
+        SDL_PutAudioStreamData(out, block, (int)sizeof block);
+    }
+}
+static int device_open(void) {
+    const SDL_AudioSpec want = { SDL_AUDIO_S16, 2, OUT_RATE };
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "1024");
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) g_dev = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &want, feed, NULL);
+    return g_dev != NULL;
+}
+static void device_silent(void) { SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE); }
+static void device_start(void) { SDL_ResumeAudioStreamDevice(g_dev); }
+#else
+static SDL_AudioDeviceID g_dev;
+static int device_open(void) {
+    SDL_AudioSpec want, have;
+    SDL_zero(want);
+    want.freq = OUT_RATE, want.format = AUDIO_S16SYS, want.channels = 2, want.samples = MIX_FRAMES, want.callback = mix;
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) g_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    return g_dev != 0;
+}
+static void device_silent(void) { SDL_setenv("SDL_AUDIODRIVER", "dummy", 1); }
+static void device_start(void) { SDL_PauseAudioDevice(g_dev, 0); }
+#endif
 static int audio_open(void) {
     if (g_audio_ok >= 0) return g_audio_ok;
     g_audio_ok = 0;
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");      /* SIGINT and SIGTERM end the process, not WM_CLOSE */
-    SDL_AudioSpec want, have;
-    SDL_zero(want);
-    want.freq = OUT_RATE, want.format = AUDIO_S16SYS, want.channels = 2, want.samples = 1024, want.callback = mix;
-    if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) g_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-    if (!g_dev) {
+    if (!device_open()) {
         /* No sound card (a server, a container): a silent device whose
          * cursors still move, rather than DirectSound failing. A game whose
          * sound DLL takes the failure for granted (Civilization III's
          * sound.dll) would fault on it. */
         fprintf(stderr, "[dsound] no audio device (%s): silent\n", SDL_GetError());
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
-        SDL_setenv("SDL_AUDIODRIVER", "dummy", 1);
-        if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) g_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-        if (!g_dev) { fprintf(stderr, "[dsound] no audio: %s\n", SDL_GetError()); return 0; }
+        device_silent();
+        if (!device_open()) { fprintf(stderr, "[dsound] no audio: %s\n", SDL_GetError()); return 0; }
     }
-    SDL_PauseAudioDevice(g_dev, 0);
-    fprintf(stderr, "[dsound] %s, %d Hz\n", SDL_GetCurrentAudioDriver(), have.freq);
+    device_start();
+    fprintf(stderr, "[dsound] %s, %d Hz\n", SDL_GetCurrentAudioDriver(), OUT_RATE);
     return g_audio_ok = 1;
 }
 #endif

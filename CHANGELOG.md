@@ -6,6 +6,10 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- win32hle: SDL3, beside SDL2. `hle_sdl.h` and `hle_ttf.h` take the place of SDL's headers: the window,
+  input, sound and text code stays as it was, in SDL2's names, and built with `HLE_SDL3` it runs on SDL3
+  and SDL3_ttf. `HLE_SDL3=1 build_selftests.sh` builds the selftests that way; all 27 pass on both, in
+  32 and 64 bits. Hellbender's replays give the same pictures on both, its dialogs' text included.
 - win32hle kernel32: `.ini` files read and written as Windows does them. `WritePrivateProfileStringA`
   changes a key in place (or adds it at its section's end, or the section at the file's end), deletes
   a key for a NULL value and a section for a NULL key, keeps the file's line endings (CRLF for a new

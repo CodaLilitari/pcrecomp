@@ -84,7 +84,8 @@ is written for all of these:
 | `ole32.c` | COM: class factories a host serves and ones the guest registers itself, GUID strings, BSTRs |
 | `storage.c` | structured storage on compound files in Windows' format (`StgCreateDocfile`, `IStorage`, `IStream`, `OleSaveToStream`) |
 | `advapi32.c` | an in-memory registry (seeded by the host, optionally saved to a file); COMCTL32, VERSION, SHELL32 |
-| `present.c` | the plain SDL2 layer for a GDI game: the gdi32 framebuffer in a window |
+| `present.c` | the plain SDL layer for a GDI game: the gdi32 framebuffer in a window |
+| `hle_sdl.h`, `hle_ttf.h` | SDL2 or, with `HLE_SDL3`, SDL3, and their SDL_ttf: the code above is written once, in SDL2's names, and what SDL3 changed is answered here |
 | `*_selftest.c` | synthetic lifted guests driving the spine, the loader, the host, the pump and present, headless, and the GDI and mmio shims called as a guest calls them; `build_selftests.sh` builds and runs them |
 
 Mapped-drive `..` normalization is lexical and does not provide symlink
@@ -127,6 +128,7 @@ builds every `*_selftest.c` with the whole layer and runs it (SDL's dummy
 drivers: no display or sound card needed): on Linux under gcc `-m32` (flat),
 on a Mac 64-bit (based), and `HLE_BASED=1` builds a 64-bit Linux host the
 same way; `HLE_MEM_BASE=0x100000000000ull` with either puts the guest's memory
-at that fixed address. Prereqs on Debian/Ubuntu: `dpkg --add-architecture i386; apt
+at that fixed address. `HLE_SDL3=1` with any of these builds them on SDL3 and
+SDL3_ttf. Prereqs on Debian/Ubuntu: `dpkg --add-architecture i386; apt
 install gcc-multilib libsdl2-dev:i386 libsdl2-ttf-dev:i386` (`libsdl2-dev
 libsdl2-ttf-dev` for `HLE_BASED=1`); on a Mac, `brew install sdl2 sdl2_ttf`.

@@ -1,5 +1,5 @@
 /*
- * present.c - the optional SDL2 present/input layer for win32hle. It shows the
+ * present.c - the optional SDL present/input layer for win32hle. It shows the
  * gdi32 framebuffer in a window and turns SDL input into WM_* messages posted
  * to the user32 queue. This is the ONE piece of win32hle that needs a display;
  * everything else is headless, which is why it lives on its own and user32 does
@@ -13,7 +13,7 @@
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
-#include <SDL2/SDL.h>
+#include "hle_sdl.h"
 #include "win32hle.h"
 
 /* A subset of the Win32 message ids SDL events map to. */
@@ -66,10 +66,10 @@ void hle_present_pump(void) {
             hle_post_message(0, WM_QUIT, 0, 0);
             break;
         case SDL_KEYDOWN:
-            hle_post_message(hwnd, WM_KEYDOWN, (uint32_t)e.key.keysym.sym, 0);
+            hle_post_message(hwnd, WM_KEYDOWN, (uint32_t)hle_sdl_keysym(&e), 0);
             break;
         case SDL_KEYUP:
-            hle_post_message(hwnd, WM_KEYUP, (uint32_t)e.key.keysym.sym, 0);
+            hle_post_message(hwnd, WM_KEYUP, (uint32_t)hle_sdl_keysym(&e), 0);
             break;
         case SDL_MOUSEMOTION:
             hle_post_message(hwnd, WM_MOUSEMOVE, 0, mouse_lparam(e.motion.x, e.motion.y));

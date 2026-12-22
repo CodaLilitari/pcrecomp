@@ -19,8 +19,7 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
-#include <SDL2/SDL.h>
-#include <SDL2/SDL_ttf.h>
+#include "hle_ttf.h"
 #include "win32hle.h"
 #include "ui_internal.h"
 
@@ -880,7 +879,7 @@ static void ink_from(uint8_t *ink, int iw, int ih, int x0, SDL_Surface *s) {
         for (int i = 0; i < s->w; i++) {
             int x = x0 + i, a;
             if (x < 0 || x >= iw) continue;
-            if (s->format->BytesPerPixel == 1) a = ((const uint8_t *)s->pixels)[j * s->pitch + i] ? 255 : 0;
+            if (hle_sdl_pixel_bytes(s) == 1) a = ((const uint8_t *)s->pixels)[j * s->pitch + i] ? 255 : 0;
             else a = (int)(((const uint32_t *)((const uint8_t *)s->pixels + j * s->pitch))[i] >> 24);
             if (a > ink[j * iw + x]) ink[j * iw + x] = (uint8_t)a;
         }

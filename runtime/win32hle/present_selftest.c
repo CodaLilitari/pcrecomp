@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <SDL2/SDL.h>
+#include "hle_sdl.h"
 #include "win32hle.h"
 
 /* host_lite's recomp_lookup wants the dispatch table the lifted program would
@@ -38,7 +38,7 @@ int main(void) {
 
     /* push input and pump: a key, a mouse move, then quit */
     SDL_Event e;
-    SDL_zero(e); e.type = SDL_KEYDOWN; e.key.keysym.sym = SDLK_a;              SDL_PushEvent(&e);
+    SDL_zero(e); e.type = SDL_KEYDOWN; hle_sdl_keysym(&e) = SDLK_a;             SDL_PushEvent(&e);
     SDL_zero(e); e.type = SDL_MOUSEMOTION; e.motion.x = 3; e.motion.y = 5;     SDL_PushEvent(&e);
     SDL_zero(e); e.type = SDL_QUIT;                                           SDL_PushEvent(&e);
     hle_present_pump();
