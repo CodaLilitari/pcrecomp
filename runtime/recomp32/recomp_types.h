@@ -83,6 +83,10 @@ extern RECOMP_HOSTDATA uint16_t g_fpu_cw;
 #define RECOMP_WEAK __declspec(selectany) __declspec(dllexport)
 #elif defined(_MSC_VER)
 #define RECOMP_WEAK __declspec(selectany)
+#elif defined(_WIN32)
+/* GCC for Windows gives every object file its own copy of a weak variable,
+ * without a word: what one lifted file set, the next did not see. */
+#define RECOMP_WEAK __attribute__((selectany))
 #else
 #define RECOMP_WEAK __attribute__((weak))
 #endif
@@ -1092,6 +1096,8 @@ static inline uint32_t sse_cmp_pred(double a, double b, int p) {
  * project runtime has to grow a definition for it. */
 #if defined(_MSC_VER)
 #define RECOMP_SHARED_DATA __declspec(selectany)
+#elif defined(_WIN32)                        /* as RECOMP_WEAK: weak is a copy a file there */
+#define RECOMP_SHARED_DATA __attribute__((selectany))
 #else
 #define RECOMP_SHARED_DATA __attribute__((weak))
 #endif

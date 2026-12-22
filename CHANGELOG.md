@@ -1111,6 +1111,9 @@ From #6. Found running SimCity 2000
 From #9. Found bringing Nocturne (Terminal Reality, Watcom C/C++32) in game.
 
 ### Fixed
+- recomp32 on Windows with GCC or clang: `RECOMP_WEAK` and `RECOMP_SHARED_DATA` are `selectany`, as with
+  MSVC. A weak variable there is a copy in every object file, with no word from the linker, so what one
+  file of the lift set the others did not see (16 variables, 103 copies each, in Hellbender's).
 - win32hle, flat hosts (32-bit): pages the guest asks for "anywhere", its thread stacks among them, come
   from under 2 GB, as on Windows and as the based layout has it. The kernel's own choice is just under
   4 GB, and a guest can tell: Hellbender's steering (`0x4944C0`) adds a local it never set, a stack
