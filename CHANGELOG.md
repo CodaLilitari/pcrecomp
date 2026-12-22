@@ -91,6 +91,12 @@ versions follow [SemVer](https://semver.org/).
   parameters keep their `int (__cdecl *)(...)` form.
 
 ### Fixed
+- win32hle: file names outside ASCII. The guest writes them in Windows-1252 and the host has them
+  in UTF-8 (on Windows, when the program's manifest makes that its code page), so `hle_host_path`,
+  `hle_guest_path` and the `FindFirstFileA` family convert each name on its way. A host name with
+  a character that Windows-1252 lacks goes to the guest unchanged and still opens. Files that
+  earlier builds named with the raw bytes are still found. Checks in `hle_path_selftest.c` and
+  `kernel32_ext_selftest.c`.
 - tools/disasm/disasm32.py (`find_data_code_pointers`): aligned 3-slot vtable runs in non-resource
   data sections (`.rdata`/`.data`) whose entries all decode as valid functions outside decoded
   instruction interiors are now recorded in `table_targets` (matching code-section vtables), so
