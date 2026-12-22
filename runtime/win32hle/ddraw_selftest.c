@@ -77,6 +77,11 @@ int main(void) {
     ok("a Lock moves the locked surface's", uniqueness(s2) != u2);
     ok("...and not another's", uniqueness(s1) == u1);
 
+    /* Star Wars: Galactic Battlegrounds draws its mouse pointer only if this
+     * is the answer for a surface without a clipper */
+    uint32_t gc[2] = { s1, A(out) };
+    ok("GetClipper without one is DDERR_NOCLIPPERATTACHED", call("IDirectDrawSurface::GetClipper", 2, gc) == 0x88760238u);
+
     /* an attached z-buffer: DeleteAttachedSurface gives its reference back */
     uint32_t target = surface(4, 4, 0), z = surface(4, 4, 1);
     uint32_t at[2] = { target, z };

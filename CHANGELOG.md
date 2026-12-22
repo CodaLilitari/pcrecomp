@@ -91,6 +91,15 @@ versions follow [SemVer](https://semver.org/).
   parameters keep their `int (__cdecl *)(...)` form.
 
 ### Fixed
+- win32hle `ddraw.c`: three error codes had wrong numbers. `DDERR_NOCLIPPERATTACHED` is 0x88760238,
+  `DDERR_NOTLOCKED` 0x88760248 and `DDERR_SURFACEBUSY` 0x887601AE. Star Wars: Galactic Battlegrounds
+  asks its surface for a clipper and draws its mouse pointer only when told that there is none, so
+  matches had no pointer. Check in `ddraw_selftest.c`.
+- win32hle `user32.c`: when a child window that holds the focus is hidden or destroyed, its parent
+  gets the focus, with `WM_KILLFOCUS` and `WM_SETFOCUS` as Windows sends them. `DestroyWindow` tells
+  the parent of a child window first (`WM_PARENTNOTIFY`). The same game pauses while its chat box has
+  the focus and waits for that `WM_SETFOCUS`, so it never went on after a chat line. Checks in
+  `menu_input_selftest.c`.
 - win32hle: file names outside ASCII. The guest writes them in Windows-1252 and the host has them
   in UTF-8 (on Windows, when the program's manifest makes that its code page), so `hle_host_path`,
   `hle_guest_path` and the `FindFirstFileA` family convert each name on its way. A host name with

@@ -1737,7 +1737,6 @@ static void u_CreateWindowExA(void) {
     RET(hle_create_window(A32(0), STR_OR_ATOM(1), ASTR(2), A32(3), (int)A32(4), (int)A32(5), (int)A32(6), (int)A32(7),
                           A32(8), A32(9), A32(10), A32(11)), 12);
 }
-static void u_DestroyWindow(void) { int ok = W(A32(0)) != NULL; destroy(A32(0)); RET((uint32_t)ok, 1); }
 static void u_IsWindow(void) { RET(W(A32(0)) != NULL, 1); }
 static void u_IsWindowVisible(void) { win_t *x = W(A32(0)); RET(x && visible(x), 1); }
 static void u_IsWindowEnabled(void) { win_t *x = W(A32(0)); RET(x && !(x->style & WS_DISABLED), 1); }
@@ -1753,17 +1752,20 @@ static void u_EnableWindow(void) {
     if (!A32(1) && g_focus == A32(0)) g_focus = 0;
     RET((uint32_t)was_disabled, 2);
 }
-static void u_ShowWindow(void) {
-    win_t *x = W(A32(0));
-    if (!x) RET(0, 2);
-    int was = (x->style & WS_VISIBLE) != 0, show = A32(1) != 0;   /* SW_HIDE is 0 */
+static uint32_t show_window(uint32_t h, uint32_t cmd) {
+    win_t *x = W(h);
+    if (!x) return 0;
+    int was = (x->style & WS_VISIBLE) != 0, show = cmd != 0;   /* SW_HIDE is 0 */
     if (was && !show) uncover(x);
     if (show) x->style |= WS_VISIBLE; else x->style &= ~WS_VISIBLE;
     if (show != was) {
-        hle_send(x->hwnd, WM_SHOWWINDOW, (uint32_t)show, 0);
-        if ((x = W(A32(0))) && show) invalidate(x, 1);
+        hle_send(h, WM_SHOWWINDOW, (uint32_t)show, 0);
+        if ((x = W(h)) && show) invalidate(x, 1);
+        /* The focus of a hidden child window goes to its parent, and both are
+         * told: a game that stops at its own WM_KILLFOCUS waits for this. */
+        if (x && !show && x->parent && (g_focus == h || is_descendant(g_focus, h))) set_focus(x->parent);
     }
-    if (x && show && !x->parent && A32(1) != 4 && A32(1) != 8) {   /* not SHOWNOACTIVATE / SHOWNA */
+    if (x && show && !x->parent && cmd != 4 && cmd != 8) {   /* not SHOWNOACTIVATE / SHOWNA */
         uint32_t old = g_active;
         g_active = x->hwnd;
         if (old != x->hwnd) {
@@ -1773,7 +1775,19 @@ static void u_ShowWindow(void) {
             if (!g_focus || !is_descendant(g_focus, x->hwnd)) set_focus(x->hwnd);
         }
     }
-    RET((uint32_t)was, 2);
+    return (uint32_t)was;
+}
+static void u_ShowWindow(void) { RET(show_window(A32(0), A32(1)), 2); }
+static void u_DestroyWindow(void) {
+    uint32_t h = A32(0);
+    win_t *x = W(h);
+    if (!x) RET(0, 1);
+    if (x->parent) {                                     /* a child tells its parent, and is hidden first */
+        if (!(x->exstyle & 0x4u)) hle_send(x->parent, 0x0210u, WM_DESTROY | (x->id << 16), h);   /* WM_PARENTNOTIFY */
+        show_window(h, 0);
+    }
+    destroy(h);
+    RET(1, 1);
 }
 static void u_UpdateWindow(void) {
     win_t *x = W(A32(0));

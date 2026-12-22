@@ -48,6 +48,8 @@ static void ok(const char *what, int cond) {
 static uint32_t g_args[12], g_nargs, g_fn, g_ret;
 static uint32_t g_black_brush;
 static int g_ctlcolor_seen;
+static uint32_t g_parent_told[16];               /* the parent's focus messages, notifications and WM_PARENTNOTIFY */
+static int g_nparent_told;
 static uint32_t g_dbl_msgs[32];
 static int g_ndbl_msgs;
 static uint32_t g_nodbl_msgs[32];
@@ -63,6 +65,8 @@ static void guest_call(void) {
 static void parent_proc(void) {
     GUEST_PROLOGUE(PARENT_PROC_VA);
     uint32_t h = MEM32(esp + 4), msg = MEM32(esp + 8), wp = MEM32(esp + 12), l = MEM32(esp + 16);
+    if ((msg == 7u || msg == 8u || msg == 0x0111u || msg == 0x0210u) && g_nparent_told < 16)
+        g_parent_told[g_nparent_told++] = msg == 0x0111u ? wp >> 16 : msg == 0x0210u ? wp & 0xFFFFu : msg;
     if (msg == WM_CTLCOLOREDIT) {
         g_ctlcolor_seen++;
         uint32_t stc = hle_resolve("SetTextColor");
@@ -237,14 +241,25 @@ int main(void) {
     uint32_t sel = call("SendMessageA", 4, (uint32_t[]){ edit, EM_GETSEL, 0, 0 });
     ok("Double-click on Edit selects all text (0..2)", (sel & 0xFFFFu) == 0u && (sel >> 16) == 2u);
 
-    /* Hiding Edit stops overlay on subsequent primary Blt */
+    /* Hiding the focused Edit gives the focus to its parent, and tells both */
+    g_nparent_told = 0;
     call("ShowWindow", 2, (uint32_t[]){ edit, 0 });
+    ok("Hiding the focused Edit: EN_KILLFOCUS, then WM_SETFOCUS for the parent",
+       g_nparent_told == 2 && g_parent_told[0] == 0x0200u && g_parent_told[1] == 7u);
+    /* and stops overlay on subsequent primary Blt */
     ok("Blt after Hide", com(prim, 5, 5, (uint32_t[]){ 0, off, 0, 0, 0 }) == 0);
     int blue_after_hide = 0;
     for (int y = 10; y < 34; y++)
         for (int x = 10; x < 110; x++)
             if (px[y * pitch + x] == 2) blue_after_hide++;
     ok("Hidden Edit is overwritten by primary Blt", blue_after_hide == 100 * 24);
+    call("ShowWindow", 2, (uint32_t[]){ edit, 1 });
+    call("SetFocus", 1, (uint32_t[]){ edit });
+    g_nparent_told = 0;
+    call("DestroyWindow", 1, (uint32_t[]){ edit });
+    ok("Destroying it: WM_PARENTNOTIFY first, then the same",
+       g_nparent_told == 3 && g_parent_told[0] == 2u && g_parent_told[1] == 0x0200u && g_parent_told[2] == 7u &&
+       call("GetFocus", 0, NULL) == parent);
     call("DestroyWindow", 1, (uint32_t[]){ parent });
 
     /* ---- 2. Double-click synthesis (CS_DBLCLKS vs without) ---- */
