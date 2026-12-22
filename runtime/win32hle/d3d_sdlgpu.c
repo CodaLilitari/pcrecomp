@@ -468,6 +468,18 @@ static void layer_up(const uint32_t *px, const int *painted) {
     uint8_t *up = stage(g_layer, r.x, r.y, r.w, r.h, 4, false);
     for (int y = 0; y < r.h; y++) memcpy(up + (size_t)y * (size_t)r.w * 4, px + (size_t)(r.y + y) * (size_t)g_w + r.x, (size_t)r.w * 4);
 }
+/* Off to the card, where no more than three frames are at a time. A window holds
+ * the game back, but nothing does without one, in a replay or an agent's game:
+ * with a card slower than the game, frames would pile up until no memory for
+ * them was left. */
+static bool submit(SDL_GPUCommandBuffer *cb) {
+    static SDL_GPUFence *sent[3];
+    static unsigned n;
+    SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence(cb), **oldest = &sent[n++ % 3];
+    if (*oldest) SDL_WaitForGPUFences(g_dev, true, oldest, 1), SDL_ReleaseGPUFence(g_dev, *oldest);
+    *oldest = f;
+    return f != NULL;
+}
 static void e_finish(const uint32_t *layer, const int *painted) {
     if (!g_w) return;
     size_t drawn = g_ncmd;                               /* the layer's own command comes after */
@@ -525,7 +537,7 @@ static void e_finish(const uint32_t *layer, const int *painted) {
         }
         g_show = g_out;
     }
-    if (!SDL_SubmitGPUCommandBuffer(cb) && !said++) fprintf(stderr, "[gpu] a frame was refused: %s\n", SDL_GetError());
+    if (!submit(cb) && !said++) fprintf(stderr, "[gpu] a frame was refused: %s\n", SDL_GetError());
     reset_frame();
 }
 static void *e_texture(void) { return g_w ? g_show : NULL; }

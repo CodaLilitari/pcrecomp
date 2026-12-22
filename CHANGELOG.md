@@ -1147,6 +1147,9 @@ From #6. Found running SimCity 2000
 From #9. Found bringing Nocturne (Terminal Reality, Watcom C/C++32) in game.
 
 ### Fixed
+- win32hle d3d: with no window to hold a game back, a graphics card slower than the game got its frames
+  faster than it could draw them, until the memory for them ran out and the program crashed. No more
+  than three are under way at a time.
 - recomp32: `RECOMP_ITAIL` in a body with an exception frame, under clang. There it is a `musttail`
   jump, and the body's `RECOMP_EH_LEAVE` after it was never reached: the frame stayed in the runtime's
   list after its stack was given back, until a later pop read what had been written there since. It is
