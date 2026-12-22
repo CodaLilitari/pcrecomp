@@ -103,9 +103,27 @@ void hle_vm_zero(uint32_t va, uint32_t size) { memset((void *)(uintptr_t)va, 0, 
 #else
 void hle_mem_init(void) {}
 
+/* "Anywhere" is under 2 GB while there is room, as on Windows and as in the
+ * based layout below: the kernel's own choice is just under the 32-bit
+ * space's top, and a guest can tell. Hellbender adds a float it never set to
+ * its ship's position; what lies there is a stack address, which reads as
+ * next to nothing from a Windows stack and as -1.8e33 from 0xF6B3AB64. */
+static void *reserve_low(uint32_t size) {
+    static uint32_t next = 0x10000000u;
+    uint32_t n = (size + 0xFFFFu) & ~0xFFFFu;
+    for (uint32_t at = __atomic_load_n(&next, __ATOMIC_RELAXED); n && at < 0x7F000000u && 0x7F000000u - at >= n; at += 0x1000000u) {
+        void *want = (void *)(uintptr_t)at, *p = mmap(want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p == want) { __atomic_store_n(&next, at + n, __ATOMIC_RELAXED); return p; }
+        if (p != MAP_FAILED) munmap(p, size);                /* a kernel without NOREPLACE put it elsewhere */
+    }
+    return MAP_FAILED;
+}
+
 uint32_t hle_vm_reserve(uint32_t va, uint32_t size) {
-    void *p = mmap(va ? (void *)(uintptr_t)(va & ~0xFFFFu) : NULL, size, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | (va ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+    void *p = va ? MAP_FAILED : reserve_low(size);
+    if (p == MAP_FAILED)
+        p = mmap(va ? (void *)(uintptr_t)(va & ~0xFFFFu) : NULL, size, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | (va ? MAP_FIXED_NOREPLACE : 0), -1, 0);
     if (p == MAP_FAILED) { if (hle_on_alloc_fail && !va) hle_on_alloc_fail("pages", size); return 0; }
     if (va && (uint32_t)(uintptr_t)p != (va & ~0xFFFFu)) { munmap(p, size); return 0; }
     return (uint32_t)(uintptr_t)p;

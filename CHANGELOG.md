@@ -1107,6 +1107,12 @@ From #6. Found running SimCity 2000
 From #9. Found bringing Nocturne (Terminal Reality, Watcom C/C++32) in game.
 
 ### Fixed
+- win32hle, flat hosts (32-bit): pages the guest asks for "anywhere", its thread stacks among them, come
+  from under 2 GB, as on Windows and as the based layout has it. The kernel's own choice is just under
+  4 GB, and a guest can tell: Hellbender's steering (`0x4944C0`) adds a local it never set, a stack
+  address left there, times a speed, to a ship's position. Read as a float that is next to nothing on
+  Windows and about -1.8e33 from `0xF6B3AB64`: the sum did not fit an integer, came back 0, and ships
+  took the ground's height from the wrong place on the map.
 
 - win32hle user32: the MDI client hands the child it makes for `WM_MDICREATE` the `MDICREATESTRUCT`
   itself as `lpCreateParams`, as Windows does, not that structure's `lParam`. MFC's
