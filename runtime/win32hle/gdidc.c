@@ -37,6 +37,7 @@ typedef struct {
     uint32_t bmp;                                        /* the bitmap selected into it */
     int clip, cl, ct, cr, cb;                            /* SelectClipRgn's rectangle, in surface pixels */
     int wclip, wcl, wct, wcr, wcb;                       /* window-scoped clip rectangle, in surface pixels */
+    int beneath;                                         /* of a window that drawn dialogs and menus lie over */
 } dc_t;
 #define MAX_DC 4096                      /* Civilization III's jgl keeps one per surface */
 static dc_t g_dc[MAX_DC], g_saved[MAX_DC];
@@ -48,10 +49,24 @@ static font_t g_font[MAX_FONTS];
 #define FONT_BASE 0x0DF10000u
 #define SYSTEM_FONT (FONT_BASE + MAX_FONTS)              /* the stock font: 13 px MS Sans Serif */
 
+/* The window surface (below), and the picture behind the drawn dialogs and
+ * menus while there are any (ui_paint.c's): a window beneath them draws into
+ * that one, as Windows clips it to what shows of it. */
+static uint8_t *g_win_px, *g_behind_px;
+static volatile unsigned g_win_seq, g_behind_seq;
 static dc_t *DC(uint32_t h) {
     uint32_t i = h - DC_BASE;
-    return h >= DC_BASE && i < MAX_DC && g_dc[i].used ? &g_dc[i] : NULL;
+    dc_t *d = h >= DC_BASE && i < MAX_DC && g_dc[i].used ? &g_dc[i] : NULL;
+    if (d && d->beneath) d->px = g_behind_px ? g_behind_px : g_win_px;
+    return d;
 }
+static void drew(const dc_t *d) {
+    if (d->win) g_win_seq++;
+    if (d->beneath && g_behind_px) g_behind_seq++;
+}
+void hle_gdi_behind(uint8_t *px) { g_behind_px = px; }
+unsigned hle_gdi_behind_seq(void) { return g_behind_seq; }
+void hle_gdi_dc_beneath(uint32_t hdc) { dc_t *d = DC(hdc); if (d && d->win) d->beneath = 1; }
 static uint32_t new_dc(void) {
     for (int i = 0; i < MAX_DC; i++)
         if (!g_dc[i].used) {
@@ -73,10 +88,9 @@ void hle_gdi_release_dc(uint32_t h) { dc_t *x = DC(h); if (x) x->used = 0; }
  * draw into, set by the host at the display mode's size. There is one, for
  * every window: a game that draws its whole screen into one top-level window
  * is what it serves. Off (no surface), a window DC is state only. */
-static uint8_t *g_win_px;
 static int g_win_w, g_win_h, g_win_pitch, g_win_bpp;
-static volatile unsigned g_win_seq;
 void hle_gdi_window_surface(uint8_t *px, int w, int h, int pitch, int bpp) {
+    g_behind_px = NULL;                                  /* of the old size, perhaps: ui_paint.c sets a new one */
     g_win_px = px, g_win_w = w, g_win_h = h, g_win_pitch = pitch, g_win_bpp = bpp;
     g_win_seq++;
     /* A window DC the game keeps (Civilization III's jgl holds its own)
@@ -983,7 +997,7 @@ static void draw_text_at(dc_t *d, int lx, int ly, const char *s, int n, int unde
         for (int px = x + ux0; px < x + ux1; px++) put(d, px, uy, fg);
     }
     free(ink);
-    if (d->win) g_win_seq++;
+    drew(d);
 }
 
 static void g_TextOutA(void) {                           /* (hdc, x, y, text, n) */
@@ -1179,7 +1193,7 @@ static void rectfill(dc_t *d, int l, int t, int r, int b, uint32_t cr) {
     if (b > d->h) b = d->h;
     uint32_t v = pack(d, cr);
     for (int y = t; y < b; y++) for (int x = l; x < r; x++) put(d, x, y, v);
-    if (d->win) g_win_seq++;
+    drew(d);
 }
 static void g_FillRect(void) {                           /* (hdc, &RECT, hbrush) */
     dc_t *d = DC(A32(0)); uint32_t rc = A32(1);
@@ -1210,7 +1224,7 @@ static void g_InvertRect(void) {                         /* (hdc, &RECT) */
         for (int y = t; y < b; y++)
             for (int x = l; x < r; x++)
                 put(d, x, y, get(d, x, y) ^ (d->bpp == 16 ? 0xFFFFu : 0x00FFFFFFu));
-        if (d->win) g_win_seq++;
+        drew(d);
     }
     RET(1, 2);
 }
@@ -1252,7 +1266,7 @@ static void g_Ellipse(void) {                            /* (hdc, l, t, r, b) */
             }
         }
     }
-    if (d->win) g_win_seq++;
+    drew(d);
     RET(1, 5);
 }
 static void draw_line(dc_t *d, int x0, int y0, int x1, int y1, uint32_t v) {
@@ -1273,7 +1287,7 @@ static void g_Polyline(void) {                           /* (hdc, pts, n) */
         if (!pn) for (int i = 0; i < n - 1; i++)
             draw_line(d, (int)MEM32(pts + 8 * i), (int)MEM32(pts + 8 * i + 4),
                       (int)MEM32(pts + 8 * (i + 1)), (int)MEM32(pts + 8 * (i + 1) + 4), v);
-        if (d->win) g_win_seq++;
+        drew(d);
     }
     RET(1, 3);
 }
@@ -1286,7 +1300,7 @@ static void g_PolylineTo(void) {                         /* (hdc, pts, n) */
             if (!pn) draw_line(d, d->cpx, d->cpy, nx, ny, v);
             d->cpx = nx; d->cpy = ny;
         }
-        if (d->win) g_win_seq++;
+        drew(d);
     }
     RET(1, 3);
 }
@@ -1321,7 +1335,7 @@ static void g_Polygon(void) {                            /* (hdc, pts, n) */
                           (int)MEM32(pts + 8 * j), (int)MEM32(pts + 8 * j + 4), pc);
             }
         }
-        if (d->win) g_win_seq++;
+        drew(d);
     }
     RET(1, 3);
 }
@@ -1331,7 +1345,7 @@ static void g_PatBlt(void) {                             /* (hdc,x,y,w,h,rop): B
     if (d) rectfill(d, x, y, x + w, y + h, cr);
     RET(1, 6);
 }
-static void g_SetPixel(void) { dc_t *d = DC(A32(0)); if (d && d->px) { int x = (int)A32(1) - d->wox + d->vox + d->base_ox, y = (int)A32(2) - d->woy + d->voy + d->base_oy; put(d, x, y, pack(d, A32(3))); if (d->win) g_win_seq++; } RET(A32(3), 4); }
+static void g_SetPixel(void) { dc_t *d = DC(A32(0)); if (d && d->px) { int x = (int)A32(1) - d->wox + d->vox + d->base_ox, y = (int)A32(2) - d->woy + d->voy + d->base_oy; put(d, x, y, pack(d, A32(3))); drew(d); } RET(A32(3), 4); }
 static void g_GetPixel(void) { dc_t *d = DC(A32(0)); int x = (int)A32(1) - (d ? d->wox - d->vox - d->base_ox : 0), y = (int)A32(2) - (d ? d->woy - d->voy - d->base_oy : 0); RET(d && d->px && x >= 0 && y >= 0 && x < d->w && y < d->h ? get(d, x, y) : 0xFFFFFFFFu, 3); }
 static void g_MoveToEx(void) { dc_t *d = DC(A32(0)); if (A32(3) && d) { MEM32(A32(3)) = (uint32_t)d->cpx; MEM32(A32(3) + 4) = (uint32_t)d->cpy; } if (d) { d->cpx = (int)A32(1); d->cpy = (int)A32(2); } RET(1, 4); }
 static void g_LineTo(void) {                             /* Bresenham cp -> (x,y) in pen colour */
@@ -1339,7 +1353,7 @@ static void g_LineTo(void) {                             /* Bresenham cp -> (x,y
     if (d && d->px) {
         int pn = 0; uint32_t v = pack(d, pen_color(d, &pn));
         if (!pn) draw_line(d, d->cpx, d->cpy, x1, y1, v);
-        if (d->win) g_win_seq++;
+        drew(d);
     }
     if (d) { d->cpx = x1; d->cpy = y1; } RET(1, 3);
 }
@@ -1352,7 +1366,7 @@ static void blt(dc_t *dst, int dx, int dy, int w, int h, dc_t *src, int sx, int 
     sx += src->base_ox + src->vox - src->wox;
     sy += src->base_oy + src->voy - src->woy;
     int same = src->bpp == dst->bpp && src->is555 == dst->is555 && src->bpp != 8 && src->bpp != 4 && src->bpp != 24;
-    if (dst->win) g_win_seq++;
+    drew(dst);
     for (int j = 0; j < h; j++) {
         int py = dy + j; if (py < 0 || py >= dst->h) continue;
         int sj = sy + (sh == h ? j : j * sh / h); if (sj < 0 || sj >= src->h) continue;

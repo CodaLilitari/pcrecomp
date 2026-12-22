@@ -223,6 +223,9 @@ static void r_RegQueryInfoKeyA(void) {                   /* (key, class, &classN
     if (A32(11)) MEM32(A32(11)) = 0, MEM32(A32(11) + 4) = 0;
     RET(ERROR_SUCCESS, 12);
 }
+/* No security here, as on Windows 95 (MFC asks as it saves over a file). */
+static void r_GetFileSecurityA(void) { hle_set_last_error(120u); RET(0, 5); }   /* ERROR_CALL_NOT_IMPLEMENTED */
+static void r_SetFileSecurityA(void) { hle_set_last_error(120u); RET(0, 3); }
 static void r_GetUserNameA(void) { if (A32(1) && MEM32(A32(1)) > 6) { strcpy(ASTR(0), "player"); MEM32(A32(1)) = 7; RET(1, 2); } RET(0, 2); }
 
 /* ---- COMCTL32 ---- */
@@ -248,6 +251,24 @@ static void v_VerQueryValueA(void) { if (A32(3)) MEM32(A32(3)) = 0; RET(0, 4); }
 static void s_FindExecutableA(void) { if (A32(2)) MEM8(A32(2)) = 0; RET(31u, 3); }   /* SE_ERR_NOASSOC */
 static void s_ShellExecuteA(void) { fprintf(stderr, "[shell32] ShellExecuteA(%s): not on this host\n", ASTR(2) ? ASTR(2) : ""); RET(31u, 6); }
 
+static void s_SHGetFileInfoA(void) {                     /* (path, attributes, &info, size, flags): nothing known, so MFC sees no shortcut */
+    if (A32(2)) memset(hle_ptr(A32(2)), 0, A32(3));
+    RET(0, 5);
+}
+
+/* ---- COMDLG32 ---- */
+/* A path's file name: 0, or the room it needs, or -1 for a path that has none. */
+static void d_GetFileTitleA(void) {                      /* (path, title, size) */
+    const char *p = ASTR(0), *name = p;
+    size_t n = p ? strlen(p) : 0;
+    if (!n || strpbrk(p, "*?") || strchr(":\\/", p[n - 1])) RET(0xFFFFFFFFu, 3);
+    for (const char *s = p; *s; s++) if (*s == '\\' || *s == '/' || *s == ':') name = s + 1;
+    n = strlen(name) + 1;
+    if (n > (A32(2) & 0xFFFFu)) RET((uint32_t)n, 3);
+    memcpy(APTR(1), name, n);
+    RET(0, 3);
+}
+
 const win32hle_shim win32hle_advapi32[] = {
     { "RegOpenKeyExA", r_RegOpenKeyExA }, { "RegOpenKeyA", r_RegOpenKeyA }, { "RegCreateKeyA", r_RegCreateKeyA },
     { "RegCreateKeyExA", r_RegCreateKeyExA }, { "RegCloseKey", r_RegCloseKey },
@@ -255,6 +276,7 @@ const win32hle_shim win32hle_advapi32[] = {
     { "RegDeleteValueA", r_RegDeleteValueA }, { "RegDeleteKeyA", r_RegDeleteKeyA },
     { "RegEnumKeyExA", r_RegEnumKeyExA }, { "RegEnumKeyA", r_RegEnumKeyA }, { "RegQueryInfoKeyA", r_RegQueryInfoKeyA },
     { "GetUserNameA", r_GetUserNameA },
+    { "GetFileSecurityA", r_GetFileSecurityA }, { "SetFileSecurityA", r_SetFileSecurityA },
     { "comctl32.dll#17", c_InitCommonControls }, { "InitCommonControls", c_InitCommonControls },
     { "InitCommonControlsEx", c_InitCommonControlsEx }, { "DllGetVersion", c_DllGetVersion },
     { "ImageList_BeginDrag", c_ret0_4 }, { "ImageList_Destroy", c_ret0_1 }, { "ImageList_DragEnter", c_ret0_3 },
@@ -262,5 +284,6 @@ const win32hle_shim win32hle_advapi32[] = {
     { "GetFileVersionInfoSizeA", v_GetFileVersionInfoSizeA }, { "GetFileVersionInfoA", v_GetFileVersionInfoA },
     { "VerQueryValueA", v_VerQueryValueA },
     { "FindExecutableA", s_FindExecutableA }, { "ShellExecuteA", s_ShellExecuteA },
+    { "SHGetFileInfoA", s_SHGetFileInfoA }, { "GetFileTitleA", d_GetFileTitleA },
     { 0, 0 }
 };

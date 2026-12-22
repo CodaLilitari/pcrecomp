@@ -86,7 +86,7 @@ static int g_enabled;
 static int g_dirty;
 static int g_in_flush;
 static int g_menu_bar_vis = -1;            /* -1 auto, 0 hidden, 1 forced */
-static unsigned g_last_seq;
+static unsigned g_last_seq, g_last_behind;
 
 /* Clean backdrop saved right before first modal/popup/menu overlay opens. */
 static uint8_t *g_bd;
@@ -230,6 +230,11 @@ static int menu_bar_shown(uint32_t *out_owner, uint32_t *out_hmenu) {
     if (out_owner) *out_owner = owner;
     if (out_hmenu) *out_hmenu = wi.menu;
     return hle_ui_menu_count(wi.menu) > 0;
+}
+/* A window behind a modal dialog is disabled, and its menu bar with it. */
+static int takes_input(uint32_t hwnd) {
+    hle_ui_win_info_t wi;
+    return hle_ui_get_win_info(hwnd, &wi) && !(wi.style & 0x08000000u /* WS_DISABLED */);
 }
 static char mnemonic_of(const char *s) {
     if (!s) return 0;
@@ -849,6 +854,7 @@ static void backdrop_save(void) {
         g_bd_w = g_w; g_bd_h = g_h; g_bd_pitch = g_pitch; g_bd_bpp = g_bpp;
     }
     if (g_bd) { memcpy(g_bd, g_px, sz); g_bd_valid = 1; }
+    hle_gdi_behind(g_bd);
 }
 static void backdrop_restore(void) {
     if (!g_bd_valid || !g_bd || !g_px) return;
@@ -865,6 +871,7 @@ void hle_ui_paint_menu_bar_visible(int on) {
     if (g_menu_bar_vis != on) { g_menu_bar_vis = on; g_dirty = 1; mark_bar_dirty(); }
 }
 int  hle_ui_paint_menu_bar_height(void) { return menu_bar_shown(NULL, NULL) ? MENUBAR_H : 0; }
+uint32_t hle_ui_paint_menu_owner(void) { return g_nmenus > 0 && !g_popup_modal_active ? g_menu_owner : 0u; }
 int  hle_ui_paint_has_dialog(void) {
     uint32_t tops[64];
     int nt = hle_ui_enum_toplevel(tops, 64);
@@ -942,17 +949,22 @@ void hle_ui_paint_flush(void) {
     int bar_on = menu_bar_shown(NULL, NULL);
     int bar_toggled = (bar_on != g_pres_bar_was);
 
+    /* A window beneath has drawn (into the backdrop): put the picture together again. */
+    if (g_overlay_active && hle_gdi_behind_seq() != g_last_behind) g_dirty = 1;
+
     if (!g_dirty && (has_overlay == g_overlay_active) && !bar_toggled) return;
 
     g_in_flush = 1;
     g_dirty = 0;
+    g_last_behind = hle_gdi_behind_seq();
 
     if (has_overlay) {
-        if (!g_overlay_active) {
-            backdrop_save();
+        if (!g_overlay_active || g_bd_w != g_w || g_bd_h != g_h || g_bd_pitch != g_pitch || g_bd_bpp != g_bpp) {
+            backdrop_save();                             /* a new mode's picture too, no dialog in it yet */
             g_overlay_active = 1;
         } else {
             backdrop_restore();
+            hle_gdi_behind(g_bd);                        /* a new surface of the same size forgot it */
         }
         for (int i = 0; i < ndlgs; i++) paint_window_tree(dlgs[i], 1);
         if (combo) paint_combo_dropdown(combo);
@@ -963,6 +975,7 @@ void hle_ui_paint_flush(void) {
         backdrop_restore();
         g_overlay_active = 0;
         g_bd_valid = 0;
+        hle_gdi_behind(NULL);
         g_combo_open_hwnd = 0;
         hle_gdi_window_touched();
     } else if (bar_toggled || (bar_on && g_pres_bar_dirty)) {
@@ -1107,7 +1120,8 @@ int hle_ui_paint_handle_mouse(uint32_t msg, int sx, int sy) {
     if (sy >= -MENUBAR_H && sy < 0 && menu_bar_shown(&owner, &hmenu)) {
         int xs[32], ws[32], n = bar_item_rects(hmenu, xs, ws, 32);
         int hit = -1;
-        for (int i = 0; i < n; i++) if (sx >= xs[i] && sx < xs[i] + ws[i]) { hit = i; break; }
+        if (takes_input(owner))
+            for (int i = 0; i < n; i++) if (sx >= xs[i] && sx < xs[i] + ws[i]) { hit = i; break; }
         if (msg == WM_MOUSEMOVE) {
             if (g_bar_hover != hit) { g_bar_hover = hit; g_dirty = 1; mark_bar_dirty(); }
             return 1;
@@ -1237,7 +1251,7 @@ int hle_ui_paint_handle_key(int down, uint32_t vk) {
     /* 3. Alt + mnemonic activates Menu Bar item (e.g. Alt+G -> Game) */
     if ((hle_input_vk(VK_MENU) & 0x80) && vk >= 'A' && vk <= 'Z') {
         uint32_t owner = 0, hmenu = 0;
-        if (menu_bar_shown(&owner, &hmenu)) {
+        if (menu_bar_shown(&owner, &hmenu) && takes_input(owner)) {
             int xs[32], ws[32], n = bar_item_rects(hmenu, xs, ws, 32);
             for (int i = 0; i < n; i++) {
                 char txt[64]; uint32_t sub = 0, id = 0, fl = 0;

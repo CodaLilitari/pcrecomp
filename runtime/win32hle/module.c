@@ -105,9 +105,9 @@ static uint32_t system_module(const char *name) {
     char b[64];
     base_of(name, b, sizeof b);
     char *dot = strrchr(b, '.');
-    if (dot && strcmp(dot, ".dll")) return 0;
-    if (dot) *dot = 0;
-    for (size_t k = 0; k < sizeof g_system / sizeof *g_system; k++)
+    int dll = !dot || !strcmp(dot, ".dll");              /* a host's own may be another kind: joy.cpl */
+    if (dot && dll) *dot = 0;
+    for (size_t k = 0; dll && k < sizeof g_system / sizeof *g_system; k++)
         if (!strcmp(b, g_system[k])) {
             int i = find_by_name(name);
             if (i < 0) {

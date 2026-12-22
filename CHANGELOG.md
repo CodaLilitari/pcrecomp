@@ -6,11 +6,20 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- win32hle: message boxes. A host that draws the dialogs (`hle_ui_paint_enable`) and has a window now
+  shows `MessageBoxA` and `MessageBoxIndirectA` as Windows 95 does, but for the icon: every set of
+  buttons, the default one, Enter, Esc, Tab, the owner disabled meanwhile. Elsewhere the box is printed
+  and its first button answered, as before. `dialogs_selftest.c`, which has the items below too.
+- win32hle, what MFC's file dialogs, saving and frame windows ask: window properties (`SetPropA`,
+  `GetPropA`, `RemovePropA`), `GetMessageTime`, `GetMessagePos`, `IsChild`,
+  `GetWindowThreadProcessId`, `DestroyCursor`, `DestroyIcon`, `SHGetFileInfoA`, `GetFileTitleA`, and
+  `GetFileSecurityA`, `SetFileSecurityA` (error 120, as on Windows 95). A module a host registers
+  (`hle_module_register_synth`) may be no `.dll`: `joy.cpl`. Atom names ignore case.
 - win32hle on 64-bit Windows, for a host that runs on Linux and Windows alike (OpenHellbender's), with
   mingw-w64's GCC or zig's clang: BSD sockets on Winsock 2 (`win/sys/socket.h`, `win/socket.c`), so the
   DirectPlay provider builds there unchanged; Arial, Times New Roman and Courier New for the guest's
   text; a `pread` that leaves the file's position alone. `HLE_WINDOWS=1 build_selftests.sh` builds the
-  selftests with mingw-w64 and runs them, under Wine from Linux: 27 of 27 pass. Hellbender's replays
+  selftests with mingw-w64 and runs them, under Wine from Linux: 28 of 28 pass. Hellbender's replays
   give the same pictures and the same data there as on Linux.
 - win32hle: SDL3, beside SDL2. `hle_sdl.h` and `hle_ttf.h` take the place of SDL's headers: the window,
   input, sound and text code stays as it was, in SDL2's names, and built with `HLE_SDL3` it runs on SDL3
@@ -1123,6 +1132,22 @@ From #9. Found bringing Nocturne (Terminal Reality, Watcom C/C++32) in game.
   a call that comes back now, in those bodies only. MFC's window procedure leaves by such a jump, so
   Hellbender built with zig crashed after a game was saved under Direct3D; GCC and MSVC were not
   affected. `itail_selftest.c`.
+- win32hle's drawn windows, as Windows has them:
+  - A property sheet that is closed says so. `PSM_GETCURRENTPAGEHWND` went on naming its page, so
+    MFC's modal sheet, which waits for a 0, never came back: after Cancel the program stood still
+    behind a window that was gone. `PSM_PRESSBUTTON` knows Finish, by which the OK of Hellbender's
+    Settings closes them, and a page's answer is what its window procedure returns (MFC's own), not
+    only `DWL_MSGRESULT`.
+  - A list of the menu bar holds the program while it is open. A game that draws all the time painted
+    over it. Behind a modal dialog the menu bar does not open at all.
+  - A window under a dialog no longer draws over it: its drawing goes into the picture behind.
+  - A new top-level window comes on top of the others. MFC's dialogs opened from a dialog were under it.
+  - While a dialog is up the window is shown, also when DirectDraw has the full screen.
+  - Enter and Esc in a dialog: a button that is greyed out is not pressed, and `WM_COMMAND` names the
+    button, or no window where the dialog has none with that id (it named the focused control).
+  - Shift, Ctrl and Alt for `TranslateAccelerator`, `TranslateMessage` and `IsDialogMessage` are as when
+    the message was posted. A program that looks at its messages once a frame lost a quick Ctrl+S.
+  - A timer's own procedure (`TIMERPROC`) runs while a dialog or a menu waits.
 - recomp32 on Windows with GCC or clang: `RECOMP_WEAK` and `RECOMP_SHARED_DATA` are `selectany`, as with
   MSVC. A weak variable there is a copy in every object file, with no word from the linker, so what one
   file of the lift set the others did not see (16 variables, 103 copies each, in Hellbender's).

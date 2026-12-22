@@ -539,21 +539,22 @@ static struct { char *s; } g_atoms[1024];
 static int g_atom_n;
 static uint32_t atom_intern(const char *s) {
     if (!s) return 0;
-    for (int i = 0; i < g_atom_n; i++) if (!strcmp(g_atoms[i].s, s)) return ATOM_BASE + (uint32_t)i;
+    for (int i = 0; i < g_atom_n; i++) if (!strcasecmp(g_atoms[i].s, s)) return ATOM_BASE + (uint32_t)i;
     if (g_atom_n >= 1024) return 0;
     g_atoms[g_atom_n].s = strdup(s);
     return ATOM_BASE + (uint32_t)g_atom_n++;
+}
+uint32_t hle_atom(const char *name, int add) {
+    if (!name || add) return atom_intern(name);
+    for (int i = 0; i < g_atom_n; i++) if (!strcasecmp(g_atoms[i].s, name)) return ATOM_BASE + (uint32_t)i;
+    return 0;
 }
 static const char *atom_name(uint32_t a) {
     uint32_t i = a - ATOM_BASE;
     return (a >= ATOM_BASE && (int)i < g_atom_n) ? g_atoms[i].s : NULL;
 }
 static void k_GlobalAddAtomA(void)  { RET(atom_intern(ASTR(0)), 1); }
-static void k_GlobalFindAtomA(void) {
-    const char *s = ASTR(0);
-    if (s) for (int i = 0; i < g_atom_n; i++) if (!strcmp(g_atoms[i].s, s)) RET(ATOM_BASE + (uint32_t)i, 1);
-    RET(0, 1);
-}
+static void k_GlobalFindAtomA(void) { RET(hle_atom(ASTR(0), 0), 1); }
 static void k_GlobalDeleteAtom(void) { RET(0, 1); }   /* kept interned; refcount ignored */
 static void k_GlobalGetAtomNameA(void) {              /* (atom, buf, size) */
     const char *n = atom_name(A32(0)); char *buf = ASTR(1); uint32_t sz = A32(2);

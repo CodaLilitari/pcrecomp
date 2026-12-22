@@ -332,8 +332,12 @@ static void present(int flip) {
     int w, h, pitch, bpp;
     unsigned seq;
     pal = NULL;
-    int is_dd = hle_dd_frame(&px, &w, &h, &pitch, &bpp, &pal, &seq);
-    if (!is_dd && !hle_ui_present_frame(&px, &w, &h, &pitch, &bpp, &seq)) return;
+    /* DirectDraw's full screen, or the window; the window too while a drawn
+     * dialog is up, which the game may show without leaving its full screen
+     * (a message box): nobody could answer one that is not seen. */
+    int box = hle_ui_paint_enabled() && hle_ui_paint_has_dialog() && hle_ui_present_frame(&px, &w, &h, &pitch, &bpp, &seq);
+    int is_dd = !box && hle_dd_frame(&px, &w, &h, &pitch, &bpp, &pal, &seq);
+    if (!box && !is_dd && !hle_ui_present_frame(&px, &w, &h, &pitch, &bpp, &seq)) return;
     uint32_t now = hle_ticks_ms();
     g_src_w = w, g_src_h = h, g_src_bar_h = is_dd ? 0 : hle_ui_paint_menu_bar_height();
     if (!flip && seq == g_shown_seq && now - g_last_present < 250) return;

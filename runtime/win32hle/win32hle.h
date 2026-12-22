@@ -260,6 +260,7 @@ void hle_path_changed(void);          /* a file was made, removed or renamed: th
 
 /* ---- host services a shim may need (kernel32.c) ---- */
 void  hle_set_last_error(uint32_t code);           /* what GetLastError answers next */
+uint32_t hle_atom(const char *name, int add);      /* a name's atom; 0 when it has none and add is 0 */
 uint32_t hle_get_last_error(void);
 void  hle_set_command_line(const char *cmdline);   /* what GetCommandLineA answers */
 extern void (*hle_on_exit)(int code);              /* run by ExitProcess before the process goes */
@@ -317,6 +318,10 @@ void     hle_gdi_window_surface(uint8_t *px, int w, int h, int pitch, int bpp);
 uint32_t hle_gdi_window_dc(void);
 int      hle_gdi_window_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, unsigned *seq);
 void     hle_gdi_window_touched(void);                /* drawn into directly (a movie): show it */
+void     hle_gdi_behind(uint8_t *px);                 /* windows beneath a drawn dialog or menu draw here meanwhile, the
+                                                       * window surface's size and format (NULL: into the surface again) */
+unsigned hle_gdi_behind_seq(void);                    /* changes when one has */
+void     hle_gdi_dc_beneath(uint32_t hdc);            /* a window DC of such a window */
 extern void (*hle_gdi_window_hook)(void);              /* called after a blit to it: screen.c presents */
 /* Window-scoped client DCs (origin + clip rect in window surface coordinates)
  * and DrawTextA rendering helper (gdidc.c, used by user32.c / ui_paint.c). */
@@ -335,6 +340,7 @@ void     hle_ui_paint_menu_bar_visible(int on);       /* -1 auto (default), 0 hi
 int      hle_ui_paint_menu_bar_height(void);          /* 0 when hidden, bar height in px when shown */
 int      hle_ui_present_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, unsigned *seq); /* client frame, prepended with 20px menu bar when shown */
 int      hle_ui_paint_has_dialog(void);               /* 1 when a visible popup/dialog is up */
+uint32_t hle_ui_paint_menu_owner(void);               /* the window whose menu bar has a list open, or 0 */
 int      hle_ui_paint_handle_mouse(uint32_t msg, int sx, int sy);   /* 1 if consumed */
 int      hle_ui_paint_handle_key(int down, uint32_t vk);            /* 1 if consumed */
 int      hle_ui_paint_popup_menu(uint32_t hmenu, int sx, int sy, uint32_t flags, uint32_t owner_hwnd);

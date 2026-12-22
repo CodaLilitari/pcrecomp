@@ -149,6 +149,7 @@ typedef struct {
 } win_t;
 static win_t g_win[MAX_WIN];
 static int g_seq;
+static void zorder(win_t *x, uint32_t after);
 
 static uint32_t g_focus, g_capture, g_active;
 static void set_focus(uint32_t h);
@@ -236,18 +237,34 @@ uint32_t hle_send(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
 }
 
 /* ---- the queue ---- */
-typedef struct { uint32_t hwnd, message, wParam, lParam, time; int x, y; uint32_t thread; } msg_t;   /* thread: whose queue (0: anyone's) */
+typedef struct {
+    uint32_t hwnd, message, wParam, lParam, time; int x, y;
+    uint32_t thread;                                     /* whose queue (0: anyone's) */
+    uint32_t mods;                                       /* Shift, Ctrl and Alt when it was posted */
+} msg_t;
 #define QN 1024
 static msg_t g_q[QN];
 static int g_qn;
 static int g_quit; static uint32_t g_quit_code;
 
+/* The modifier keys, as an accelerator table names them (FSHIFT 4, FCONTROL
+ * 8, FALT 0x10). For a message out of the queue they are as when it was
+ * posted, as Windows has it: a game that reads its messages once a frame
+ * (Hellbender) finds Ctrl up again by the time it looks at a quick Ctrl+S. */
+static uint32_t mods_now(void) {
+    return (g_keys[VK_SHIFT] & 0x80 ? 4u : 0u) | (g_keys[VK_CONTROL] & 0x80 ? 8u : 0u) | (g_keys[VK_MENU] & 0x80 ? 0x10u : 0u);
+}
+static msg_t g_taken;                                    /* the last one read */
+static uint32_t mods_of(uint32_t lp) {                   /* (MSG*) */
+    return MEM32(lp + 4) == g_taken.message && MEM32(lp + 8) == g_taken.wParam && MEM32(lp + 12) == g_taken.lParam &&
+           MEM32(lp + 16) == g_taken.time ? g_taken.mods : mods_now();
+}
 /* A message is in the queue of its window's thread, as on Windows: a second
  * thread pumping its own messages (sound.dll's, with PeekMessage(NULL)) must
  * not take the game window's. */
 static void q_push_to(uint32_t h, uint32_t m, uint32_t w, uint32_t l, uint32_t thread) {
     if (g_qn == QN) { memmove(g_q, g_q + 1, sizeof g_q[0] * (QN - 1)); g_qn--; }
-    msg_t x = { h, m, w, l, hle_ticks_ms(), g_cursor_x, g_cursor_y, thread };
+    msg_t x = { h, m, w, l, hle_ticks_ms(), g_cursor_x, g_cursor_y, thread, mods_now() };
     g_q[g_qn++] = x;
 }
 static void q_push(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
@@ -387,7 +404,7 @@ static uint32_t create_window(uint32_t exstyle, const char *cls, const char *tit
     x->used = 1, x->hwnd = HWND_OF(i), x->cls = c, x->kind = g_cls[c].kind, x->proc = g_cls[c].proc;
     x->style = style, x->exstyle = exstyle, x->hinst = hinst, x->seq = x->z = ++g_seq, x->thread = hle_thread_id();
     if (style & WS_CHILD) x->parent = parent, x->id = menu;
-    else x->owner = parent, x->menu = menu;
+    else x->owner = parent, x->menu = menu, zorder(x, 0);   /* on top of the others; a new child goes under its siblings */
     if ((int)px == (int)0x80000000) px = 0, py = 0;      /* CW_USEDEFAULT */
     if ((int)pw == (int)0x80000000) pw = g_screen_w, ph = g_screen_h;
     x->x = px, x->y = py, x->w = pw, x->h = ph;
@@ -481,6 +498,45 @@ static void uncover(win_t *x) {
     }
 }
 
+/* Window properties: a value under a name, or under the name's atom. They go
+ * with their window. MFC keeps the old procedure of a window it did not make
+ * itself, a common dialog's for one, in a property. */
+static struct { uint32_t hwnd, atom, data; } *g_prop;
+static int g_nprop, g_cprop;
+static uint32_t prop_atom(uint32_t name, int add) {
+    return name < 0x10000u ? name : hle_atom((const char *)hle_ptr(name), add);
+}
+static int prop_at(uint32_t h, uint32_t atom) {
+    for (int i = 0; atom && i < g_nprop; i++) if (g_prop[i].hwnd == h && g_prop[i].atom == atom) return i;
+    return -1;
+}
+static void u_SetPropA(void) {                           /* (hwnd, name, data) */
+    uint32_t h = A32(0), atom = prop_atom(A32(1), 1);
+    int i = prop_at(h, atom);
+    if (!W(h) || !atom) RET(0, 3);
+    if (i < 0) {
+        if (g_nprop == g_cprop) {
+            void *more = realloc(g_prop, sizeof *g_prop * (size_t)(g_cprop + 16));
+            if (!more) RET(0, 3);
+            g_prop = more, g_cprop += 16;
+        }
+        i = g_nprop++;
+        g_prop[i].hwnd = h, g_prop[i].atom = atom;
+    }
+    g_prop[i].data = A32(2);
+    RET(1, 3);
+}
+static void u_GetPropA(void) {
+    int i = prop_at(A32(0), prop_atom(A32(1), 0));
+    RET(i < 0 ? 0u : g_prop[i].data, 2);
+}
+static void u_RemovePropA(void) {                        /* what it was */
+    int i = prop_at(A32(0), prop_atom(A32(1), 0));
+    uint32_t data = i < 0 ? 0u : g_prop[i].data;
+    if (i >= 0) g_prop[i] = g_prop[--g_nprop];
+    RET(data, 2);
+}
+
 static void destroy(uint32_t h) {
     win_t *x = W(h);
     if (!x || x->destroying) return;
@@ -497,6 +553,7 @@ static void destroy(uint32_t h) {
     if (g_active == h) g_active = 0;
     for (int i = 0; i < MAX_TIMERS; i++) if (g_timer[i].used && g_timer[i].hwnd == h) g_timer[i].used = 0;
     for (int i = 0; i < g_qn; i++) if (g_q[i].hwnd == h) g_q[i].message = 0xFFFFFFFFu;   /* dropped when popped */
+    for (int i = g_nprop; i-- > 0; ) if (g_prop[i].hwnd == h) g_prop[i] = g_prop[--g_nprop];
     item_free(x);
     x->used = 0;
     if (hle_ui_paint_enabled()) hle_ui_paint_invalidate();
@@ -533,7 +590,7 @@ static int next_message(msg_t *out, uint32_t hwnd, uint32_t lo, uint32_t hi, int
     while (g_qn && g_q[0].message == 0xFFFFFFFFu) memmove(g_q, g_q + 1, sizeof g_q[0] * (size_t)--g_qn);
     for (int i = 0; i < g_qn; i++)
         if (matches(&g_q[i], hwnd, lo, hi)) {
-            *out = g_q[i];
+            *out = g_taken = g_q[i];
             if (remove) memmove(g_q + i, g_q + i + 1, sizeof g_q[0] * (size_t)(--g_qn - i));
             return 1;
         }
@@ -580,11 +637,31 @@ static void put_msg(uint32_t lp, const msg_t *m) {
     MEM32(lp + 16) = m->time, MEM32(lp + 20) = (uint32_t)m->x, MEM32(lp + 24) = (uint32_t)m->y;
 }
 static uint32_t g_pumped;                                /* when the host input was last read */
+static void menu_loop(void);
 static void pump(void) {
     g_pumped = hle_ticks_ms();
     if (hle_ui_paint_enabled()) hle_ui_paint_flush();
     hle_ws_poll();
     if (g_pump) g_pump();
+    if (g_pump && hle_ui_paint_enabled()) menu_loop();
+}
+/* An open list of the menu bar holds its thread in a loop of its own, as on
+ * Windows: the program stands still, but for its windows' messages. One that
+ * draws frame after frame (Hellbender in flight) painted over the list. */
+static void menu_loop(void) {
+    static int in;
+    win_t *o = W(hle_ui_paint_menu_owner());
+    if (in || !o || (o->thread && o->thread != hle_thread_id())) return;
+    in = 1;
+    while (hle_ui_paint_menu_owner() && !g_quit) {
+        int r = hle_ui_next_and_dispatch();
+        if (r < 0) break;                                /* WM_QUIT, put back for the program */
+        hle_ui_paint_flush();
+        if (!r) { hle_block_begin(); usleep(1000); hle_block_end(); }
+        hle_ws_poll();
+        g_pump();
+    }
+    in = 0;
 }
 /* The pump also runs while messages are waiting, once 4 ms have gone by since
  * the last: it used to run only when the queue was empty, and a window whose
@@ -609,9 +686,18 @@ static int wait_message(msg_t *m, uint32_t hwnd, uint32_t lo, uint32_t hi) {
     }
 }
 
+/* When the last message taken was posted, and where the cursor was then. */
+static uint32_t g_msg_time, g_msg_pos;
+static void taken(const msg_t *m) {
+    g_msg_time = m->time, g_msg_pos = ((uint32_t)m->x & 0xFFFFu) | (uint32_t)m->y << 16;
+}
+static void u_GetMessageTime(void) { RET(g_msg_time, 0); }
+static void u_GetMessagePos(void)  { RET(g_msg_pos, 0); }
+
 static void u_GetMessageA(void) {                        /* (msg, hwnd, min, max) */
     msg_t m;
     wait_message(&m, A32(1), A32(2), A32(3));
+    taken(&m);
     put_msg(A32(0), &m);
     RET(m.message == WM_QUIT ? 0u : 1u, 4);
 }
@@ -623,6 +709,7 @@ static void u_PeekMessageA(void) {                       /* (msg, hwnd, min, max
         pump();
         if (!next_message(&m, A32(1), A32(2), A32(3), remove)) RET(0, 5);
     }
+    if (remove) taken(&m);
     put_msg(A32(0), &m);
     RET(1, 5);
 }
@@ -697,24 +784,29 @@ static int vk_char(uint32_t vk, int shift) {
 static void u_TranslateMessage(void) {
     uint32_t lp = A32(0), m = MEM32(lp + 4);
     if (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) {
-        int c = (g_keys[VK_CONTROL] & 0x80) && MEM32(lp + 8) >= 'A' && MEM32(lp + 8) <= 'Z'
-              ? (int)(MEM32(lp + 8) - 'A' + 1) : vk_char(MEM32(lp + 8), (g_keys[VK_SHIFT] & 0x80) != 0);
+        uint32_t mods = mods_of(lp);
+        int c = (mods & 8u) && MEM32(lp + 8) >= 'A' && MEM32(lp + 8) <= 'Z'
+              ? (int)(MEM32(lp + 8) - 'A' + 1) : vk_char(MEM32(lp + 8), (mods & 4u) != 0);
         if (c) q_push(MEM32(lp), m == WM_KEYDOWN ? WM_CHAR : WM_SYSCHAR, (uint32_t)c, MEM32(lp + 12));
         RET(c != 0, 1);
     }
     RET(0, 1);
 }
-static void u_DispatchMessageA(void) {
-    uint32_t lp = A32(0), h = MEM32(lp), m = MEM32(lp + 4);
-    if (m == WM_TIMER && MEM32(lp + 12)) {               /* a TIMERPROC */
-        uint32_t a[4] = { h, WM_TIMER, MEM32(lp + 8), hle_ticks_ms() };
-        RET(hle_call_guest(MEM32(lp + 12), 4, a), 1);
+/* A message to its window, or a timer's to its TIMERPROC. */
+static uint32_t dispatch(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
+    if (m == WM_TIMER && l) {
+        uint32_t a[4] = { h, WM_TIMER, w, hle_ticks_ms() };
+        return hle_call_guest(l, 4, a);
     }
     win_t *x = W(h);
-    if (!x) RET(0, 1);
-    uint32_t r = call_proc(x->proc, h, m, MEM32(lp + 8), MEM32(lp + 12));
+    if (!x) return 0;
+    uint32_t r = call_proc(x->proc, h, m, w, l);
     if (m == WM_PAINT && (x = W(h)) && x->inval && x->kind != K_GUEST) x->inval = 0;
-    RET(r, 1);
+    return r;
+}
+static void u_DispatchMessageA(void) {
+    uint32_t lp = A32(0);
+    RET(dispatch(MEM32(lp), MEM32(lp + 4), MEM32(lp + 8), MEM32(lp + 12)), 1);
 }
 
 /* ---- host input ----
@@ -983,9 +1075,7 @@ static void owner_draw_as(win_t *x, uint32_t type, int item, uint32_t action, ui
     uint32_t hdc = 0x0DC00001u;
     int real_dc = 0;
     if (hle_ui_paint_enabled()) {
-        int ox, oy;
-        origin(x, &ox, &oy);
-        hdc = hle_gdi_window_dc_for(ox, oy, x->w, x->h);
+        hdc = hle_ui_dc_for_hwnd(x->hwnd, 0);
         real_dc = hdc != 0;
         if (!hdc) hdc = 0x0DC00001u;
     }
@@ -1758,14 +1848,11 @@ static uint32_t run_modal(uint32_t h) {
         if (!wait_message(&m, 0, 0, 0)) break;
         if (m.message == WM_QUIT) { g_quit = 1, g_quit_code = m.wParam; break; }
         if (!is_dialog_message(h, &m)) {
-            uint32_t mm[7] = { m.hwnd, m.message, m.wParam, m.lParam, m.time, (uint32_t)m.x, (uint32_t)m.y };
-            win_t *t = W(m.hwnd);
             if (m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN) {
-                int c = vk_char(m.wParam, (g_keys[VK_SHIFT] & 0x80) != 0);
+                int c = vk_char(m.wParam, (m.mods & 4u) != 0);
                 if (c) q_push(m.hwnd, m.message == WM_KEYDOWN ? WM_CHAR : WM_SYSCHAR, (uint32_t)c, m.lParam);
             }
-            if (t) call_proc(t->proc, mm[0], mm[1], mm[2], mm[3]);
-            if (m.message == WM_PAINT && (t = W(m.hwnd)) && t->inval && t->kind != K_GUEST) t->inval = 0;
+            dispatch(m.hwnd, m.message, m.wParam, m.lParam);
         }
     }
     uint32_t r = d ? d->dlg_result : 0xFFFFFFFFu;
@@ -1827,17 +1914,25 @@ void hle_ui_set_focus_first_tab(uint32_t dlg) {
     uint32_t first = next_tab(dlg, 0, 0);
     set_focus(first ? first : dlg);
 }
+static uint32_t dlg_item(uint32_t dlg, uint32_t id);
+/* Enter or Escape for a dialog's button: WM_COMMAND from it, or from no
+ * window when the dialog has none with that id (Hellbender's lobby tells
+ * Enter in its line of text, IDOK from 0, from a button by that). Nothing
+ * when the button is greyed out: Windows beeps. */
+static void press(uint32_t dlg, uint32_t id, win_t *button) {
+    if (!button || !(button->style & WS_DISABLED)) hle_send(dlg, WM_COMMAND, id, button ? button->hwnd : 0u);
+}
 static int is_dialog_message(uint32_t dlg, msg_t *m) {
     if (!W(dlg) || !(m->hwnd == dlg || is_descendant(m->hwnd, dlg))) return 0;
     if (m->message == WM_KEYDOWN) {
-        if ((g_keys[VK_CONTROL] & 0x80) && hle_ui_ps_ctrl_tab_hook &&
+        if ((m->mods & 8u) && hle_ui_ps_ctrl_tab_hook &&
             (m->wParam == VK_TAB || m->wParam == 0x21u /* VK_PRIOR */ || m->wParam == 0x22u /* VK_NEXT */)) {
-            int prev = (m->wParam == 0x21u) || (m->wParam == VK_TAB && (g_keys[VK_SHIFT] & 0x80) != 0);
+            int prev = (m->wParam == 0x21u) || (m->wParam == VK_TAB && (m->mods & 4u) != 0);
             if (hle_ui_ps_ctrl_tab_hook(dlg, prev)) return 1;
         }
         uint32_t code = g_focus ? hle_send(g_focus, WM_GETDLGCODE, m->wParam, 0) : 0;
         if (m->wParam == VK_TAB && !(code & 0x4u /* WANTALLKEYS */) && !(code & 0x2u)) {
-            uint32_t n = next_tab(dlg, g_focus, (g_keys[VK_SHIFT] & 0x80) != 0);
+            uint32_t n = next_tab(dlg, g_focus, (m->mods & 4u) != 0);
             if (n) set_focus(n);
             return 1;
         }
@@ -1867,11 +1962,14 @@ static int is_dialog_message(uint32_t dlg, msg_t *m) {
              * default one (BS_DEFPUSHBUTTON, whatever its id: Hellbender's
              * "Begin Mission" is not IDOK), else IDOK. */
             win_t *f = W(g_focus), *b = f && f->kind == K_BUTTON && (f->style & 0xF) <= 1 ? f : NULL;
+            win_t *grey = NULL;
             for (int i = 0; !b && i < MAX_WIN; i++) {
                 win_t *c = &g_win[i];
-                if (c->used && c->parent == dlg && c->kind == K_BUTTON && (c->style & 0xF) == 1 && !(c->style & WS_DISABLED)) b = c;
+                if (!c->used || c->parent != dlg || c->kind != K_BUTTON || (c->style & 0xF) != 1) continue;
+                if (c->style & WS_DISABLED) grey = c; else b = c;
             }
-            hle_send(dlg, WM_COMMAND, b ? b->id : IDOK, b ? b->hwnd : f ? f->hwnd : 0);
+            if (!b) b = grey;
+            press(dlg, b ? b->id : IDOK, b ? b : W(dlg_item(dlg, IDOK)));
             return 1;
         }
         if (m->wParam == VK_ESCAPE && !(code & 0x4u)) {
@@ -1882,22 +1980,20 @@ static int is_dialog_message(uint32_t dlg, msg_t *m) {
                 notify(f, 8u);
                 return 1;
             }
-            hle_send(dlg, WM_COMMAND, IDCANCEL, 0);
+            press(dlg, IDCANCEL, W(dlg_item(dlg, IDCANCEL)));
             return 1;
         }
     }
-    win_t *t = W(m->hwnd);
     if (m->message == WM_KEYDOWN || m->message == WM_SYSKEYDOWN) {
-        int c = vk_char(m->wParam, (g_keys[VK_SHIFT] & 0x80) != 0);
+        int c = vk_char(m->wParam, (m->mods & 4u) != 0);
         if (c) q_push(m->hwnd, m->message == WM_KEYDOWN ? WM_CHAR : WM_SYSCHAR, (uint32_t)c, m->lParam);
     }
-    if (t) call_proc(t->proc, m->hwnd, m->message, m->wParam, m->lParam);
-    if (m->message == WM_PAINT && (t = W(m->hwnd)) && t->inval && t->kind != K_GUEST) t->inval = 0;
+    dispatch(m->hwnd, m->message, m->wParam, m->lParam);
     return 1;
 }
 static void u_IsDialogMessageA(void) {                   /* (dlg, msg) */
     uint32_t lp = A32(1);
-    msg_t m = { MEM32(lp), MEM32(lp + 4), MEM32(lp + 8), MEM32(lp + 12), MEM32(lp + 16), (int)MEM32(lp + 20), (int)MEM32(lp + 24) };
+    msg_t m = { MEM32(lp), MEM32(lp + 4), MEM32(lp + 8), MEM32(lp + 12), MEM32(lp + 16), (int)MEM32(lp + 20), (int)MEM32(lp + 24), 0, mods_of(lp) };
     RET((uint32_t)is_dialog_message(A32(0), &m), 2);
 }
 
@@ -1987,6 +2083,13 @@ static void u_CreateWindowExA(void) {
 }
 static void u_DestroyWindow(void) { int ok = W(A32(0)) != NULL; destroy(A32(0)); RET((uint32_t)ok, 1); }
 static void u_IsWindow(void) { RET(W(A32(0)) != NULL, 1); }
+static void u_IsChild(void) { RET(A32(0) != A32(1) && is_descendant(A32(1), A32(0)), 2); }   /* (parent, hwnd) */
+static void u_GetWindowThreadProcessId(void) {           /* (hwnd, &process) */
+    win_t *x = W(A32(0));
+    if (x && A32(1)) MEM32(A32(1)) = (uint32_t)getpid();
+    RET(!x ? 0u : x->thread ? x->thread : hle_thread_id(), 2);
+}
+static void u_DestroyCursor(void) { RET(1, 1); }         /* cursors and icons are resources here, never made */
 static void u_IsWindowVisible(void) { win_t *x = W(A32(0)); RET(x && visible(x), 1); }
 static void u_IsWindowEnabled(void) { win_t *x = W(A32(0)); RET(x && !(x->style & WS_DISABLED), 1); }
 static void u_EnableWindow(void) {
@@ -2489,11 +2592,10 @@ static void u_TranslateAcceleratorA(void) {               /* (hwnd, haccel, MSG*
     uint32_t m = MEM32(msg + 4), key = MEM32(msg + 8);
     int virt = m == WM_KEYDOWN || m == WM_SYSKEYDOWN;
     if (!virt && m != WM_CHAR && m != WM_SYSCHAR) RET(0, 3);
-    int mods = (hle_input_vk(VK_SHIFT) & 0x80 ? 0x04 : 0) | (hle_input_vk(VK_CONTROL) & 0x80 ? 0x08 : 0) |
-               (hle_input_vk(VK_MENU) & 0x80 ? 0x10 : 0);
+    uint32_t mods = mods_of(msg);
     for (int i = 0; i < 1024; i++, t += 8) {
         uint32_t f = MEM16(t), k = MEM16(t + 2), id = MEM16(t + 4);
-        int match = (f & 0x01) ? virt && k == key && (f & 0x1C) == (uint32_t)mods   /* FVIRTKEY; FSHIFT, FCONTROL, FALT */
+        int match = (f & 0x01) ? virt && k == key && (f & 0x1C) == mods   /* FVIRTKEY; FSHIFT, FCONTROL, FALT */
                                : !virt && k == key;
         if (match) { hle_send(A32(0), WM_COMMAND, id | 1u << 16, 0); RET(1, 3); }
         if (f & 0x80) break;
@@ -2893,17 +2995,77 @@ static void u_wvsprintfA(void) {
     RET((uint32_t)n, 3);
 }
 
-/* Message boxes print, and answer the first button. */
-static void u_MessageBoxA(void) {
-    fprintf(stderr, "[MessageBox] %s: %s\n", ASTR(2) ? ASTR(2) : "", ASTR(1) ? ASTR(1) : "");
-    uint32_t b = A32(3) & 0xF;
-    RET(b == 4 || b == 3 ? 6u : b == 5 ? 4u : 1u, 4);    /* IDYES, IDRETRY, IDOK */
+/* ---- message boxes ----
+ * Drawn, as Windows 95's are but for the icon, by a host that draws dialogs
+ * (hle_ui_paint_enable) and has a window to pump. Without those the box is
+ * printed, and its first button answered (IDYES, IDRETRY, IDOK ...). */
+#define IDABORT  3
+static const struct { int n; uint8_t id[3]; } k_box[6] = {     /* MB_OK .. MB_RETRYCANCEL */
+    { 1, { IDOK } }, { 2, { IDOK, IDCANCEL } }, { 3, { IDABORT, 4, 5 } }, { 3, { 6, 7, IDCANCEL } }, { 2, { 6, 7 } }, { 2, { 4, IDCANCEL } }
+};
+static const char *const k_box_button[8] = { "", "OK", "Cancel", "&Abort", "&Retry", "&Ignore", "&Yes", "&No" };
+
+/* Its dialog procedure; which kind of box is in dlguser. */
+static void p_MessageBox(void) {
+    win_t *d = W(A32(0));
+    if (!d || A32(1) != WM_COMMAND || A32(2) >> 16) RET(0, 4);
+    uint32_t id = A32(2) & 0xFFFFu, kind = d->dlguser;
+    int has = 0;
+    for (int i = 0; i < k_box[kind].n; i++) has |= k_box[kind].id[i] == id;
+    if (!has && id == IDCANCEL && kind == 0) id = IDOK, has = 1;   /* Esc closes a box that only says OK */
+    if (has) {
+        d->dlg_ended = 1, d->dlg_result = id, d->style &= ~WS_VISIBLE;
+        hle_ui_paint_invalidate();
+    }
+    RET(1, 4);
 }
-static void u_MessageBoxIndirectA(void) {
-    uint32_t p = A32(0);
-    fprintf(stderr, "[MessageBox] %s: %s\n", MEM32(p + 12) ? (const char *)hle_ptr(MEM32(p + 12)) : "",
-            MEM32(p + 8) ? (const char *)hle_ptr(MEM32(p + 8)) : "");
-    RET(1, 1);
+static const win32hle_shim g_box_proc[] = { { "hle.MessageBox", p_MessageBox }, { 0, 0 } };
+
+static uint32_t message_box(uint32_t owner, const char *text, const char *caption, uint32_t type) {
+    uint32_t kind = (type & 0xFu) < 6 ? type & 0xFu : 0, answer = k_box[kind].id[0];
+    int n = k_box[kind].n, def = (int)(type >> 8 & 3u);
+    if (!text) text = "";
+    if (!caption) caption = "Error";
+    if (hle_ui_paint_enabled() && g_pump) {
+        int l = 0, t = 0, w = g_screen_w * 5 / 8, h = 0, cap = 0, row = n * 75 + (n - 1) * 6;
+        builtin_classes();
+        if (!hle_resolve("hle.MessageBox")) win32hle_register(g_box_proc);
+        hle_gdi_draw_text_rect(0, text, -1, &l, &t, &w, &h, 0x0C10u);   /* DT_CALCRECT | DT_NOPREFIX | DT_WORDBREAK */
+        hle_gdi_measure_text(0, caption, -1, &cap, NULL);
+        int cw = (w > row ? w : row) + 24, ch = 12 + h + 14 + 23 + 12;
+        if (cw < cap + 40) cw = cap + 40;
+        uint32_t box = hle_create_window(0, "#32770", caption, 0x80C80000u /* WS_POPUP | WS_CAPTION | WS_SYSMENU */,
+                                         (g_screen_w - cw) / 2, (g_screen_h - ch) / 2, cw, ch, owner, 0, 0, 0);
+        win_t *d = W(box);
+        if (d) {
+            uint32_t focus = 0, had = g_focus;
+            d->dlgproc = hle_resolve("hle.MessageBox"), d->dlguser = kind;
+            hle_create_window(0, "Static", text, WS_CHILD | WS_VISIBLE | 0x80u /* SS_NOPREFIX */,
+                              (cw - w) / 2, 12, w + 1, h + 1, box, 0xFFFFu, 0, 0);
+            for (int i = 0; i < n; i++) {
+                int is_def = i == (def < n ? def : 0);
+                uint32_t b = hle_create_window(0, "Button", k_box_button[k_box[kind].id[i]], WS_CHILD | WS_VISIBLE | WS_TABSTOP | (is_def ? 1u : 0u),
+                                               (cw - row) / 2 + i * 81, 12 + h + 14, 75, 23, box, k_box[kind].id[i], 0, 0);
+                if (is_def) focus = b;
+            }
+            if ((d = W(box))) {
+                d->style |= WS_VISIBLE;
+                invalidate(d, 1);
+                g_active = box;
+                set_focus(focus);
+                hle_ui_paint_invalidate();
+                answer = run_modal(box);
+                if (W(had)) set_focus(had);
+            }
+        }
+    }
+    fprintf(stderr, "[MessageBox] %s: %s -> %u\n", caption, text, answer);
+    return answer;
+}
+static void u_MessageBoxA(void) { RET(message_box(A32(0), ASTR(1), ASTR(2), A32(3)), 4); }
+static void u_MessageBoxIndirectA(void) {                /* (MSGBOXPARAMSA*): size, owner, instance, text, caption, style */
+    uint32_t p = A32(0), text = MEM32(p + 12), caption = MEM32(p + 16);
+    RET(message_box(MEM32(p + 4), text ? (const char *)hle_ptr(text) : NULL, caption ? (const char *)hle_ptr(caption) : NULL, MEM32(p + 20)), 1);
 }
 
 /* What a host (a test driver) may ask about a window. */
@@ -2977,6 +3139,10 @@ const win32hle_shim win32hle_user32[] = {
     { "GetTopWindow", u_GetTopWindow }, { "EnumChildWindows", u_EnumChildWindows },
     { "GetFocus", u_GetFocus }, { "SetFocus", u_SetFocus }, { "SetCapture", u_SetCapture },
     { "ReleaseCapture", u_ReleaseCapture }, { "GetCapture", u_GetCapture },
+    { "SetPropA", u_SetPropA }, { "GetPropA", u_GetPropA }, { "RemovePropA", u_RemovePropA },
+    { "GetMessageTime", u_GetMessageTime }, { "GetMessagePos", u_GetMessagePos },
+    { "IsChild", u_IsChild }, { "GetWindowThreadProcessId", u_GetWindowThreadProcessId },
+    { "DestroyCursor", u_DestroyCursor }, { "DestroyIcon", u_DestroyCursor },
     { "GetActiveWindow", u_GetActiveWindow }, { "GetForegroundWindow", u_GetForegroundWindow },
     { "SetActiveWindow", u_SetActiveWindow }, { "SetForegroundWindow", u_SetForegroundWindow },
     { "BringWindowToTop", u_BringWindowToTop }, { "EnableWindow", u_EnableWindow },
@@ -3040,13 +3206,20 @@ const win32hle_shim win32hle_user32[] = {
 };
 
 /* ---- ui_internal.h accessors for gdidc.c, ui_paint.c, comctl32_ps.c ---- */
+/* A top-level window drawn over the game's: a dialog, or a WS_POPUP smaller
+ * than the screen. */
+static int lies_over(const win_t *top) {
+    return top->kind == K_DIALOG || ((top->style & 0x80000000u) && top->w < g_screen_w && top->h < g_screen_h);
+}
 uint32_t hle_ui_dc_for_hwnd(uint32_t hwnd, int window_dc) {
     (void)window_dc;
     win_t *x = W(hwnd);
     if (!x) return hle_gdi_window_dc();
     int ox, oy;
     origin(x, &ox, &oy);
-    return hle_gdi_window_dc_for(ox, oy, x->w, x->h);
+    uint32_t dc = hle_gdi_window_dc_for(ox, oy, x->w, x->h);
+    if (!lies_over(top_ancestor(x))) hle_gdi_dc_beneath(dc);
+    return dc;
 }
 int hle_ui_enum_toplevel(uint32_t *out, int max_out) {
     win_t *list[256];
@@ -3152,10 +3325,7 @@ void hle_ui_owner_draw_item(uint32_t hwnd, uint32_t type, int item, uint32_t sta
 }
 int hle_ui_is_popup_dialog(uint32_t hwnd) {
     win_t *x = W(hwnd);
-    if (!x || x->parent || !(x->style & WS_VISIBLE)) return 0;
-    if (x->kind == K_DIALOG) return 1;
-    if ((x->style & 0x80000000u) && x->w < g_screen_w && x->h < g_screen_h) return 1; /* WS_POPUP smaller than screen */
-    return 0;
+    return x && !x->parent && (x->style & WS_VISIBLE) && lies_over(x);
 }
 uint32_t hle_ui_main_menu_hwnd(void) {
     for (int i = 1; i < MAX_WIN; i++) {
@@ -3190,8 +3360,7 @@ int hle_ui_next_and_dispatch(void) {
     msg_t m;
     if (!next_message(&m, 0, 0, 0, 1)) return 0;
     if (m.message == WM_QUIT) { g_quit = 1; g_quit_code = m.wParam; return -1; }
-    win_t *t = W(m.hwnd);
-    if (t) call_proc(t->proc, m.hwnd, m.message, m.wParam, m.lParam);
+    dispatch(m.hwnd, m.message, m.wParam, m.lParam);
     return 1;
 }
 uint32_t hle_ui_create_dialog_tmpl(uint32_t hinst, uint32_t tmpl, uint32_t parent,

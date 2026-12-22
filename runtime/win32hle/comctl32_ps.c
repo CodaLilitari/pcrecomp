@@ -31,6 +31,7 @@
 #define PSN_KILLACTIVE   ((uint32_t)-201)
 #define PSN_APPLY        ((uint32_t)-202)
 #define PSN_RESET        ((uint32_t)-203)
+#define PSN_WIZFINISH    ((uint32_t)-208)
 
 #define PSM_SETCURSEL          0x0465u
 #define PSM_CHANGED            0x0468u
@@ -173,7 +174,7 @@ typedef struct {
     uint32_t hpsp[MAX_SHEET_PAGES];
     int      owns_hpsp[MAX_SHEET_PAGES];
     uint32_t page_hwnd[MAX_SHEET_PAGES];
-    int      applied;
+    int      applied, ended;                                 /* ended: OK, Cancel or Finish closed it */
 } sheet_t;
 static sheet_t g_sheets[MAX_SHEETS];
 
@@ -224,21 +225,32 @@ static uint32_t sheet_ensure_page(sheet_t *s, int idx) {
     return ph;
 }
 
+/* Ask a page (PSN_*). Its answer is what its window procedure returns: for a
+ * plain dialog DWL_MSGRESULT, for one MFC subclassed MFC's own. */
+static uint32_t ask_page(sheet_t *s, uint32_t page, uint32_t code) {
+    hle_ui_set_msgresult(page, 0);
+    return hle_ui_send_notify(page, s->hwnd, 0, code);
+}
+
+/* A modeless sheet's maker, MFC's modal one among them, waits until
+ * PSM_GETCURRENTPAGEHWND answers 0, and then destroys it. */
+static void sheet_end(sheet_t *s, uint32_t result) {
+    s->ended = 1;
+    hle_ui_end_dialog(s->hwnd, result);
+}
+
 static int sheet_select_page(sheet_t *s, int idx) {
     if (idx < 0 || idx >= s->npages) return 0;
     if (s->cur >= 0 && s->cur < s->npages && s->cur != idx && s->page_hwnd[s->cur]) {
         uint32_t old = s->page_hwnd[s->cur];
-        hle_ui_set_msgresult(old, 0);
-        hle_ui_send_notify(old, s->hwnd, 0, PSN_KILLACTIVE);
-        if (hle_ui_get_msgresult(old) != 0) return 0;    /* page refused deactivation */
+        if (ask_page(s, old, PSN_KILLACTIVE)) return 0;  /* page refused deactivation */
         hle_ui_set_visible(old, 0);
     }
     uint32_t nh = sheet_ensure_page(s, idx);
     s->cur = idx;
     if (nh) {
         hle_ui_set_visible(nh, 1);
-        hle_ui_set_msgresult(nh, 0);
-        hle_ui_send_notify(nh, s->hwnd, 0, PSN_SETACTIVE);
+        ask_page(s, nh, PSN_SETACTIVE);
         uint32_t foc = hle_focus_window();
         int on_new = 0;
         for (uint32_t fh = foc; fh; fh = hle_window_parent(fh))
@@ -266,21 +278,24 @@ static int ps_ctrl_tab(uint32_t dlg, int prev) {
 
 static int sheet_apply_all(sheet_t *s) {
     if (s->cur >= 0 && s->cur < s->npages && s->page_hwnd[s->cur]) {
-        uint32_t cur = s->page_hwnd[s->cur];
-        hle_ui_set_msgresult(cur, 0);
-        hle_ui_send_notify(cur, s->hwnd, 0, PSN_KILLACTIVE);
-        if (hle_ui_get_msgresult(cur) != 0) return 0;
+        if (ask_page(s, s->page_hwnd[s->cur], PSN_KILLACTIVE)) return 0;
     }
     for (int i = 0; i < s->npages; i++) {
         uint32_t ph = s->page_hwnd[i];
         if (!ph || !hle_is_window(ph)) continue;
-        hle_ui_set_msgresult(ph, 0);
-        hle_ui_send_notify(ph, s->hwnd, 0, PSN_APPLY);
-        if (hle_ui_get_msgresult(ph) != 0) return 0;     /* PSNRET_INVALID */
+        if (ask_page(s, ph, PSN_APPLY)) return 0;        /* PSNRET_INVALID */
     }
     s->applied = 1;
     if (s->btn_apply) hle_ui_set_enabled(s->btn_apply, 0);
     return 1;
+}
+
+/* Finish, a wizard's OK. A program may press it on a plain sheet too:
+ * Hellbender's Settings reads its pages itself on OK, then presses this. */
+static void sheet_finish(sheet_t *s) {
+    uint32_t page = s->cur >= 0 && s->cur < s->npages ? s->page_hwnd[s->cur] : 0u;
+    if (page && ask_page(s, page, PSN_WIZFINISH)) return;    /* the page keeps it open */
+    sheet_end(s, 1);
 }
 
 static void sheet_reset_all(sheet_t *s) {
@@ -388,12 +403,12 @@ static void sheet_wndproc(void) {
     case WM_COMMAND: {
         uint32_t id = w & 0xFFFFu;
         if (id == IDOK) {
-            if (sheet_apply_all(s)) hle_ui_end_dialog(h, 1);
+            if (sheet_apply_all(s)) sheet_end(s, 1);
             RET(1, 4);
         }
         if (id == IDCANCEL) {
             sheet_reset_all(s);
-            hle_ui_end_dialog(h, 0);
+            sheet_end(s, 0);
             RET(1, 4);
         }
         if (id == ID_APPLY_NOW) {
@@ -404,7 +419,7 @@ static void sheet_wndproc(void) {
     }
     case WM_CLOSE:
         sheet_reset_all(s);
-        hle_ui_end_dialog(h, 0);
+        sheet_end(s, 0);
         RET(0, 4);
     case WM_DESTROY:
         for (int i = 0; i < s->npages; i++) {
@@ -443,12 +458,13 @@ static void sheet_wndproc(void) {
         hle_ui_set_msgresult(h, (uint32_t)sheet_apply_all(s));
         RET(1, 4);
     case PSM_GETCURRENTPAGEHWND:
-        hle_ui_set_msgresult(h, s->cur >= 0 && s->cur < s->npages ? s->page_hwnd[s->cur] : 0u);
+        hle_ui_set_msgresult(h, !s->ended && s->cur >= 0 && s->cur < s->npages ? s->page_hwnd[s->cur] : 0u);
         RET(1, 4);
     case PSM_PRESSBUTTON: {
-        /* PSBTN_OK=3, PSBTN_APPLYNOW=4, PSBTN_CANCEL=5 */
+        /* PSBTN_FINISH=2, PSBTN_OK=3, PSBTN_APPLYNOW=4, PSBTN_CANCEL=5 */
         uint32_t cmd = w == 3 ? IDOK : w == 4 ? ID_APPLY_NOW : w == 5 ? IDCANCEL : 0;
         if (cmd) hle_send(h, WM_COMMAND, cmd, 0);
+        else if (w == 2) sheet_finish(s);
         hle_ui_set_msgresult(h, 1);
         RET(1, 4);
     }
