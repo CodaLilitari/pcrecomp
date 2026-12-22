@@ -100,6 +100,8 @@ versions follow [SemVer](https://semver.org/).
   the parent of a child window first (`WM_PARENTNOTIFY`). The same game pauses while its chat box has
   the focus and waits for that `WM_SETFOCUS`, so it never went on after a chat line. Checks in
   `menu_input_selftest.c`.
+- win32hle `win/posix.c`: sets `_fmode` instead of calling `_set_fmode`, which the older msvcrt.dll
+  lacks. Cross-compilers on Linux still link with that one, so Windows builds made there failed.
 - win32hle: file names outside ASCII. The guest writes them in Windows-1252 and the host has them
   in UTF-8 (on Windows, when the program's manifest makes that its code page), so `hle_host_path`,
   `hle_guest_path` and the `FindFirstFileA` family convert each name on its way. A host name with

@@ -13,8 +13,10 @@
 #include "sys/statvfs.h"
 #include "dlfcn.h"
 
-/* Every file binary, as on POSIX: the game's data, the PE image, saves. */
-__attribute__((constructor)) static void binary_files(void) { _set_fmode(_O_BINARY); }
+/* Every file binary, as on POSIX: the game's data, the PE image, saves. Not
+ * through _set_fmode, which the older msvcrt.dll lacks: cross-compilers on
+ * Linux still link with that one. */
+__attribute__((constructor)) static void binary_files(void) { _fmode = _O_BINARY; }
 
 long sysconf(int name) {
     SYSTEM_INFO si;
