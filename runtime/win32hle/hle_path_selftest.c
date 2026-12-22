@@ -23,6 +23,41 @@ static int put_file(const char *path, const char *text) {
     return fclose(f) == 0 && ok;
 }
 
+/* A name on the host, what the guest is shown, and that the guest finds the
+ * file by it again. */
+static void name_there_and_back(const char *dir, const char *host, const char *guest) {
+    char path[1024], shown[300], asked[320], found[1024];
+    snprintf(path, sizeof path, "%s/%s", dir, host);
+    CHECK(host, put_file(path, "x"));
+    hle_path_changed();
+    hle_guest_name(host, shown, sizeof shown);
+    CHECK(host, !strcmp(shown, guest));
+    snprintf(asked, sizeof asked, "C:\\%s", shown);
+    CHECK(host, hle_host_path_base(asked, found, sizeof found) && !strcmp(found, path));
+    unlink(path);
+}
+
+static void names(const char *dir) {
+    name_there_and_back(dir, "plain.txt", "plain.txt");
+#ifndef _WIN32   /* there, only a program with a UTF-8 manifest converts names */
+    name_there_and_back(dir, "D\xC3\xA9" "fense \xE2\x82\xAC.scx", "D\xE9" "fense \x80.scx");
+    name_there_and_back(dir, "\xC5\x81\xC3\xB3" "d\xC5\xBA.scx", "\xC5\x81\xC3\xB3" "d\xC5\xBA.scx");      /* Windows-1252 lacks them */
+    name_there_and_back(dir, "\xF0\x9F\x9A\x80.scx", "\xF0\x9F\x9A\x80.scx");
+    name_there_and_back(dir, "\xC3\x83\xC2\xA9.scx", "\xC3\x83\xC2\xA9.scx");                               /* C3 A9 would come back as another */
+    name_there_and_back(dir, "\xFF not UTF-8.scx", "\xFF not UTF-8.scx");
+
+    char path[1024], old[1024];
+    CHECK("a new file gets a UTF-8 name", !hle_host_path_base("C:\\Caf\xE9.scx", path, sizeof path) &&
+          !strcmp(path + strlen(path) - 9, "Caf\xC3\xA9.scx"));
+    snprintf(old, sizeof old, "%s/Caf\xE9.scx", dir);
+    CHECK("make a file as older builds named it", put_file(old, "x"));
+    hle_path_changed();
+    CHECK("and still find it", hle_host_path_base("C:\\Caf\xE9.scx", path, sizeof path) && !strcmp(path, old));
+    unlink(old);
+    hle_path_changed();
+#endif
+}
+
 int main(void) {
     const char *td =
 #ifdef _WIN32
@@ -68,6 +103,7 @@ int main(void) {
     hle_set_drive('C', game);
     hle_set_overlay(game, mod);
 
+    names(canonical_game);
     CHECK("single parent clamps at mapped drive root",
           hle_host_path_base("C:\\..\\file.txt", mapped, sizeof mapped) &&
           !strcmp(mapped, expected));

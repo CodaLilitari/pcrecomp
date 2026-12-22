@@ -467,7 +467,7 @@ static void fill_find(uint32_t o, const char *dir, const char *name) {
         put_ft(o + 20, unix_to_ft(HLE_ST_MTIM(st)));
         MEM32(o + 28) = (uint32_t)((uint64_t)st.st_size >> 32), MEM32(o + 32) = (uint32_t)st.st_size;
     }
-    strncpy((char *)hle_ptr(o + 44), name, 259);
+    hle_guest_name(name, (char *)hle_ptr(o + 44), 260);
 }
 
 static int listed(const hfind *f, const char *name) {
@@ -479,7 +479,9 @@ static void list_dir(hfind *f, DIR *d, int base) {
     struct dirent *e;
     while (d && (e = readdir(d))) {
         int dot = !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..");
-        if ((dot && (!f->dots || base)) || !wild(f->mask, e->d_name) || (base && listed(f, e->d_name))) continue;
+        char seen[260];
+        hle_guest_name(e->d_name, seen, sizeof seen);
+        if ((dot && (!f->dots || base)) || !wild(f->mask, seen) || (base && listed(f, e->d_name))) continue;
         if (f->n % 64 == 0) f->names = (found_t *)realloc(f->names, sizeof *f->names * (size_t)(f->n + 64));
         snprintf(f->names[f->n].name, sizeof f->names[0].name, "%s", e->d_name);
         f->names[f->n++].base = base;

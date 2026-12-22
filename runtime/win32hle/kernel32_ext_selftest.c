@@ -25,15 +25,17 @@ static void ok(const char *w, int c) { if (!c) { printf("FAIL %s\n", w); fails++
     uint32_t _cf = 0; uint32_t _flag_k = FK_NONE; uint32_t _flag_a = 0, _flag_b = 0; RECOMP_ENTER(va)
 
 static uint32_t V_Create, V_Read, V_Write, V_Close, V_GAlloc, V_GLock, V_GFree,
-                V_WriteIni, V_GetIni;
+                V_WriteIni, V_GetIni, V_FindFirst, V_FindClose;
 
 /* scratch guest memory (VAs, made in main) */
 static uint32_t g_path, g_ini, g_sec, g_key, g_val, g_payload, g_readbuf, g_inibuf;
+static uint32_t g_accent, g_pattern, g_found;
 static uint32_t g_io;     /* bytes read/written out-param */
 
 static int mem_eq;
 static uint32_t g_global_ptr;
 static int ini_ok;
+static int accent_ok;
 
 static void guest(void) {
     GUEST_PROLOGUE(ENTRY_VA);
@@ -79,6 +81,16 @@ static void guest(void) {
     RECOMP_ICALL(V_GetIni);
     ini_ok = strcmp((const char *)hle_ptr(g_inibuf), "1024") == 0;
 
+    /* a name with an accent comes back from FindFirstFileA as it was written */
+    PUSH32(esp, 0); PUSH32(esp, 0); PUSH32(esp, CREATE_ALWAYS); PUSH32(esp, 0);
+    PUSH32(esp, 0); PUSH32(esp, GENERIC_WRITE); PUSH32(esp, g_accent);
+    RECOMP_ICALL(V_Create);
+    PUSH32(esp, eax); RECOMP_ICALL(V_Close);
+    PUSH32(esp, g_found); PUSH32(esp, g_pattern);
+    RECOMP_ICALL(V_FindFirst);
+    accent_ok = strcmp((const char *)hle_ptr(g_found + 44), "win32hle_k32_\xE9.dat") == 0;
+    PUSH32(esp, eax); RECOMP_ICALL(V_FindClose);
+
     eax = 0;
 }
 
@@ -108,6 +120,8 @@ int main(void) {
     static const uint8_t payload[16] = { 1,2,3,4,5,6,7,8, 9,10,11,12,13,14,15,16 };
     hle_set_drive('T', tb);
     g_path = hle_guest_strdup("T:\\win32hle_k32ext.dat"), g_ini = hle_guest_strdup("T:\\win32hle_k32ext.ini");
+    g_accent = hle_guest_strdup("T:\\win32hle_k32_\xE9.dat"), g_pattern = hle_guest_strdup("T:\\win32hle_k32_?.dat");
+    g_found = hle_va(hle_alloc(320));
     g_sec = hle_guest_strdup("video"), g_key = hle_guest_strdup("width"), g_val = hle_guest_strdup("1024");
     g_payload = hle_va(hle_alloc(16)), memcpy(hle_ptr(g_payload), payload, 16);
     g_readbuf = hle_va(hle_alloc(16)), g_inibuf = hle_va(hle_alloc(64)), g_io = hle_va(hle_alloc(4));
@@ -122,8 +136,11 @@ int main(void) {
     V_GFree    = hle_resolve("GlobalFree");
     V_WriteIni = hle_resolve("WritePrivateProfileStringA");
     V_GetIni   = hle_resolve("GetPrivateProfileStringA");
+    V_FindFirst = hle_resolve("FindFirstFileA");
+    V_FindClose = hle_resolve("FindClose");
     ok("all kernel32_ext shims resolve",
-       V_Create && V_Read && V_Write && V_Close && V_GAlloc && V_GLock && V_GFree && V_WriteIni && V_GetIni);
+       V_Create && V_Read && V_Write && V_Close && V_GAlloc && V_GLock && V_GFree && V_WriteIni && V_GetIni &&
+       V_FindFirst && V_FindClose);
 
     mach_enter();
     guest();
@@ -132,6 +149,12 @@ int main(void) {
     ok("file write then read round-trips", mem_eq);
     ok("GlobalAlloc/Lock write-through",    g_global_ptr);
     ok(".ini write then read round-trips",  ini_ok);
+    ok("an accented name comes back as written", accent_ok);
+    {
+        char host[1024];
+        hle_host_path((const char *)hle_ptr(g_accent), host, sizeof host);
+        remove(host);
+    }
 
     /* A mod's overlay: its file read instead of the game's, the game's where
      * it has none, writes into the overlay (the game's file copied first when

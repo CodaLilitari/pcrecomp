@@ -32,6 +32,62 @@
 #include <sys/stat.h>
 #include "win32hle.h"
 
+/* ---- names outside ASCII ----
+ * The guest writes names in Windows-1252, the code page GetACP tells it. The
+ * host has them in UTF-8 (on Windows, where a program's manifest asks for that
+ * code page), so names are converted on their way out and back. A host name
+ * with a character that Windows-1252 lacks goes to the guest as it is, and a
+ * name from the guest that is UTF-8 already is left alone. */
+static int host_names_are_utf8(void) {
+#ifdef _WIN32
+    extern __declspec(dllimport) unsigned int __stdcall GetACP(void);
+    return GetACP() == 65001;
+#else
+    return 1;
+#endif
+}
+/* The character at *s, moving past it; -1 when it is not UTF-8. */
+static int32_t utf8_next(const char **s) {
+    const uint8_t *p = (const uint8_t *)*s;
+    int more = p[0] < 0x80 ? 0 : p[0] >= 0xC2 && p[0] < 0xE0 ? 1 : (p[0] & 0xF0) == 0xE0 ? 2 : p[0] >= 0xF0 && p[0] < 0xF5 ? 3 : -1;
+    if (more < 0) return -1;
+    int32_t c = more ? p[0] & (0x3F >> more) : p[0];
+    for (int i = 1; i <= more; i++) {
+        if ((p[i] & 0xC0) != 0x80) return -1;
+        c = c << 6 | (p[i] & 0x3F);
+    }
+    if ((more == 2 && c < 0x800) || (more == 3 && c < 0x10000)) return -1;
+    *s += more + 1;
+    return c;
+}
+static int is_utf8(const char *s) {
+    while (*s) if (utf8_next(&s) < 0) return 0;
+    return 1;
+}
+void hle_host_name(const char *guest, char *out, size_t n) {
+    if (!host_names_are_utf8() || is_utf8(guest)) { snprintf(out, n, "%s", guest); return; }
+    size_t o = 0;
+    for (; *guest && o + 4 <= n; guest++) {
+        uint16_t c = hle_ansi_to_wide((uint8_t)*guest);
+        if (c < 0x80) { out[o++] = (char)c; continue; }
+        if (c < 0x800) out[o++] = (char)(0xC0 | c >> 6);
+        else out[o++] = (char)(0xE0 | c >> 12), out[o++] = (char)(0x80 | (c >> 6 & 0x3F));
+        out[o++] = (char)(0x80 | (c & 0x3F));
+    }
+    out[o] = 0;
+}
+void hle_guest_name(const char *host, char *out, size_t n) {
+    size_t o = 0;
+    for (const char *s = host; *s && o + 1 < n; ) {
+        int32_t c = host_names_are_utf8() ? utf8_next(&s) : -1;
+        int b = c < 0 || c > 0xFFFF ? -1 : hle_wide_to_ansi((uint16_t)c);
+        if (b < 0) { snprintf(out, n, "%s", host); return; }
+        out[o++] = (char)b;
+    }
+    out[o] = 0;
+    if (o < strlen(host) && is_utf8(out)) snprintf(out, n, "%s", host);   /* it would come back as another name */
+}
+
 static char *g_drive[26];
 static uint32_t g_drive_type[26];       /* 0: default (DRIVE_FIXED if mapped), 5: DRIVE_CDROM */
 static char *g_drive_label[26];
@@ -195,12 +251,14 @@ static int join_component(char *out, size_t n, const char *anchor, const char *c
         snprintf(out + len, n - len, "%s..", len && out[len - 1] != '/' ? "/" : "");
         return 1;
     }
-    char want[512];
-    if (clen >= sizeof want) clen = sizeof want - 1;
-    memcpy(want, comp, clen), want[clen] = 0;
-    const char *sep = len && out[len - 1] != '/' ? "/" : "";
+    char given[512], want[3 * sizeof given];
+    if (clen >= sizeof given) clen = sizeof given - 1;
+    memcpy(given, comp, clen), given[clen] = 0;
+    hle_host_name(given, want, sizeof want);
+    const char *sep = len && out[len - 1] != '/' ? "/" : "", *dir = len ? out : ".";
     char name[512];
-    int found = dir_find(len ? out : ".", want, name, sizeof name, NULL);
+    int found = dir_find(dir, want, name, sizeof name, NULL)
+             || (strcmp(want, given) && dir_find(dir, given, name, sizeof name, NULL));   /* written before names were converted */
     snprintf(out + len, n - len, "%s%s", sep, found ? name : want);
     return found;
 }
@@ -462,7 +520,9 @@ void hle_guest_path(const char *host, char *out, size_t n) {
         snprintf(out, n, "%c:%s", best >= 0 ? 'A' + best : 'Z', *rest ? "" : "\\");
     }
     size_t k = strlen(out);
-    for (; *rest && k + 1 < n; rest++) out[k++] = *rest == '/' ? '\\' : *rest;
+    char named[1024];
+    hle_guest_name(rest, named, sizeof named);
+    for (rest = named; *rest && k + 1 < n; rest++) out[k++] = *rest == '/' ? '\\' : *rest;
     out[k] = 0;
     free(real);
 }

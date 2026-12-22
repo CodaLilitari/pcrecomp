@@ -260,6 +260,12 @@ int  hle_overlay_of(const char *host, char *out, size_t n);       /* -1: not und
 int  hle_host_path_for_write(const char *guest, char *out, size_t n, int keep);
 int  hle_host_path_base(const char *guest, char *out, size_t n);  /* ignoring the overlay */
 void hle_guest_path(const char *host, char *out, size_t n);
+/* One name without its directory, from the guest's Windows-1252 to the host's
+ * UTF-8 and back. */
+void hle_host_name(const char *guest, char *out, size_t n);
+void hle_guest_name(const char *host, char *out, size_t n);
+uint16_t hle_ansi_to_wide(uint8_t c);
+int      hle_wide_to_ansi(uint16_t w);       /* -1: Windows-1252 has no such character */
 void hle_path_changed(void);          /* a file was made, removed or renamed: the kept directory listings go */
 
 /* ---- host services a shim may need (kernel32.c) ---- */

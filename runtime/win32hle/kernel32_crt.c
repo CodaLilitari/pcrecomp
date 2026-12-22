@@ -400,8 +400,8 @@ static void k_SetEnvironmentVariableA(void) {      /* (name, value or NULL) */
 static const uint16_t g_cp1252_hi[32] = {
     0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
     0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178 };
-static uint16_t to_wide(uint8_t c) { return c >= 0x80 && c < 0xA0 ? g_cp1252_hi[c - 0x80] : c; }
-static int to_narrow(uint16_t w) {
+uint16_t hle_ansi_to_wide(uint8_t c) { return c >= 0x80 && c < 0xA0 ? g_cp1252_hi[c - 0x80] : c; }
+int hle_wide_to_ansi(uint16_t w) {
     if (w < 0x80 || (w >= 0xA0 && w < 0x100)) return w;
     for (int i = 0; i < 32; i++) if (g_cp1252_hi[i] == w) return 0x80 + i;
     return -1;
@@ -414,7 +414,7 @@ static void k_MultiByteToWideChar(void) {          /* (cp,fl,src,srcN,dst,dstN) 
     int n = srcN < 0 ? (int)strlen((const char *)src) + 1 : srcN;
     if (!dstN) RET((uint32_t)n, 6);
     if (dstN < n) { hle_set_last_error(ERROR_INSUFFICIENT_BUFFER); RET(0, 6); }
-    for (int i = 0; i < n; i++) dst[i] = to_wide(src[i]);
+    for (int i = 0; i < n; i++) dst[i] = hle_ansi_to_wide(src[i]);
     RET((uint32_t)n, 6);
 }
 static void k_WideCharToMultiByte(void) {          /* (cp,fl,src,srcN,dst,dstN,defChar,&usedDef) */
@@ -428,7 +428,7 @@ static void k_WideCharToMultiByte(void) {          /* (cp,fl,src,srcN,dst,dstN,d
     if (dstN < n) { hle_set_last_error(ERROR_INSUFFICIENT_BUFFER); RET(0, 8); }
     int used = 0;
     for (int i = 0; i < n; i++) {
-        int c = to_narrow(src[i]);
+        int c = hle_wide_to_ansi(src[i]);
         if (c < 0) c = A32(6) ? *(const uint8_t *)APTR(6) : '?', used = 1;
         dst[i] = (uint8_t)c;
     }
