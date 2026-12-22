@@ -28,6 +28,33 @@ typedef struct {
 /* The renderer in use: NULL, d3d_raster.c's software. */
 extern const d3d_gpu_t *hle_d3d_gpu;
 
+/* The enhanced picture's drawing (d3d.c, hle_d3d_render_size): what it draws
+ * a second time, at the host's size, on the graphics card instead of by
+ * d3d_raster.c. The game's own target stays the software's, and the game sees
+ * nothing of this one. Drawing is kept, in order, until finish(); rectangles
+ * and vertices are in this target's pixels. */
+typedef struct {
+    const char *name;
+    int  (*open)(int w, int h);          /* a target of that size, black; 0: it cannot be had */
+    void (*close)(void);
+    void (*clear)(int l, int t, int r, int b, uint32_t flags, uint32_t argb, float z);   /* flags as above */
+    void (*triangle)(const rstate_t *st, const rvert_t *a, const rvert_t *b, const rvert_t *c);
+    void (*line)(const rstate_t *st, const rvert_t *a, const rvert_t *b);
+    /* The CPU's drawing: a picture of w by h (0xFFRRGGBB, or 0 where there is
+     * none; nothing outside l, t, r, b) over the target's x_off to x_off +
+     * mid_w, all its height, each pixel over the rectangle it scales to. */
+    void (*pixels)(const uint32_t *argb, int w, int h, int l, int t, int r, int b, int x_off, int mid_w);
+    /* The frame is done: draw it. layer: a picture of the target's size to
+     * lay over it for this frame, or NULL; painted: what of it is not as the
+     * last time (left, top, right, bottom), or NULL. */
+    void (*finish)(const uint32_t *layer, const int *painted);
+    void *(*texture)(void);              /* the finished picture, an SDL_GPUTexture (screen.c shows it) */
+    int  (*read)(uint32_t *xrgb);        /* ...its pixels, in memory: slow, for screenshots and tests */
+    int  (*current)(void);               /* 0: the target has to be opened again (another antialiasing) */
+} d3d_enh_t;
+/* In use when not NULL (d3d_sdlgpu.c: hle_d3d_enhanced_gpu). */
+extern const d3d_enh_t *hle_d3d_enh;
+
 /* Metal (d3d_metal.m, macOS): 0 and in use, or -1 with no Metal device. */
 int hle_d3d_metal_enable(void);
 /* Vulkan (d3d_vulkan.c, Linux): 0 and in use, or -1 with no Vulkan 1.3 GPU

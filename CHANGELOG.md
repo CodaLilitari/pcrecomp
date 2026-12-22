@@ -6,6 +6,19 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- win32hle d3d: the enhanced picture on the graphics card (`d3d_sdlgpu.c`), through SDL3's GPU interface
+  on Vulkan, on Linux and Windows. A host built with `HLE_SDL3` (SDL 3.4 or later) calls
+  `hle_d3d_enhanced_gpu(samples)` before `hle_screen_open`. What `hle_d3d_render_size` had drawn in
+  software is drawn there then, with 2, 4 or 8 samples a pixel if asked and 8 bits a channel, and shown
+  from there: the window's renderer is on the same device (`hle_screen_texture_hook`). It can be
+  switched off and on between frames. The game's own picture is the software's as before, so its
+  surfaces, its data and the CPU's drawing over the 3D are the same with a card and without. With no Vulkan, or one that is software itself, the software
+  draws (`HLE_GPU_ANY=1` takes any). `hle_d3d_layer_hook` takes the composite hook's place for a
+  picture that is not in memory: a layer the host paints when it changes, sent whole or in part.
+  `d3d_sdlgpu_selftest.c` draws the same triangles, states, clears and pictures on both and compares
+  them, and `d3d_dx3_selftest.c` runs its enhanced part on both. Hellbender's widescreen flight on
+  Mesa's software Vulkan: at least 99.99% of the pixels within one step of 16-bit colour of the
+  software's.
 - win32hle: message boxes. A host that draws the dialogs (`hle_ui_paint_enable`) and has a window now
   shows `MessageBoxA` and `MessageBoxIndirectA` as Windows 95 does, but for the icon: every set of
   buttons, the default one, Enter, Esc, Tab, the owner disabled meanwhile. Elsewhere the box is printed

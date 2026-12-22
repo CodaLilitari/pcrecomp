@@ -425,7 +425,7 @@ typedef struct {
     uint32_t ntlv;
 } hle_d3d_state_t;
 int hle_d3d_state(uint32_t device, hle_d3d_state_t *out);   /* 0: not a device */
-/* Enhanced rendering (the software rasteriser only): draw each batch a
+/* Enhanced rendering (the game's own picture being the software's): draw each batch a
  * second time into a target of w x h -- a host asks for its window's size --
  * with the CPU's drawing laid over it, and hand the composite to the
  * presenter (hle_screen_picture_hook) at each Flip. 0 x 0 (the default)
@@ -446,6 +446,26 @@ void hle_d3d_render_wide(int on);
 typedef void (*hle_d3d_composite_fn)(uint32_t *px, int w, int h, int x_off, int mid_w,
                                      const uint8_t *cpu2d_mask, int mask_w, int mask_h);
 void hle_d3d_composite_hook(hle_d3d_composite_fn fn);
+/* Enhanced rendering on the graphics card (d3d_sdlgpu.c: SDL3's GPU interface,
+ * on Vulkan) instead of in software: call it before hle_screen_open(), which
+ * then makes its renderer on the same card and shows the picture without a
+ * trip through memory. samples: antialiasing, 1 (none), 2, 4 or 8, or the next
+ * fewer the card has. 0: the card draws. -1: it cannot (no Vulkan, or built
+ * with an SDL before 3.4), and the software does as before. Called again it changes the
+ * antialiasing, or with 0 samples goes back to the software, from the next
+ * batch on. */
+int hle_d3d_enhanced_gpu(int samples);
+struct SDL_GPUDevice *hle_sdlgpu_device(void);        /* the card's device, or NULL */
+/* In place of the composite hook for a picture the card draws, which is never
+ * in memory: the host paints a layer that goes over it. px: w x h, for it to
+ * keep from frame to frame, 0 where the picture shows and 0xFFRRGGBB over it;
+ * game(x, y): the game's own finished picture, a pixel (XRGB8888); the rest as
+ * above. It answers 0 for no layer on this frame, 1 for px as it was, 2 when
+ * it has painted: anywhere, or only within the rectangle it puts in painted
+ * (left, top, right, bottom), which saves sending the rest to the card. */
+typedef int (*hle_d3d_layer_fn)(uint32_t *px, int w, int h, int x_off, int mid_w, uint32_t (*game)(int x, int y),
+                                const uint8_t *cpu2d_mask, int mask_w, int mask_h, int painted[4]);
+void hle_d3d_layer_hook(hle_d3d_layer_fn fn);
 /* The latest composite, XRGB8888: 1 and the picture, or 0 before the first
  * Flip (or with enhanced rendering off). seq counts the Flips composed. */
 int hle_d3d_enhanced_frame(const uint32_t **px, int *w, int *h, unsigned *seq);
@@ -515,6 +535,9 @@ extern int (*hle_screen_compose_hook)(const uint8_t *px16, int pitch, int w, int
  * output at the window's resolution, where compose and overlay are fixed
  * multiples of the game's. */
 extern int (*hle_screen_picture_hook)(const uint32_t **px, int *w, int *h);
+/* Preferred over that one in turn: the picture as a texture, an
+ * SDL_GPUTexture on hle_sdlgpu_device(), when the window's renderer is there. */
+extern int (*hle_screen_texture_hook)(void **texture, int *w, int *h);
 /* Preferred over compose_hook when set: the presenter scales the 1x frame and
  * blends this 2w x 2h ARGB8888 overlay (units' 2x pixels, transparent
  * elsewhere) over it, so the CPU does not upscale the whole frame. *dx..*dh

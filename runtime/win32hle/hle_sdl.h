@@ -181,4 +181,8 @@ static inline Uint32 hle_sdl2_GetMouseState(int *x, int *y) {
 
 #define SDL_setenv SDL_setenv_unsafe
 #endif /* HLE_SDL3 */
+/* The enhanced picture on the graphics card (d3d_sdlgpu.c, screen.c): SDL 3.4
+ * is the first with a renderer on a given device, and textures they share. */
+#define HLE_SDL_GPU SDL_VERSION_ATLEAST(3, 4, 0)
+
 #endif

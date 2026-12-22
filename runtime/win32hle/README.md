@@ -73,6 +73,7 @@ is written for all of these:
 | `ddraw.c`, `ddraw_int.h` | DirectDraw in software: `IDirectDraw`/`2`/`4`, surfaces 1–4 (lock, blit with colour fill, colour key and stretch, flip; each surface's own pixel format, z-buffers attached beside the flip chain, mipmap chains), palettes, clippers, a virtual display mode |
 | `d3d.c`, `d3d_raster.c` | DirectX 6's Direct3D: `IDirect3D3` offering one HAL device, `IDirect3DDevice3`, viewports, materials, textures and vertex buffers, drawn by a software rasteriser (perspective-correct, z-buffered, bilinear, colour key, stage-0 texture ops, alpha test and blend, fog) on a thread per core, each owning a band of the screen. And, when a host sets `hle_d3d_dx3`, DirectX 2 and 3's: `IDirect3D`, a device from the render target's `QueryInterface`, `IDirect3DTexture` and execute buffers (transformed vertices copied, render states, triangle lists), drawn the same way; `IDirectDraw::GetCaps` then reports `DDCAPS_3D` |
 | `d3d_gpu.h`, `d3d_metal.m` | Direct3D on the host's GPU instead (`hle_d3d_metal_enable`, macOS; Objective-C, built without ARC, linked with Metal and Foundation): the same triangles and state, in textures of its own, shaded as `d3d_raster.c` shades; a surface's pixels come back to memory before DirectDraw touches it, and go up again when they changed there; blits with an end on the GPU are done there, and a flip's frame comes down for the presenter without the game waiting |
+| `d3d_sdlgpu.c`, `sdlgpu/` | the *enhanced* picture on the graphics card: what `hle_d3d_render_size` draws a second time at the host's size, through SDL3's GPU interface, on Vulkan, for Linux and Windows (`hle_d3d_enhanced_gpu`, before the window opens; built with `HLE_SDL3` and SDL 3.4 or later). The game's own picture stays `d3d_raster.c`'s, so nothing it or a replay sees changes, and `screen.c` shows the card's from where it is. The shaders are SPIR-V in `d3d_sdlgpu_spv.h`, made by `sdlgpu/spv.sh` |
 | `dinput.c` | DirectInput 3 and 5: the system mouse (relative or absolute axes, three buttons) and keyboard (DIK codes), immediate and buffered, read from the input state the window messages come from; arriving input sets each device's notification event |
 | `dsound.c` | DirectSound on SDL2 audio: buffers mixed in software at their rate, volume and pan, with play cursors in real time |
 | `bink.c` | `binkw32.dll` on ffmpeg (`HLE_WITH_FFMPEG`): `BinkOpen` on a name or on the game's open file, frames decoded and converted into the game's surface, the soundtrack into a `dsound.c` stream; `BinkBuffer*` for a GDI game, onto the window surface |
@@ -141,6 +142,10 @@ same way; `HLE_MEM_BASE=0x100000000000ull` with either puts the guest's memory
 at that fixed address. `HLE_SDL3=1` with any of these builds them on SDL3 and
 SDL3_ttf. `HLE_WINDOWS=1` builds them for 64-bit Windows with mingw-w64 and
 runs each with `HLE_RUN` (`wine`, from Linux); `HLE_SDL_FLAGS` says what
-compiles and links SDL there. Prereqs on Debian/Ubuntu: `dpkg --add-architecture i386; apt
+compiles and links SDL there. On SDL 3.4, `d3d_sdlgpu_selftest.c` compares the
+card's drawing with the software's, and `d3d_dx3_selftest.c` runs its enhanced
+part on both: on any Vulkan, Mesa's lavapipe too (Debian's
+`mesa-vulkan-drivers`), and under Wine with a display. With none they say so
+and pass. Prereqs on Debian/Ubuntu: `dpkg --add-architecture i386; apt
 install gcc-multilib libsdl2-dev:i386 libsdl2-ttf-dev:i386` (`libsdl2-dev
 libsdl2-ttf-dev` for `HLE_BASED=1`); on a Mac, `brew install sdl2 sdl2_ttf`.

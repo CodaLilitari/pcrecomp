@@ -127,6 +127,7 @@ int (*hle_screen_compose_hook)(const uint8_t *px16, int pitch, int w, int h, uin
 /* A renderer's own picture at its own size, preferred over compose and the
  * overlay: XRGB8888, tightly packed, shown in the frame's place. */
 int (*hle_screen_picture_hook)(const uint32_t **px, int *w, int *h);
+int (*hle_screen_texture_hook)(void **texture, int *w, int *h);
 static uint32_t *g_hd;
 static size_t g_hd_n;
 /* The HD overlay (hle_screen_overlay_hook): a 2x ARGB layer blended over the
@@ -325,6 +326,33 @@ static void pace(void) {
     last_call = now;
     g_pace_k = k, g_pace_hz = hz;
 }
+/* A texture that is on the renderer's own card already (hle_screen_texture_hook),
+ * as one SDL can draw with; NULL when the renderer is another. */
+static int g_ren_card;                                    /* the renderer is on hle_sdlgpu_device() */
+static SDL_Texture *card_texture(void *texture, int w, int h) {
+#if HLE_SDL_GPU
+    static SDL_Texture *t;
+    static void *of;
+    static int tw, th;
+    if (t && of == texture && tw == w && th == h) return t;
+    if (t) SDL_DestroyTexture(t);
+    SDL_PropertiesID p = SDL_CreateProperties();
+    SDL_SetNumberProperty(p, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, SDL_PIXELFORMAT_XRGB8888);
+    SDL_SetNumberProperty(p, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STATIC);
+    SDL_SetNumberProperty(p, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, w);
+    SDL_SetNumberProperty(p, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, h);
+    SDL_SetPointerProperty(p, SDL_PROP_TEXTURE_CREATE_GPU_TEXTURE_POINTER, texture);
+    t = SDL_CreateTextureWithProperties(g_ren, p);
+    SDL_DestroyProperties(p);
+    of = texture, tw = w, th = h;
+    if (t) SDL_SetTextureBlendMode(t, SDL_BLENDMODE_NONE);
+    else fprintf(stderr, "[screen] the card's picture: %s\n", SDL_GetError());
+    return t;
+#else
+    (void)texture, (void)w, (void)h;
+    return NULL;
+#endif
+}
 /* flip: the game flipped, and this frame is shown, paced (pace). */
 static void present(int flip) {
     const uint8_t *px;
@@ -389,7 +417,10 @@ static void present(int flip) {
     int hd = 0, ov = 0, ovx = 0, ovy = 0, ovw = 0, ovh = 0;
     const uint32_t *pic = NULL;
     int pw = 0, ph = 0;
-    int have_pic = bpp == 16 && hle_screen_picture_hook && hle_screen_picture_hook(&pic, &pw, &ph) && pic && pw > 0 && ph > 0;
+    SDL_Texture *card = NULL;
+    void *ct = NULL;
+    if (g_ren_card && is_dd && bpp == 16 && hle_screen_texture_hook && hle_screen_texture_hook(&ct, &pw, &ph)) card = card_texture(ct, pw, ph);
+    int have_pic = card || (bpp == 16 && hle_screen_picture_hook && hle_screen_picture_hook(&pic, &pw, &ph) && pic && pw > 0 && ph > 0);
     if (!have_pic && bpp == 16 && hle_screen_overlay_hook) {        /* 1x base scaled on the GPU + an Nx overlay */
         if (g_ov_n < (size_t)w * h * 9) {              /* sized for the largest scale (3x) */
             free(g_ov); g_ov_n = (size_t)w * h * 9; g_ov = (uint32_t *)calloc(g_ov_n, 4);
@@ -403,12 +434,15 @@ static void present(int flip) {
     }
     int fmt = bpp == 16 && !hd && !have_pic ? SDL_PIXELFORMAT_RGB565 : SDL_PIXELFORMAT_RGB888;
     int tw = have_pic ? pw : hd ? 2 * w : w, th = have_pic ? ph : hd ? 2 * h : h;
-    if (!g_tex || g_tex_w != tw || g_tex_h != th || g_tex_fmt != fmt) {
+    if (!card && (!g_tex || g_tex_w != tw || g_tex_h != th || g_tex_fmt != fmt)) {
         if (g_tex) SDL_DestroyTexture(g_tex);
         g_tex = SDL_CreateTexture(g_ren, (Uint32)fmt, SDL_TEXTUREACCESS_STREAMING, tw, th);
         g_tex_w = tw, g_tex_h = th, g_tex_fmt = fmt;
     }
-    if (have_pic) {
+    SDL_Texture *tex = card ? card : g_tex;
+    if (card) {
+        /* it is there already */
+    } else if (have_pic) {
         SDL_UpdateTexture(g_tex, NULL, pic, tw * 4);
     } else if (hd) {
         SDL_UpdateTexture(g_tex, NULL, g_hd, tw * 4);
@@ -448,9 +482,9 @@ static void present(int flip) {
     if (g_bars && (g_dst.w < ww || g_dst.h < wh)) {     /* the bars: the picture, tiny then stretched, dark */
         if (!g_small) g_small = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_RGB888, SDL_TEXTUREACCESS_TARGET, 24, 15);
         if (g_small) {
-            SDL_SetTextureScaleMode(g_tex, SDL_ScaleModeLinear);
+            SDL_SetTextureScaleMode(tex, SDL_ScaleModeLinear);
             SDL_SetRenderTarget(g_ren, g_small);
-            SDL_RenderCopy(g_ren, g_tex, NULL, NULL);
+            SDL_RenderCopy(g_ren, tex, NULL, NULL);
             SDL_SetRenderTarget(g_ren, NULL);
             SDL_SetTextureScaleMode(g_small, SDL_ScaleModeLinear);
             SDL_SetTextureColorMod(g_small, 90, 90, 90);
@@ -467,15 +501,15 @@ static void present(int flip) {
         }
     }
     if (sharp && k >= 1 && g_pre && (tw * k != g_dst.w || th * k != g_dst.h)) {
-        SDL_SetTextureScaleMode(g_tex, SDL_ScaleModeNearest);
+        SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
         SDL_SetRenderTarget(g_ren, g_pre);
-        SDL_RenderCopy(g_ren, g_tex, NULL, NULL);
+        SDL_RenderCopy(g_ren, tex, NULL, NULL);
         SDL_SetRenderTarget(g_ren, NULL);
         SDL_SetTextureScaleMode(g_pre, SDL_ScaleModeLinear);
         SDL_RenderCopy(g_ren, g_pre, NULL, &g_dst);
     } else {
-        SDL_SetTextureScaleMode(g_tex, g_mode == 1 ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
-        SDL_RenderCopy(g_ren, g_tex, NULL, &g_dst);
+        SDL_SetTextureScaleMode(tex, g_mode == 1 ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+        SDL_RenderCopy(g_ren, tex, NULL, &g_dst);
     }
     if (ov) {                                            /* the Nx HD overlay (ov = N), over the scaled 1x picture */
         int ow = ov * w, oh = ov * h;
@@ -1208,7 +1242,14 @@ int hle_screen_open(const char *title, int fullscreen, int headless) {
      * framebuffer, which SDL hands to the canvas from the page's thread. */
     g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_SOFTWARE);
 #else
-    g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_PRESENTVSYNC);
+#if HLE_SDL_GPU
+    if (hle_sdlgpu_device()) {                           /* the enhanced picture's card (hle_d3d_enhanced_gpu) */
+        g_ren = SDL_CreateGPURenderer(hle_sdlgpu_device(), g_win);
+        if (g_ren) SDL_SetRenderVSync(g_ren, 1), g_ren_card = 1;
+        else fprintf(stderr, "[screen] no renderer on the card: %s\n", SDL_GetError());
+    }
+#endif
+    if (!g_ren) g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_PRESENTVSYNC);
     if (!g_ren) g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_SOFTWARE);
 #endif
     if (!g_ren) { fprintf(stderr, "[screen] renderer: %s\n", SDL_GetError()); return -1; }

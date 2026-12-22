@@ -20,18 +20,21 @@
  *     drawn target as it ends; a texture handle gives its pixels and key,
  *     a device its state, and a value that is neither gives nothing;
  *   - enhanced rendering draws the batch again at the size a host asks
- *     for, the CPU's drawing over it, the game's surface untouched.
+ *     for, the CPU's drawing over it, the game's surface untouched: in
+ *     software, and again on the graphics card where there is one.
  */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "win32hle.h"
 #include "host.h"
 #include "ddraw_int.h"
 
 static int fails;
-static void ok(const char *what, int cond) { if (!cond) { printf("FAIL %s\n", what); fails++; } }
+static const char *g_where = "";
+static void ok(const char *what, int cond) { if (!cond) { printf("FAIL %s%s\n", g_where, what); fails++; } }
 static uint32_t call(const char *name, int n, const uint32_t *a) { return hle_call_guest(hle_resolve(name), n, a); }
 static uint32_t vcall(int slot, int n, const uint32_t *a) { return hle_call_guest(MEM32(MEM32(a[0]) + 4u * (uint32_t)slot), n, a); }
 #define A(p) hle_va(p)
@@ -147,6 +150,30 @@ static void on_composite(uint32_t *px, int w, int h, int x_off, int mid_w,
             }
         }
     }
+}
+/* The same for a picture the card draws: painted into a layer over it. */
+static uint32_t g_comp_game;
+static int g_layer_all;
+static int on_layer(uint32_t *px, int w, int h, int x_off, int mid_w, uint32_t (*game)(int x, int y),
+                    const uint8_t *cpu2d_mask, int mask_w, int mask_h, int painted[4]) {
+    g_layer_all = painted[0] == 0 && painted[1] == 0 && painted[2] == w && painted[3] == h;
+    memset(px, 0, (size_t)w * (size_t)h * 4);
+    on_composite(px, w, h, x_off, mid_w, cpu2d_mask, mask_w, mask_h);
+    g_comp_game = game(0, 400);
+    return 2;
+}
+/* The enhanced checks run twice: in software, then on the graphics card, if
+ * there is one here (a software Vulkan will do). 0: there is none. */
+static int use_card(int card) {
+#ifdef _WIN32                                            /* the dummy driver has no Vulkan */
+    if (card) setenv("SDL_VIDEO_DRIVER", "windows", 1);
+#else
+    if (card) setenv("SDL_VIDEO_DRIVER", "offscreen", 1);
+#endif
+    if (card) setenv("HLE_GPU_ANY", "1", 0);
+    g_where = card ? "card: " : "";
+    int r = hle_d3d_enhanced_gpu(card);
+    return !card || r == 0;
 }
 static void lock_write16(uint32_t surf, int x, int y, uint16_t v) {
     uint32_t *sd = (uint32_t *)hle_alloc(108);
@@ -348,31 +375,34 @@ int main(void) {
      * drawing over it, the game's surface exactly as without it */
     const uint32_t *epx = NULL;
     int ew = 0, eh = 0;
-    ok("no enhanced frame before a size is asked", !hle_d3d_enhanced_frame(&epx, &ew, &eh, NULL));
-    hle_d3d_render_size(32, 32);
-    fill(rt, 0);
-    begin();
-    tlv(1, 1, 0xFFFF0000u, 0, 0), tlv(15, 1, 0xFFFF0000u, 0, 0), tlv(1, 15, 0xFFFF0000u, 0, 0), tlv(15, 15, 0xFFFF0000u, 0, 0);
-    ins(9, 16, 1), w32(2), w16(0), w16(0), w32(4), w32(0);
-    ins(8, 8, 3), state(9, 1), state(22, 1), state(1, 0);
-    ins(3, 8, 1), w16(0), w16(1), w16(2), w16(0);
-    ins(11, 0, 0);
-    run(4);
-    ok("the game's picture is as it was", at(rt, 3, 3) == 0xF800 && at(rt, 13, 13) == 0);
-    {                                                    /* one CPU pixel, after the batch, through Lock as a game writes */
-        uint32_t *sd = (uint32_t *)hle_alloc(108);
-        memset(sd, 0, 108);
-        sd[0] = 108;
-        uint32_t lk[5] = { rt, 0, A(sd), 1, 0 }, ul[2] = { rt, 0 };
-        ok("Lock", call("IDirectDrawSurface::Lock", 5, lk) == 0 && sd[9]);
-        ((uint16_t *)hle_ptr(sd[9] + 13u * sd[4]))[13] = 0x07E0;
-        call("IDirectDrawSurface::Unlock", 2, ul);
+    for (int card = 0; card < 2 && use_card(card); card++) {
+        ok("no enhanced frame before a size is asked", !hle_d3d_enhanced_frame(&epx, &ew, &eh, NULL));
+        hle_d3d_render_size(32, 32);
+        fill(rt, 0);
+        begin();
+        tlv(1, 1, 0xFFFF0000u, 0, 0), tlv(15, 1, 0xFFFF0000u, 0, 0), tlv(1, 15, 0xFFFF0000u, 0, 0), tlv(15, 15, 0xFFFF0000u, 0, 0);
+        ins(9, 16, 1), w32(2), w16(0), w16(0), w32(4), w32(0);
+        ins(8, 8, 3), state(9, 1), state(22, 1), state(1, 0);
+        ins(3, 8, 1), w16(0), w16(1), w16(2), w16(0);
+        ins(11, 0, 0);
+        run(4);
+        ok("the game's picture is as it was", at(rt, 3, 3) == 0xF800 && at(rt, 13, 13) == 0);
+        {                                                    /* one CPU pixel, after the batch, through Lock as a game writes */
+            uint32_t *sd = (uint32_t *)hle_alloc(108);
+            memset(sd, 0, 108);
+            sd[0] = 108;
+            uint32_t lk[5] = { rt, 0, A(sd), 1, 0 }, ul[2] = { rt, 0 };
+            ok("Lock", call("IDirectDrawSurface::Lock", 5, lk) == 0 && sd[9]);
+            ((uint16_t *)hle_ptr(sd[9] + 13u * sd[4]))[13] = 0x07E0;
+            call("IDirectDrawSurface::Unlock", 2, ul);
+        }
+        ok("an enhanced frame at the asked size", hle_d3d_enhanced_frame(&epx, &ew, &eh, NULL) && ew == 32 && eh == 32);
+        ok("the triangle drawn there too", epx[6 * 32 + 6] == 0xFFFF0000u && epx[7 * 32 + 7] == 0xFFFF0000u);
+        ok("the CPU's pixel over it, scaled", epx[26 * 32 + 26] == 0xFF00FF00u && epx[27 * 32 + 27] == 0xFF00FF00u);
+        ok("nothing where nothing was drawn", epx[20 * 32 + 20] == 0xFF000000u);
+        hle_d3d_render_size(0, 0);
     }
-    ok("an enhanced frame at the asked size", hle_d3d_enhanced_frame(&epx, &ew, &eh, NULL) && ew == 32 && eh == 32);
-    ok("the triangle drawn there too", epx[6 * 32 + 6] == 0xFFFF0000u && epx[7 * 32 + 7] == 0xFFFF0000u);
-    ok("the CPU's pixel over it, scaled", epx[26 * 32 + 26] == 0xFF00FF00u && epx[27 * 32 + 27] == 0xFF00FF00u);
-    ok("nothing where nothing was drawn", epx[20 * 32 + 20] == 0xFF000000u);
-    hle_d3d_render_size(0, 0);
+    use_card(0);
 
     /* a bad buffer: nothing past the end, no vertex never processed */
     fill(rt, 0);
@@ -396,7 +426,7 @@ int main(void) {
      * 2D stays centred in [160, 1120), blended batches read back centred CPU
      * 2D, the composite hook gets exact geometry + persistent cpu2d_mask,
      * pure-2D flips pillarbox cleanly, and wide-off 4:3 stays unchanged. */
-    {
+    for (int card = 0; card < 2 && use_card(card); card++) {
         uint32_t sm[4] = { g_dd, 640, 480, 16 };
         ok("SetDisplayMode 640x480x16", call("IDirectDraw::SetDisplayMode", 4, sm) == 0);
         uint32_t *u = (uint32_t *)hle_alloc(108);
@@ -432,7 +462,7 @@ int main(void) {
 
         hle_d3d_render_size(1280, 720);
         hle_d3d_render_wide(1);
-        hle_d3d_composite_hook(on_composite);
+        hle_d3d_composite_hook(on_composite), hle_d3d_layer_hook(on_layer);
         g_comp_calls = 0;
 
         /* Frame 1: left wing (-80..+40 red), right wing (600..720 blue),
@@ -490,6 +520,7 @@ int main(void) {
            g_comp_has_mask && g_comp_mw == 640 && g_comp_mh == 480 && g_comp_m_l400 == 1 && g_comp_m_r400 == 1 && g_comp_m_3d == 0);
         ok("composite hook painted plain side panels on cockpit row",
            epx[600 * 1280 + 50] == 0xFF203040u && epx[600 * 1280 + 1230] == 0xFF203040u);
+        ok("the layer hook can look at the game's picture, and paint all of the layer", !card || (g_comp_game == 0xFF00FF00u && g_layer_all));
 
         /* Frame 2 & Frame 3: static cockpit edges stay masked on frame 3 even
          * after double-buffer wrap where back already holds frame 1's pixels. */
@@ -583,7 +614,7 @@ int main(void) {
            g_comp_xoff == 0 && g_comp_midw == 1280 &&
            epx[800 * 1280 + 0] == 0xFF00FF00u && epx[800 * 1280 + 1279] == 0xFF00FF00u);
 
-        hle_d3d_composite_hook(NULL);
+        hle_d3d_composite_hook(NULL), hle_d3d_layer_hook(NULL);
         hle_d3d_render_size(0, 0);
         ok("enhanced_frame returns 0 when off", !hle_d3d_enhanced_frame(&epx, &ew, &eh, NULL));
 
