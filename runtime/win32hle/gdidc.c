@@ -236,6 +236,17 @@ const char *hle_font_file(const char *face, int bold, int italic) {
     const char *family = "Liberation Sans", *style = bold && italic ? "Bold Italic" : bold ? "Bold" : italic ? "Italic" : "Regular";
     if (!strncasecmp(face, "Times", 5) || !strcasecmp(face, "MS Serif") || !strcasecmp(face, "Georgia")) family = "Liberation Serif";
     else if (!strncasecmp(face, "Courier", 7) || !strcasecmp(face, "Fixedsys") || !strcasecmp(face, "Terminal")) family = "Liberation Mono";
+#ifdef _WIN32
+    /* Windows has the faces Liberation stands in for. */
+    static const char *const win[3][4] = { { "arial", "arialbd", "ariali", "arialbi" },
+                                           { "times", "timesbd", "timesi", "timesbi" },
+                                           { "cour", "courbd", "couri", "courbi" } };
+    const char *root = getenv("SystemRoot");
+    snprintf(path, sizeof path, "%s/Fonts/%s.ttf", root ? root : "C:/Windows",
+             win[strstr(family, "Serif") ? 1 : strstr(family, "Mono") ? 2 : 0][(bold ? 1 : 0) + (italic ? 2 : 0)]);
+    if (access(path, R_OK) == 0) return path;
+    (void)style;
+#else
     char cmd[256];
     snprintf(cmd, sizeof cmd, "fc-match -f '%%{file}' '%s:style=%s' 2>/dev/null", family, style);
     FILE *p = popen(cmd, "r");
@@ -245,6 +256,7 @@ const char *hle_font_file(const char *face, int bold, int italic) {
         path[n] = 0;
         if (n && access(path, R_OK) == 0) return path;
     }
+#endif
     static const char *const dirs[] = { "/usr/share/fonts/truetype/liberation/", "/usr/share/fonts/truetype/liberation2/",
                                         "/usr/share/fonts/liberation/", "/usr/share/fonts/liberation-sans/",
                                         "/usr/share/fonts/TTF/", "/usr/share/fonts/truetype/dejavu/" };

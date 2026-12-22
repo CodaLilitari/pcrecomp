@@ -8,12 +8,25 @@
 # RECOMP_MEM_BASE). Needs SDL2 and
 # SDL2_ttf for the target (README; on a Mac, Homebrew's sdl2 and sdl2_ttf), or
 # with HLE_SDL3=1, SDL3 and SDL3_ttf.
+#
+# HLE_WINDOWS=1 builds for 64-bit Windows with mingw-w64 (based), and runs
+# each program with HLE_RUN, "wine" from Linux. There is no pkg-config to ask
+# there: HLE_SDL_FLAGS is what compiles and links SDL.
 set -u
 if [ "${HLE_SDL3:-0}" = 1 ]; then SDL=sdl3 TTF=sdl3-ttf LSDL=SDL3 SDLV=-DHLE_SDL3; else SDL=sdl2 TTF=SDL2_ttf LSDL=SDL2 SDLV=; fi
 cd "$(dirname "$0")"
 CORE=$(ls *.c | grep -v _selftest.c)
 TMP=${TMPDIR:-/tmp}
-if [ "$(uname -s)" = Darwin ] || [ "${HLE_BASED:-0}" = 1 ]; then
+EXE= TESTF=
+if [ "${HLE_WINDOWS:-0}" = 1 ]; then
+  CC=${CC:-x86_64-w64-mingw32-gcc}
+  ARCH="-DRECOMP_MEM_BASE=${HLE_MEM_BASE:-0x100000000000ull} -Iwin -include posix.h"
+  LIBS="${HLE_SDL_FLAGS:?what compiles and links SDL for Windows} -lws2_32"
+  CORE="$CORE $(ls win/*.c)"
+  TESTF="-include selftest.h" EXE=.exe
+  TMP=$TMP/hle-windows
+  mkdir -p "$TMP"
+elif [ "$(uname -s)" = Darwin ] || [ "${HLE_BASED:-0}" = 1 ]; then
   CC=${CC:-cc}
   ARCH=${HLE_MEM_BASE:+-DRECOMP_MEM_BASE=$HLE_MEM_BASE}
   LIBS=$(pkg-config --cflags --libs $SDL $TTF)
@@ -64,7 +77,7 @@ OBJ=$(mktemp -d "$TMP/hle-obj.XXXXXX") || exit 1
 trap 'rm -rf "$OBJ"' EXIT
 # Compiling takes SDL's compiler flags only: clang warns about each -L and -l.
 SDLC=
-for f in $LIBS; do case $f in -L*|-l*|-Wl,*) ;; *) SDLC="$SDLC $f" ;; esac; done
+for f in $LIBS; do case $f in -L*|-l*|-Wl,*|*.a) ;; *) SDLC="$SDLC $f" ;; esac; done
 for c in $CORE ../cdda/cdda.c; do
   base=$(basename "$c" .c)
   # shellcheck disable=SC2086  # CFLAGS and SDLC are lists
@@ -74,10 +87,10 @@ wait
 if ls "$OBJ"/*.fail > /dev/null 2>&1; then cat "$OBJ"/*.fail; exit 1; fi
 fail=0
 for t in *_selftest.c; do
-  exe=$TMP/${t%.c}
-  # shellcheck disable=SC2086  # CFLAGS and LIBS are lists
-  if $CC $CFLAGS "$OBJ"/*.o "$t" $LIBS -lpthread -lm -o "$exe"; then
-    if SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy "$exe" > "$exe.out" 2>&1; then echo "ok    $t"; else echo "FAIL  $t"; tail -5 "$exe.out"; fail=1; fi
+  exe=$TMP/${t%.c}$EXE
+  # shellcheck disable=SC2086  # CFLAGS, TESTF, LIBS and HLE_RUN are lists
+  if $CC $CFLAGS $TESTF "$OBJ"/*.o "$t" $LIBS -lpthread -lm -o "$exe"; then
+    if SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ${HLE_RUN:-} "$exe" > "$exe.out" 2>&1; then echo "ok    $t"; else echo "FAIL  $t"; grep "FAIL" "$exe.out" || tail -5 "$exe.out"; fail=1; fi
   else
     echo "BUILD FAIL  $t"; fail=1
   fi

@@ -187,7 +187,11 @@ int main(void) {
     {
         char p[1024], q[1024];
         FILE *f;
+#ifdef _WIN32
+        system("rd /s /q \\tmp\\hleov 2>nul & md \\tmp\\hleov\\game\\maps \\tmp\\hleov\\mod");
+#else
         system("rm -rf /tmp/hleov && mkdir -p /tmp/hleov/game/maps /tmp/hleov/mod");
+#endif
         /* Paths come back resolved (macOS's /tmp is /private/tmp), and a
          * case-insensitive disk (APFS) finds a file by the spelling asked. */
         char root[4096], want[4200];                      /* realpath's buffer is PATH_MAX (fortified glibc checks) */

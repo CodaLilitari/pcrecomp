@@ -14,7 +14,7 @@
 #include "dlfcn.h"
 
 /* Every file binary, as on POSIX: the game's data, the PE image, saves. */
-__attribute__((constructor)) static void binary_files(void) { _set_fmode(_O_BINARY); }
+__attribute__((constructor)) static void binary_files(void) { _fmode = _O_BINARY; }   /* _set_fmode is the UCRT's alone */
 
 long sysconf(int name) {
     SYSTEM_INFO si;
@@ -51,6 +51,23 @@ ssize_t readlink(const char *path, char *buf, size_t n) {
     if (!len || len >= n) { errno = ENAMETOOLONG; return -1; }
     for (DWORD i = 0; i < len; i++) if (buf[i] == '\\') buf[i] = '/';
     return (ssize_t)len;               /* not terminated, as readlink's isn't */
+}
+
+/* Windows reads at an offset too, but moves the file's position there. */
+ssize_t pread(int fd, void *buf, size_t n, off_t at) {
+    __int64 was = _telli64(fd);
+    OVERLAPPED o = { .Offset = (DWORD)(uint64_t)at, .OffsetHigh = (DWORD)((uint64_t)at >> 32) };
+    DWORD got = 0;
+    if (!ReadFile((HANDLE)_get_osfhandle(fd), buf, n > 0x7FFFFFFFu ? 0x7FFFFFFFu : (DWORD)n, &got, &o) &&
+        GetLastError() != ERROR_HANDLE_EOF) { errno = EIO; return -1; }
+    if (was >= 0) _lseeki64(fd, was, SEEK_SET);
+    return (ssize_t)got;
+}
+
+int hle_win_replace(const char *from, const char *to) {
+    if (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING)) return 0;
+    errno = EACCES;
+    return -1;
 }
 
 int futimens(int fd, const struct timespec ts[2]) {

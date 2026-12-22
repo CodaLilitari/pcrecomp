@@ -6,6 +6,12 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- win32hle on 64-bit Windows, for a host that runs on Linux and Windows alike (OpenHellbender's), with
+  mingw-w64's GCC or zig's clang: BSD sockets on Winsock 2 (`win/sys/socket.h`, `win/socket.c`), so the
+  DirectPlay provider builds there unchanged; Arial, Times New Roman and Courier New for the guest's
+  text; a `pread` that leaves the file's position alone. `HLE_WINDOWS=1 build_selftests.sh` builds the
+  selftests with mingw-w64 and runs them, under Wine from Linux: 27 of 27 pass. Hellbender's replays
+  give the same pictures and the same data there as on Linux.
 - win32hle: SDL3, beside SDL2. `hle_sdl.h` and `hle_ttf.h` take the place of SDL's headers: the window,
   input, sound and text code stays as it was, in SDL2's names, and built with `HLE_SDL3` it runs on SDL3
   and SDL3_ttf. `HLE_SDL3=1 build_selftests.sh` builds the selftests that way; all 27 pass on both, in
@@ -1114,6 +1120,10 @@ From #9. Found bringing Nocturne (Terminal Reality, Watcom C/C++32) in game.
 - recomp32 on Windows with GCC or clang: `RECOMP_WEAK` and `RECOMP_SHARED_DATA` are `selectany`, as with
   MSVC. A weak variable there is a copy in every object file, with no word from the linker, so what one
   file of the lift set the others did not see (16 variables, 103 copies each, in Hellbender's).
+- win32hle on Windows: `WritePrivateProfileStringA` saves. It writes a new file and renames it over the
+  old one, which Windows' `rename` refuses, so every setting a game changed was lost. And a mod's
+  overlay finds its files under a drive (`C:/...`). Both were failures of the selftests, which had not
+  been run there.
 - win32hle, flat hosts (32-bit): pages the guest asks for "anywhere", its thread stacks among them, come
   from under 2 GB, as on Windows and as the based layout has it. The kernel's own choice is just under
   4 GB, and a guest can tell: Hellbender's steering (`0x4944C0`) adds a local it never set, a stack

@@ -118,6 +118,16 @@ Not here: guest SEH and C++ exceptions (`RaiseException` ends the run),
 DirectX past DirectX 6's DirectDraw and Direct3D and DirectSound 1, Direct3D
 lighting and multitexturing, and drawing anything through GDI but text.
 
+## On Windows
+
+The layer builds for 64-bit Windows too, for a host that runs on Linux and
+Windows alike, with mingw-w64's GCC or with zig (`zig cc -target
+x86_64-windows-gnu`), not with MSVC. `win/` has the POSIX it uses: compile
+every file of the layer and of the host with `-include posix.h` and
+`runtime/win32hle/win` on the include path, add `win/*.c`, and link
+`ws2_32` and pthreads. The guest's memory is based (`RECOMP_MEM_BASE`).
+OpenHellbender's `CMakeLists.txt` is an example.
+
 ## Building the selftests
 
 ```
@@ -129,6 +139,8 @@ drivers: no display or sound card needed): on Linux under gcc `-m32` (flat),
 on a Mac 64-bit (based), and `HLE_BASED=1` builds a 64-bit Linux host the
 same way; `HLE_MEM_BASE=0x100000000000ull` with either puts the guest's memory
 at that fixed address. `HLE_SDL3=1` with any of these builds them on SDL3 and
-SDL3_ttf. Prereqs on Debian/Ubuntu: `dpkg --add-architecture i386; apt
+SDL3_ttf. `HLE_WINDOWS=1` builds them for 64-bit Windows with mingw-w64 and
+runs each with `HLE_RUN` (`wine`, from Linux); `HLE_SDL_FLAGS` says what
+compiles and links SDL there. Prereqs on Debian/Ubuntu: `dpkg --add-architecture i386; apt
 install gcc-multilib libsdl2-dev:i386 libsdl2-ttf-dev:i386` (`libsdl2-dev
 libsdl2-ttf-dev` for `HLE_BASED=1`); on a Mac, `brew install sdl2 sdl2_ttf`.

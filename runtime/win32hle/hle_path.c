@@ -204,6 +204,12 @@ static int under(const char *path, const char *dir) {
 /* Lexically canonicalize an absolute POSIX path without resolving symlinks.
  * This is used for overlay prefix classification, not filesystem isolation. */
 static int normalize_absolute(const char *path, char *out, size_t n) {
+#ifdef _WIN32                                              /* "C:/...": the drive, then the same */
+    if (path && path[0] && path[1] == ':' && n > 2) {
+        out[0] = path[0], out[1] = ':';
+        return normalize_absolute(path + 2, out + 2, n - 2);
+    }
+#endif
     if (!path || path[0] != '/' || !n) return 0;
     if (snprintf(out, n, "/") >= (int)n) return 0;
     const char *p = path;

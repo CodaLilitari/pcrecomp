@@ -9,6 +9,9 @@
  */
 #pragma once
 #ifdef _WIN32
+#ifndef __USE_MINGW_ANSI_STDIO
+#define __USE_MINGW_ANSI_STDIO 1             /* printf's %zu and the like, with the older msvcrt.dll too */
+#endif
 #include <stdlib.h>
 #include <stdint.h>
 #include <time.h>
@@ -30,6 +33,9 @@ char *hle_win_getcwd(char *buf, size_t n);          /* '/' separators, as realpa
 #define getcwd hle_win_getcwd
 #define HLE_HOST_ABS(p) ((p)[0] == '/' || ((p)[0] && (p)[1] == ':'))
 ssize_t readlink(const char *path, char *buf, size_t n);   /* "/proc/self/exe" only */
+ssize_t pread(int fd, void *buf, size_t n, off_t at);
+int hle_win_replace(const char *from, const char *to);   /* rename, over a file that is there */
+#define HLE_REPLACE_FILE hle_win_replace
 
 #define UTIME_OMIT ((1l << 30) - 2l)
 int futimens(int fd, const struct timespec ts[2]);   /* access, write */

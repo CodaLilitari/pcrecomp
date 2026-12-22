@@ -717,6 +717,9 @@ static void k_GetPrivateProfileIntA(void) {              /* (sec,key,def,file) *
     RET(ini_get(file, sec, key, buf, sizeof buf) ? (uint32_t)atoi(buf) : A32(2), 4);
 }
 /* WritePrivateProfileStringA: the key set in place, added, or deleted. */
+#ifndef HLE_REPLACE_FILE                     /* put a file in another's place (win/posix.h: Windows' rename does not) */
+#define HLE_REPLACE_FILE(from, to) rename((from), (to))
+#endif
 static void k_WritePrivateProfileStringA(void) {         /* (sec,key,val,file) */
     const char *sec = ASTR(0), *key = ASTR(1), *val = ASTR(2), *file = ASTR(3);
     if (!file || !sec) RET(1, 4);                        /* a NULL section only flushes Windows' cache */
@@ -784,7 +787,7 @@ static void k_WritePrivateProfileStringA(void) {         /* (sec,key,val,file) *
         FILE *g = fopen(tmp, "wb");
         ok = g && fwrite(o, 1, (size_t)(w - o), g) == (size_t)(w - o);
         if (g) ok &= fclose(g) == 0;
-        ok = ok && rename(tmp, path) == 0;
+        ok = ok && HLE_REPLACE_FILE(tmp, path) == 0;
         if (!ok) remove(tmp);
     }
     free(o), free(t);
@@ -923,9 +926,6 @@ static void k_MapViewOfFile(void) {                      /* (hMap, access, offHi
     /* no mmap of a file at an address: the view is a copy (writes to it do
      * not reach the file) */
     (void)prot;
-#ifdef _WIN32                    /* mingw has no pread */
-#define pread(fd, p, n, at) (lseek((fd), (at), SEEK_SET) < 0 ? -1 : read((fd), (p), (unsigned)(n)))
-#endif
     for (size_t done = 0; m->fd >= 0 && done < len;) {
         ssize_t r = pread(m->fd, (uint8_t *)hle_ptr(va) + done, len - done, (off_t)(off + done));
         if (r <= 0) break;
