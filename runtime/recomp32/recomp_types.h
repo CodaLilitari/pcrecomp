@@ -1507,10 +1507,22 @@ RECOMP_WEAK void (*recomp_trap_hook)(uint32_t code, uint32_t va);
 /* A lifted RECOMP_ITAIL is always followed by a return (lift32, generate),
  * so the call may return for it: clang's musttail makes it a jump, which wasm
  * needs (-mtail-call) and native code gets anyway. The registers are already
- * out, so skipping the caller's RECOMP_REGS_IN/OUT changes nothing. */
+ * out, so skipping the caller's RECOMP_REGS_IN/OUT changes nothing.
+ *
+ * But not in a body with an exception frame. Its RECOMP_EH_LEAVE stands
+ * between the call and the return: jumped over, it left the frame in the
+ * runtime's list with the host stack it lay on given back, and a later
+ * recomp_eh_pop followed whatever was written there since. (Hellbender built
+ * with clang ended so after a game saved under Direct3D: sub_004C7185, MFC's
+ * window procedure, leaves by such a jump.) RECOMP_EH_FRAME says so by its own
+ * recomp_body_has_frame, which hides this one. */
+enum { recomp_body_has_frame = 0 };
 #if defined(__clang__) && defined(__has_attribute)
 #if __has_attribute(musttail)
-#define RECOMP_TAIL_CALL(fn) __attribute__((musttail)) return (fn)()
+#define RECOMP_TAIL_CALL(fn) do { \
+    if (!recomp_body_has_frame) __attribute__((musttail)) return (fn)(); \
+    (fn)(); RECOMP_REGS_IN(); \
+} while (0)
 #endif
 #endif
 #ifndef RECOMP_TAIL_CALL
@@ -1593,6 +1605,7 @@ void recomp_eh_resume(recomp_ehframe_t* f, uint32_t resume);
  * indirect call or jump to an address that has no dispatch entry; the miss
  * goes to recomp_eh_jump_hook, which longjmps here. */
 #define RECOMP_EH_FRAME(off_, list_)                                          \
+    enum { recomp_body_has_frame = 1 };   /* RECOMP_ITAIL comes back */       \
     recomp_ehframe_t _ehf;                                                    \
     _ehf.entry_esp = g_esp;                                                   \
     _ehf.func = g_cur_func;                                                   \

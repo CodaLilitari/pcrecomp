@@ -1117,6 +1117,12 @@ From #6. Found running SimCity 2000
 From #9. Found bringing Nocturne (Terminal Reality, Watcom C/C++32) in game.
 
 ### Fixed
+- recomp32: `RECOMP_ITAIL` in a body with an exception frame, under clang. There it is a `musttail`
+  jump, and the body's `RECOMP_EH_LEAVE` after it was never reached: the frame stayed in the runtime's
+  list after its stack was given back, until a later pop read what had been written there since. It is
+  a call that comes back now, in those bodies only. MFC's window procedure leaves by such a jump, so
+  Hellbender built with zig crashed after a game was saved under Direct3D; GCC and MSVC were not
+  affected. `itail_selftest.c`.
 - recomp32 on Windows with GCC or clang: `RECOMP_WEAK` and `RECOMP_SHARED_DATA` are `selectany`, as with
   MSVC. A weak variable there is a copy in every object file, with no word from the linker, so what one
   file of the lift set the others did not see (16 variables, 103 copies each, in Hellbender's).
