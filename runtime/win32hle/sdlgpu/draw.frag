@@ -1,13 +1,14 @@
 #version 450
 // d3d_raster.c's shade(), as vulkan/d3d.frag: stage 0's colour and alpha
 // operations, colour key, alpha test, specular and fog, the texture read
-// texel by texel as the software renderer reads it.
+// texel by texel as the software renderer reads it, or smooth: with its
+// mipmaps, by the card's own filter.
 layout(location = 0) in vec4 dif;
 layout(location = 1) in vec4 spec;
 layout(location = 2) in vec2 uv;
 layout(location = 0) out vec4 col;
 // a: tex, colorkey, bilinear, wrap_u; b: wrap_v, colorop, colorarg1, colorarg2;
-// c: alphaop, alphaarg1, alphaarg2, alphatest; d: alphafunc, specular, fog, 0;
+// c: alphaop, alphaarg1, alphaarg2, alphatest; d: alphafunc, specular, fog, smooth;
 // fogc.w: alpharef
 layout(set = 3, binding = 0) uniform U { ivec4 a; ivec4 b; ivec4 c; ivec4 d; vec4 tf; vec4 fogc; } u;
 layout(set = 2, binding = 0) uniform sampler2D tx;
@@ -35,7 +36,10 @@ int wrap(int i, int n, bool w) { if (w) { i %= n; return i < 0 ? i + n : i; } re
 void main() {
     vec4 tex = vec4(1);
     bool has = u.a.x != 0, ck = u.a.y != 0;
-    if (has) {
+    if (has && u.d.w != 0) {
+        tex = texture(tx, uv);                             // a keyed texel is transparent black in it
+        if (ck && tex.w < 0.5) discard;
+    } else if (has) {
         ivec2 sz = textureSize(tx, 0);
         int w = sz.x, h = sz.y;
         bool wu = u.a.w != 0, wv = u.b.x != 0;

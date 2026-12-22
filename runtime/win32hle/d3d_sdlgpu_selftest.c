@@ -232,6 +232,90 @@ int main(void) {
     random_triangles(&st, 4);
     check("and between frames", 3, 4 * one);
 
+    /* Smooth textures. Near, the card's filter and the software's are one. */
+    begin_state(&st);
+    st.bilinear = 1;
+    hle_d3d_texture_smooth(1);
+    for (int t = 0; t < 4; t++)
+        for (int wrap = 0; wrap < 2; wrap++) {
+            char what[64];
+            clear_both(0, 0, W, H, 1, 0xFF405060u, 1);
+            st.tex = &tex[t], st.wrap_u = st.wrap_v = wrap, st.colorkey = t == 0;
+            for (int i = 0; i < 10; i++) {
+                rvert_t v[3] = { corner(), corner(), corner() };
+                for (int k = 0; k < 3; k++) v[k].rhw = 1, v[k].u = v[k].u * .1f + .9f * (float)wrap, v[k].v *= .1f;
+                float area = (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[1].y - v[0].y) * (v[2].x - v[0].x);
+                if (fabsf(area) > 9000) both(&st, v, 0);         /* none so thin that it takes a smaller level */
+            }
+            snprintf(what, sizeof what, "smooth texture %d, near, %s", t, wrap ? "wrapped" : "clamped");
+            check(what, 6, 4 * one);
+        }
+    {
+        /* Far away: a board of single black and white texels is grey, everywhere. */
+        static surf_t board;
+        surface(&board, 64, 64, 32, 0xFF0000, 0xFF00, 0xFF, 0);
+        for (int i = 0; i < 64 * 64; i++) ((uint32_t *)(void *)board.px)[i] = (i ^ i / 64) & 1 ? 0xFFFFFFu : 0;
+        begin_state(&st);
+        st.tex = &board, st.bilinear = 1;
+        static const int at[6][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+        rvert_t v[6];
+        for (int i = 0; i < 6; i++)
+            v[i] = (rvert_t){ 100.f + 9.f * (float)at[i][0], 100.f + 9.f * (float)at[i][1], 0, 1, 1, 1, 1, 1, 0, 0, 0, 1, (float)at[i][0], (float)at[i][1] };
+        int grey[2] = { 0, 0 };
+        for (int smooth = 0; smooth < 2; smooth++) {
+            hle_d3d_texture_smooth(smooth);
+            clear_both(0, 0, W, H, 1, 0xFF000000u, 1);
+            both(&st, v, 0), both(&st, v + 3, 0);
+            hle_d3d_enh->finish(NULL, NULL);
+            hle_d3d_enh->read(got);
+            for (int y = 100; y < 109; y++) for (int x = 100; x < 109; x++) { int g = (int)(got[y * W + x] & 0xFF); grey[smooth] += g > 112 && g < 144; }
+        }
+        ok("a board far away is grey when smooth", grey[1] == 81);
+        ok("and flickers when not", grey[0] < 60);
+
+        /* A picture of the host's in its place, smooth without the setting. */
+        static uint32_t pic[200 * 100];
+        hle_d3d_texture_smooth(0);
+        for (int i = 0; i < 200 * 100; i++) pic[i] = 0xFF2060A0u;
+        board.pic = pic, board.pic_w = 200, board.pic_h = 100, board.gen++;
+        clear_both(0, 0, W, H, 1, 0xFF000000u, 1);
+        both(&st, v, 0), both(&st, v + 3, 0);
+        for (int i = 0; i < 200 * 100; i++) pic[i] = 0xFFFFFFFFu;     /* the host is done with it, before the frame is */
+        hle_d3d_enh->finish(NULL, NULL), hle_d3d_enh->read(got);
+        ok("the host's picture in a texture's place", (got[104 * W + 104] & 0xFFFFFF) == 0x2060A0u);
+        ok("while the software keeps the game's", (((uint32_t *)(void *)target.px)[104 * W + 104] & 0xFFFFFF) != 0x2060A0u);
+        static const uint32_t dot = 0xFF80FF20u;             /* the smallest there is, with no smaller ones under it */
+        board.pic = &dot, board.pic_w = board.pic_h = 1, board.gen++;
+        both(&st, v, 0), both(&st, v + 3, 0);
+        hle_d3d_enh->finish(NULL, NULL), hle_d3d_enh->read(got);
+        ok("one of a single pixel", (got[104 * W + 104] & 0xFFFFFF) == 0x80FF20u);
+        static uint32_t glass[4] = { 0x80200000u, 0x80200000u, 0x80200000u, 0x80200000u };   /* half there, a dark red */
+        board.pic = glass, board.pic_w = board.pic_h = 2, board.gen++;
+        st.blend = 1, st.srcblend = 2, st.dstblend = 6;
+        clear_both(0, 0, W, H, 1, 0xFF6090C0u, 1);
+        both(&st, v, 0), both(&st, v + 3, 0);
+        hle_d3d_enh->finish(NULL, NULL), hle_d3d_enh->read(got);
+        uint32_t p = got[104 * W + 104];
+        ok("one with an alpha", abs((int)(p >> 16 & 0xFF) - 0x40) < 3 && abs((int)(p >> 8 & 0xFF) - 0x48) < 3 && abs((int)(p & 0xFF) - 0x60) < 3);
+        clear_both(0, 0, W, H, 1, 0xFF6090C0u, 1);
+        both(&st, v, 0), both(&st, v + 3, 0);            /* and in the same frame, beside it: by the source's alpha, and solid */
+        for (int i = 0; i < 6; i++) v[i].x += 20;
+        st.srcblend = 5;
+        both(&st, v, 0), both(&st, v + 3, 0);
+        for (int i = 0; i < 6; i++) v[i].x += 20;
+        st.blend = 0;
+        both(&st, v, 0), both(&st, v + 3, 0);
+        for (int i = 0; i < 6; i++) v[i].x -= 40;
+        hle_d3d_enh->finish(NULL, NULL), hle_d3d_enh->read(got);
+        p = got[104 * W + 124];
+        ok("the same by the source's alpha", got[104 * W + 104] == got[104 * W + 105] && abs((int)(p >> 16 & 0xFF) - 0x40) < 3 && abs((int)(p & 0xFF) - 0x60) < 3);
+        ok("and solid: its colours, whatever the alpha", (got[104 * W + 144] & 0xFFFFFF) == 0x200000u && (got[104 * W + 104] >> 16 & 0xFF) > 0x3C);
+        board.pic = NULL, board.gen++;
+        clear_both(0, 0, W, H, 1, 0xFF405060u, 1);
+        both(&st, v, 0), both(&st, v + 3, 0);
+        check("and the game's own again", 3, 12 * one);
+    }
+
     /* The CPU's drawing over it, scaled, by whole target pixels: here at 5 : 2 and off centre. */
     {
         enum { PW = 100, PH = 96 };

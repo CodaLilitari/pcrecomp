@@ -456,6 +456,21 @@ void hle_d3d_composite_hook(hle_d3d_composite_fn fn);
  * batch on. */
 int hle_d3d_enhanced_gpu(int samples);
 struct SDL_GPUDevice *hle_sdlgpu_device(void);        /* the card's device, or NULL */
+/* Textures on the card. Smooth ones have mipmaps and the card's own filter, up
+ * to 16 samples along a slant, so what is far away no longer shimmers; without
+ * (the default) they are read texel by texel, as the software reads them. */
+void hle_d3d_texture_smooth(int on);
+/* A picture of the host's own on the card, of any size, in the place of a
+ * texture (its DirectDraw surface): always smooth. The software, and the
+ * game's own picture, keep the game's. The pixels are 0xAARRGGBB, the colours
+ * not multiplied by the alpha: where the game draws the texture solid they show
+ * as they are, and where it blends it the alpha counts, also with D3DBLEND_ONE,
+ * for which the game's own colours are black where it is see-through. They stay
+ * the host's, and as they are until the texture has another, or NULL for none. */
+void hle_d3d_texture_picture(uint32_t surface, const uint32_t *argb, int w, int h);
+/* IDirect3DTexture::Load has put new pixels into a texture, and the picture it
+ * had went with the old ones: the moment to give it one. */
+extern void (*hle_d3d_texture_load_hook)(uint32_t surface);
 /* In place of the composite hook for a picture the card draws, which is never
  * in memory: the host paints a layer that goes over it. px: w x h, for it to
  * keep from frame to frame, 0 where the picture shows and 0xFFRRGGBB over it;

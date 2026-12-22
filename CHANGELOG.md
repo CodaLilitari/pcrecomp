@@ -6,6 +6,14 @@ versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- win32hle d3d: smooth textures, and a host's own pictures in their place, in the enhanced picture on
+  the graphics card. `hle_d3d_texture_smooth(1)` gives every texture mipmaps and the card's filter, 16
+  samples along a slant; without it they are read texel by texel, as before. `hle_d3d_texture_picture`
+  puts an ARGB picture of any size in the place of a texture, by its surface, and
+  `hle_d3d_texture_load_hook` says when `IDirect3DTexture::Load` has filled one. How the game draws the
+  texture decides what the picture's alpha is for: solid, nothing; with `D3DBLEND_ONE`, its colours are
+  multiplied by it first, as the game's own are. The game's own picture and its data are unchanged, and
+  `d3d_sdlgpu_selftest.c` has the checks.
 - win32hle d3d: the enhanced picture on the graphics card (`d3d_sdlgpu.c`), through SDL3's GPU interface
   on Vulkan, on Linux and Windows. A host built with `HLE_SDL3` (SDL 3.4 or later) calls
   `hle_d3d_enhanced_gpu(samples)` before `hle_screen_open`. What `hle_d3d_render_size` had drawn in

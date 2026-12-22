@@ -13,6 +13,10 @@
  * game's has 5 or 6. The fragment shader (sdlgpu/draw.frag) is d3d_raster.c's
  * shade(), so both draw alike; blending and the depth test are the card's.
  *
+ * Textures are read texel by texel, as the software does, or smooth: with
+ * mipmaps and the card's own filter (hle_d3d_texture_smooth), and so are the
+ * host's own pictures in their place (hle_d3d_texture_picture).
+ *
  * With antialiasing the target has 2, 4 or 8 samples a pixel. The CPU's
  * pictures cover whole pixels.
  *
@@ -31,6 +35,8 @@
 #include "hle_sdl.h"
 
 const d3d_enh_t *hle_d3d_enh;
+static int g_smooth;                                     /* every texture with mipmaps, not only the host's pictures */
+void hle_d3d_texture_smooth(int on) { g_smooth = on != 0; }
 
 #if !HLE_SDL_GPU
 int hle_d3d_enhanced_gpu(int samples) {
@@ -47,6 +53,7 @@ struct SDL_GPUDevice *hle_sdlgpu_device(void) { return NULL; }
 static SDL_GPUDevice *g_dev;
 static SDL_GPUShader *g_vs, *g_fs_draw, *g_fs_pixels;
 static SDL_GPUSampler *g_sampler;
+static SDL_GPUSampler *g_filter[2][2];                   /* a smooth texture's, by wrap_u and wrap_v */
 static SDL_GPUTexture *g_white, *g_nokey;                /* bound when a draw has no texture, or no key */
 static SDL_GPUSampleCount g_samples = SDL_GPU_SAMPLECOUNT_1, g_asked = SDL_GPU_SAMPLECOUNT_1;   /* the target's, and the next one's */
 
@@ -70,11 +77,13 @@ typedef struct { uint8_t pixels, line, nocolor, blend, src, dst, ztest, zwrite, 
 typedef struct {
     pkey_t k;
     SDL_GPUTexture *tx, *key;
+    SDL_GPUSampler *filter;                              /* a smooth texture's; NULL: read as texels */
     SDL_Rect clip;
     uint32_t first, count;                               /* its vertices */
     union { gu_t draw; gp_t pixels; } u;
 } cmd_t;
-typedef struct { SDL_GPUTexture *tx; const void *px; size_t at; int x, y, w, h, bpp; bool cycle; } up_t;   /* px, or at in g_stage */
+/* On its way up: px, or at in g_stage, or in a buffer of its own. mips: the levels under it come from it. */
+typedef struct { SDL_GPUTexture *tx; const void *px; size_t at; int x, y, w, h, bpp; bool cycle, mips; SDL_GPUTransferBuffer *own; } up_t;
 
 static gv_t *g_vert;   static size_t g_nvert, g_capvert;
 static cmd_t *g_cmd;   static size_t g_ncmd, g_capcmd;
@@ -103,29 +112,81 @@ static SDL_GPUTexture *texture_new(SDL_GPUTextureFormat f, SDL_GPUTextureUsageFl
     if (!t) fprintf(stderr, "[gpu] a %dx%d texture: %s\n", w, h, SDL_GetError());
     return t;
 }
+static SDL_GPUTexture *texture_mipped(int w, int h) {
+    int levels = 1;
+    while ((w > h ? w : h) >> levels) levels++;
+    SDL_GPUTextureCreateInfo c = { SDL_GPU_TEXTURETYPE_2D, FORMAT, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+                                   (Uint32)w, (Uint32)h, 1, (Uint32)levels, SDL_GPU_SAMPLECOUNT_1, 0 };
+    SDL_GPUTexture *t = SDL_CreateGPUTexture(g_dev, &c);
+    if (!t) fprintf(stderr, "[gpu] a %dx%d texture with mipmaps: %s\n", w, h, SDL_GetError());
+    return t;
+}
 /* Pixels on their way up, rows of w together: copied here, now. */
 static uint8_t *stage(SDL_GPUTexture *t, int x, int y, int w, int h, int bpp, bool cycle) {
     size_t n = ((size_t)w * (size_t)h * (size_t)bpp + 15) & ~(size_t)15;
     ROOM(g_stage, g_nstage, g_capstage, n);
     ROOM(g_up, g_nup, g_capup, 1);
-    g_up[g_nup++] = (up_t){ t, NULL, g_nstage, x, y, w, h, bpp, cycle };
+    g_up[g_nup++] = (up_t){ t, NULL, g_nstage, x, y, w, h, bpp, cycle, false, NULL };
     g_nstage += n;
     return g_stage + g_nstage - n;
+}
+/* A picture of the host's, copied now too, and into a buffer that goes when
+ * the frame is sent: a level's worth of them is more than g_xfer should keep.
+ * by_alpha: its colours multiplied by the alpha. */
+static void picture_up(SDL_GPUTexture *t, const uint32_t *px, int w, int h, bool cycle, int by_alpha) {
+    size_t n = (size_t)w * (size_t)h * 4;
+    SDL_GPUTransferBufferCreateInfo c = { SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, (Uint32)n, 0 };
+    SDL_GPUTransferBuffer *b = SDL_CreateGPUTransferBuffer(g_dev, &c);
+    uint32_t *m = b ? (uint32_t *)SDL_MapGPUTransferBuffer(g_dev, b, false) : NULL;
+    if (!m) {
+        fprintf(stderr, "[gpu] a %dx%d picture could not be sent: %s\n", w, h, SDL_GetError());
+        if (b) SDL_ReleaseGPUTransferBuffer(g_dev, b);
+        return;
+    }
+    if (!by_alpha) memcpy(m, px, n);
+    else for (size_t i = 0; i < n / 4; i++) {
+        uint32_t p = px[i], a = p >> 24, rb = (p & 0xFF00FF) * a + 0x800080, g = (p >> 8 & 0xFF) * a + 0x80;
+        rb = (rb + (rb >> 8 & 0xFF00FF)) >> 8 & 0xFF00FF, g = (g + (g >> 8)) & 0xFF00;      /* each / 255, rounded */
+        m[i] = a << 24 | rb | g;
+    }
+    SDL_UnmapGPUTransferBuffer(g_dev, b);
+    ROOM(g_up, g_nup, g_capup, 1);
+    g_up[g_nup++] = (up_t){ t, NULL, 0, 0, 0, w, h, 4, cycle, w > 1 || h > 1, b };
 }
 
 /* ---- textures ----
  * d3d_raster.c's ARGB copy of a surface goes up when it is first drawn with,
  * and again when it has changed: over the old one, or beside it when this
- * frame has drawn with that already. */
-typedef struct { SDL_GPUTexture *tx, *key; uint32_t gen; int w, h; unsigned frame; } tex_t;   /* a surf_t's gpu */
-static tex_t *texture_of(surf_t *s) {
+ * frame has drawn with that already. A smooth one goes up with its keyed
+ * texels (its holes) as transparent black, which is what the filter is to blend
+ * with. A host's picture in the game's place goes up as it is, or, for a draw
+ * that adds the texture's colour whole and takes from what is behind by the
+ * alpha (by_alpha), already multiplied, as the game's own is. */
+typedef struct { SDL_GPUTexture *tx, *key; uint32_t gen; int w, h, smooth, holes, by_alpha; const uint32_t *pic; unsigned frame; } tex_t;   /* a surf_t's gpu */
+static tex_t *texture_of(surf_t *s, int by_alpha) {
     tex_t *t = (tex_t *)s->gpu;
     if (!t) s->gpu = t = (tex_t *)calloc(1, sizeof *t);
     if (!t) hle_fatal("no memory for a texture's record");
-    if (!t->tx || t->gen != s->argb_gen || t->w != s->w || t->h != s->h) {
+    int w = s->pic ? s->pic_w : s->w, h = s->pic ? s->pic_h : s->h, smooth = g_smooth || s->pic;
+    by_alpha = by_alpha && s->pic;
+    if (smooth && (!t->tx || !t->smooth || t->gen != s->argb_gen || t->pic != s->pic || t->w != w || t->h != h || t->by_alpha != by_alpha)) {
+        bool over = t->tx && t->smooth && t->w == w && t->h == h && t->frame != g_frame;
+        if (!over) {
+            later(t->tx), later(t->key);
+            t->tx = texture_mipped(w, h), t->key = NULL;
+        }
+        if (t->tx && s->pic) picture_up(t->tx, s->pic, w, h, over, by_alpha);
+        else if (t->tx) {
+            uint32_t *px = (uint32_t *)(void *)stage(t->tx, 0, 0, w, h, 4, over);
+            for (size_t i = 0; i < (size_t)w * (size_t)h; i++) px[i] = s->keyed[i] ? 0 : s->argb[i];
+            g_up[g_nup - 1].mips = w > 1 || h > 1;
+        }
+        t->gen = s->argb_gen, t->w = w, t->h = h, t->smooth = 1, t->pic = s->pic, t->by_alpha = by_alpha;
+        t->holes = memchr(s->keyed, 1, (size_t)s->w * (size_t)s->h) != NULL;
+    } else if (!smooth && (!t->tx || t->smooth || t->gen != s->argb_gen || t->w != s->w || t->h != s->h)) {
         size_t n = (size_t)s->w * (size_t)s->h;
         int keyed = memchr(s->keyed, 1, n) != NULL;
-        bool over = t->tx && t->w == s->w && t->h == s->h && t->frame != g_frame && !t->key == !keyed;
+        bool over = t->tx && !t->smooth && t->w == s->w && t->h == s->h && t->frame != g_frame && !t->key == !keyed;
         if (!over) {
             later(t->tx), later(t->key);
             t->tx = texture_new(FORMAT, SDL_GPU_TEXTUREUSAGE_SAMPLER, s->w, s->h, SDL_GPU_SAMPLECOUNT_1);
@@ -136,7 +197,7 @@ static tex_t *texture_of(surf_t *s) {
             uint8_t *k = stage(t->key, 0, 0, s->w, s->h, 1, over);
             for (size_t i = 0; i < n; i++) k[i] = s->keyed[i] ? 255 : 0;
         }
-        t->gen = s->argb_gen, t->w = s->w, t->h = s->h;
+        t->gen = s->argb_gen, t->w = s->w, t->h = s->h, t->smooth = 0, t->pic = NULL, t->by_alpha = 0;
     }
     t->frame = g_frame;
     return t;
@@ -192,10 +253,11 @@ static int draw_with(const rstate_t *st, int line) {
         (!st->tex || ((tex_t *)st->tex->gpu)->gen == st->tex->argb_gen)) return 1;
     SDL_Rect clip;
     if (!in_target(&clip, st->clip_l, st->clip_t, st->clip_r, st->clip_b)) return 0;
-    tex_t *t = st->tex ? texture_of(st->tex) : NULL;
+    tex_t *t = st->tex ? texture_of(st->tex, st->blend && st->srcblend == 2) : NULL;
     cmd_t *c = command();
     c->clip = clip;
     if (t) c->tx = t->tx, c->key = t->key;
+    if (t && t->smooth) c->filter = g_filter[st->wrap_u != 0][st->wrap_v != 0];
     pkey_t *k = &c->k;
     k->line = (uint8_t)line;
     if (st->blend) {
@@ -205,10 +267,10 @@ static int draw_with(const rstate_t *st, int line) {
     }
     if (st->zbuf && st->zenable) k->ztest = 1, k->zwrite = st->zwrite != 0, k->zfunc = (uint8_t)st->zfunc, g_use_z = 1;
     c->u.draw = (gu_t){
-        { t && t->tx, st->colorkey && t && t->key, st->bilinear, st->wrap_u },
+        { t && t->tx, st->colorkey && t && (t->smooth ? t->holes : t->key != NULL), st->bilinear, st->wrap_u },
         { st->wrap_v, st->colorop, st->colorarg1, st->colorarg2 },
         { st->alphaop, st->alphaarg1, st->alphaarg2, st->alphatest },
-        { st->alphafunc, st->specular, st->fog, 0 },
+        { st->alphafunc, st->specular, st->fog, t && t->smooth },
         { st->tfactor[0], st->tfactor[1], st->tfactor[2], st->tfactor[3] },
         { st->fog_r, st->fog_g, st->fog_b, st->alpharef } };
     g_last = *st, g_last_ok = 1;
@@ -330,6 +392,7 @@ static SDL_GPUBuffer *g_vb;            static size_t g_vb_size;
 static SDL_GPUTransferBuffer *g_xfer;  static size_t g_xfer_size;
 static void reset_frame(void) {
     for (size_t i = 0; i < g_njunk; i++) SDL_ReleaseGPUTexture(g_dev, g_junk[i]);
+    for (size_t i = 0; i < g_nup; i++) if (g_up[i].own) SDL_ReleaseGPUTransferBuffer(g_dev, g_up[i].own);
     g_njunk = g_nvert = g_ncmd = g_nup = g_nstage = 0;
     g_npic = 0, g_last_ok = 0, g_frame++;
 }
@@ -337,7 +400,7 @@ static void reset_frame(void) {
 static int send_up(SDL_GPUCommandBuffer *cb) {
     size_t verts = (g_nvert * sizeof(gv_t) + 15) & ~(size_t)15, total = verts + g_nstage;
     for (size_t i = 0; i < g_nup; i++) if (g_up[i].px) g_up[i].at = total - verts, total += (size_t)g_up[i].w * (size_t)g_up[i].h * (size_t)g_up[i].bpp;
-    if (!total) return 1;
+    if (!total && !g_nup) return 1;
     if (total > g_xfer_size) {
         if (g_xfer) SDL_ReleaseGPUTransferBuffer(g_dev, g_xfer);
         SDL_GPUTransferBufferCreateInfo c = { SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, (Uint32)(total * 3 / 2), 0 };
@@ -350,12 +413,14 @@ static int send_up(SDL_GPUCommandBuffer *cb) {
         g_vb = SDL_CreateGPUBuffer(g_dev, &c);
         g_vb_size = g_vb ? c.size : 0;
     }
-    uint8_t *m = g_xfer ? (uint8_t *)SDL_MapGPUTransferBuffer(g_dev, g_xfer, true) : NULL;
-    if (!m || (verts && !g_vb)) return 0;
-    if (g_nvert) memcpy(m, g_vert, g_nvert * sizeof(gv_t));
-    if (g_nstage) memcpy(m + verts, g_stage, g_nstage);
-    for (size_t i = 0; i < g_nup; i++) if (g_up[i].px) memcpy(m + verts + g_up[i].at, g_up[i].px, (size_t)g_up[i].w * (size_t)g_up[i].h * (size_t)g_up[i].bpp);
-    SDL_UnmapGPUTransferBuffer(g_dev, g_xfer);
+    if (total) {
+        uint8_t *m = g_xfer ? (uint8_t *)SDL_MapGPUTransferBuffer(g_dev, g_xfer, true) : NULL;
+        if (!m || (verts && !g_vb)) return 0;
+        if (g_nvert) memcpy(m, g_vert, g_nvert * sizeof(gv_t));
+        if (g_nstage) memcpy(m + verts, g_stage, g_nstage);
+        for (size_t i = 0; i < g_nup; i++) if (g_up[i].px) memcpy(m + verts + g_up[i].at, g_up[i].px, (size_t)g_up[i].w * (size_t)g_up[i].h * (size_t)g_up[i].bpp);
+        SDL_UnmapGPUTransferBuffer(g_dev, g_xfer);
+    }
     SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(cb);
     if (g_nvert) {
         SDL_GPUTransferBufferLocation from = { g_xfer, 0 };
@@ -364,11 +429,12 @@ static int send_up(SDL_GPUCommandBuffer *cb) {
     }
     for (size_t i = 0; i < g_nup; i++) {
         const up_t *u = &g_up[i];
-        SDL_GPUTextureTransferInfo from = { g_xfer, (Uint32)(verts + u->at), (Uint32)u->w, (Uint32)u->h };
+        SDL_GPUTextureTransferInfo from = { u->own ? u->own : g_xfer, u->own ? 0 : (Uint32)(verts + u->at), (Uint32)u->w, (Uint32)u->h };
         SDL_GPUTextureRegion to = { u->tx, 0, 0, (Uint32)u->x, (Uint32)u->y, 0, (Uint32)u->w, (Uint32)u->h, 1 };
         SDL_UploadToGPUTexture(p, &from, &to, u->cycle);
     }
     SDL_EndGPUCopyPass(p);
+    for (size_t i = 0; i < g_nup; i++) if (g_up[i].mips) SDL_GenerateMipmapsForGPUTexture(cb, g_up[i].tx);
     return 1;
 }
 static void run(SDL_GPURenderPass *p, SDL_GPUCommandBuffer *cb, const cmd_t *c, size_t n, int z, int plain) {
@@ -381,7 +447,7 @@ static void run(SDL_GPURenderPass *p, SDL_GPUCommandBuffer *cb, const cmd_t *c, 
         if (!want) continue;
         if (want != bound) SDL_BindGPUGraphicsPipeline(p, bound = want);
         if (memcmp(&clip, &c->clip, sizeof clip)) SDL_SetGPUScissor(p, &c->clip), clip = c->clip;
-        SDL_GPUTextureSamplerBinding tx[2] = { { c->tx ? c->tx : g_white, g_sampler }, { c->key ? c->key : g_nokey, g_sampler } };
+        SDL_GPUTextureSamplerBinding tx[2] = { { c->tx ? c->tx : g_white, c->filter ? c->filter : g_sampler }, { c->key ? c->key : g_nokey, g_sampler } };
         SDL_BindGPUFragmentSamplers(p, 0, tx, c->k.pixels ? 1 : 2);
         if (c->k.pixels) SDL_PushGPUFragmentUniformData(cb, 0, &c->u.pixels, sizeof c->u.pixels);
         else SDL_PushGPUFragmentUniformData(cb, 0, &c->u.draw, sizeof c->u.draw);
@@ -396,7 +462,7 @@ static void layer_up(const uint32_t *px, const int *painted) {
     if (!g_layer || (!all && (!painted || !in_target(&r, painted[0], painted[1], painted[2], painted[3])))) return;
     if (r.w == g_w && r.h == g_h) {
         ROOM(g_up, g_nup, g_capup, 1);
-        g_up[g_nup++] = (up_t){ g_layer, px, 0, 0, 0, g_w, g_h, 4, true };
+        g_up[g_nup++] = (up_t){ g_layer, px, 0, 0, 0, g_w, g_h, 4, true, false, NULL };
         return;
     }
     uint8_t *up = stage(g_layer, r.x, r.y, r.w, r.h, 4, false);
@@ -533,24 +599,36 @@ int hle_d3d_enhanced_gpu(int samples) {
         SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_VERBOSE_BOOLEAN, getenv("HLE_GPU_DEBUG") != NULL);
         /* A Vulkan that is itself software is slower than d3d_raster.c. */
         SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_REQUIRE_HARDWARE_ACCELERATION_BOOLEAN, getenv("HLE_GPU_ANY") == NULL);
-        /* None of these is used, here or by SDL's renderer: more cards will do. */
+        /* None of these is used, here or by SDL's renderer: more cards will do.
+         * Samples along a slant are asked for, and done without where there are none. */
         SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false);
         SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, false);
         SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN, false);
-        SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, false);
-        g_dev = SDL_CreateGPUDeviceWithProperties(p);
+        int slant = 1;
+        for (; !g_dev && slant >= 0; slant--) {
+            SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, slant != 0);
+            g_dev = SDL_CreateGPUDeviceWithProperties(p);
+        }
+        slant++;                                         /* the one it was made with */
         SDL_DestroyProperties(p);
         if (!g_dev) { fprintf(stderr, "[gpu] no graphics card for it (%s): drawing in software\n", SDL_GetError()); return -1; }
         SDL_GPUSamplerCreateInfo sc;
         SDL_zero(sc);                                    /* nearest; the shaders read texels, none at an edge */
         sc.address_mode_u = sc.address_mode_v = sc.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
         g_sampler = SDL_CreateGPUSampler(g_dev, &sc);
+        sc.min_filter = sc.mag_filter = SDL_GPU_FILTER_LINEAR, sc.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+        sc.max_lod = 16, sc.enable_anisotropy = slant != 0, sc.max_anisotropy = slant ? 16 : 1;
+        for (int i = 0; i < 4; i++) {
+            sc.address_mode_u = i & 2 ? SDL_GPU_SAMPLERADDRESSMODE_REPEAT : SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+            sc.address_mode_v = i & 1 ? SDL_GPU_SAMPLERADDRESSMODE_REPEAT : SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+            g_filter[i >> 1][i & 1] = SDL_CreateGPUSampler(g_dev, &sc);
+        }
         g_vs = shader(spv_gpu_draw_vert, sizeof spv_gpu_draw_vert, SDL_GPU_SHADERSTAGE_VERTEX, 0);
         g_fs_draw = shader(spv_gpu_draw_frag, sizeof spv_gpu_draw_frag, SDL_GPU_SHADERSTAGE_FRAGMENT, 2);
         g_fs_pixels = shader(spv_gpu_pixels_frag, sizeof spv_gpu_pixels_frag, SDL_GPU_SHADERSTAGE_FRAGMENT, 1);
         g_white = texture_new(FORMAT, SDL_GPU_TEXTUREUSAGE_SAMPLER, 1, 1, SDL_GPU_SAMPLECOUNT_1);
         g_nokey = texture_new(SDL_GPU_TEXTUREFORMAT_R8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, 1, 1, SDL_GPU_SAMPLECOUNT_1);
-        if (!g_sampler || !g_vs || !g_fs_draw || !g_fs_pixels || !g_white || !g_nokey) {
+        if (!g_sampler || !g_filter[0][0] || !g_filter[0][1] || !g_filter[1][0] || !g_filter[1][1] || !g_vs || !g_fs_draw || !g_fs_pixels || !g_white || !g_nokey) {
             fprintf(stderr, "[gpu] %s: drawing in software\n", SDL_GetError());
             SDL_DestroyGPUDevice(g_dev);
             g_dev = NULL;

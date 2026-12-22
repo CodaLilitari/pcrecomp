@@ -354,6 +354,14 @@ static void tx_QueryInterface(void) {                    /* the texture, or the 
 }
 static void tx_GetHandle(void) { if (A32(2)) MEM32(A32(2)) = A32(0); RET(D3D_OK, 3); }   /* the handle is the object */
 static void tx_PaletteChanged(void) { RET(D3D_OK, 3); }
+void (*hle_d3d_texture_load_hook)(uint32_t surface);
+void hle_d3d_texture_picture(uint32_t surface, const uint32_t *argb, int w, int h) {
+    surf_t *s = hle_dd_surf(surface);
+    if (!s || (argb && (w < 1 || h < 1))) return;
+    flush();                                             /* what is drawn already has the old one */
+    s->pic = argb, s->pic_w = argb ? w : 0, s->pic_h = argb ? h : 0;
+    s->gen++;
+}
 static void tx_Load(void) {                              /* (this, source texture): copy its pixels, every level */
     flush();
     surf_t *d = hle_dd_surf(TEX(A32(0))->surface), *s = A32(1) ? hle_dd_surf(TEX(A32(1))->surface) : NULL;
@@ -364,7 +372,9 @@ static void tx_Load(void) {                              /* (this, source textur
         d->ck_src = s->ck_src, d->ck_lo = s->ck_lo, d->ck_hi = s->ck_hi;
         d->gen++;
         if (s->palette && !d->palette) d->palette = s->palette, MEM32(s->palette + 4)++;
+        d->pic = NULL;
     }
+    if (hle_d3d_texture_load_hook) hle_d3d_texture_load_hook(TEX(A32(0))->surface);
     RET(D3D_OK, 2);
 }
 /* IDirectDrawSurface::QueryInterface's answer for IID_IDirect3DTexture2,
