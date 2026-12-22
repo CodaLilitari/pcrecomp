@@ -1027,11 +1027,9 @@ static void confine_update(void) {
 #ifdef __APPLE__
     mac_confine(want ? &r : NULL);
 #else
-    /* Not under gamescope: SDL holds the mouse in a rectangle with XFixes
-     * pointer barriers, which gamescope's Xwayland refuses (BadValue from
-     * CreatePointerBarrier), and Xlib's default error handler ends the game
-     * as a battle starts. gamescope gives the game the whole screen anyway;
-     * the grab below still keeps the mouse in the window. */
+    /* Not under gamescope: its Xwayland refuses the barriers SDL holds the
+     * mouse with (survive_x_errors), and it gives the game the whole screen
+     * anyway; the grab below still keeps the mouse in the window. */
     static int gamescope = -1;
     if (gamescope < 0) gamescope = getenv("GAMESCOPE_WAYLAND_DISPLAY") != NULL;
     if (!gamescope) {
@@ -1185,6 +1183,44 @@ static void primary_changed(void) {
     present(flip);
 }
 
+/* Xlib ends the program at any error the X server sends. SDL holds the mouse
+ * in a window with XFixes pointer barriers, and the server refuses one that
+ * lies left of the screen or above it, where a window that sticks out there
+ * has it (BadValue); gamescope's refuses all. The game goes on without it. */
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+typedef struct {                                         /* Xlib.h's XErrorEvent */
+    int type;
+    void *display;
+    unsigned long resource, serial;
+    unsigned char error, request, minor;
+} x_error_t;
+typedef int (*x_handler_t)(void *display, x_error_t *);
+static int x_error(void *display, x_error_t *e) {
+    static int said;
+    (void)display;
+    if (said < 8) said++, fprintf(stderr, "[screen] the X server refused request %d.%d, error %d\n", e->request, e->minor, e->error);
+    return 0;
+}
+static void survive_x_errors(void) {
+    const char *driver = SDL_GetCurrentVideoDriver();
+    if (!driver || strcmp(driver, "x11")) return;
+    void *lib = SDL_LoadObject("libX11.so.6");           /* the one SDL has open; it stays */
+    x_handler_t (*set)(x_handler_t) = lib ? (x_handler_t (*)(x_handler_t))SDL_LoadFunction(lib, "XSetErrorHandler") : NULL;
+    if (set) set(x_error);
+}
+#endif
+
+/* 1280 x 960, or as much of it as the desktop has room for, with the window's
+ * frame and a task bar. */
+static void first_size(int *w, int *h) {
+    int dw, dh;
+    *w = 1280, *h = 960;
+    if (!hle_screen_desktop(&dw, &dh) || (dw >= *w + 32 && dh >= *h + 96)) return;
+    *h = dh - 96 < (dw - 32) * 3 / 4 ? dh - 96 : (dw - 32) * 3 / 4;
+    if (*h < 480) *h = 480;
+    *w = *h * 4 / 3;
+}
+
 int hle_screen_open(const char *title, int fullscreen, int headless) {
     g_headless = headless, g_fullscreen = fullscreen;
     hle_set_pump_hook(hle_screen_pump);
@@ -1199,7 +1235,12 @@ int hle_screen_open(const char *title, int fullscreen, int headless) {
      * no longer offers the Space.) */
     SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) { fprintf(stderr, "[screen] SDL: %s\n", SDL_GetError()); return -1; }
-    g_win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 960,
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+    survive_x_errors();
+#endif
+    int w, h;
+    first_size(&w, &h);
+    g_win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h,
                              SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0)
                              | (hle_screen_gl == 2 ? SDL_WINDOW_VULKAN : hle_screen_gl ? SDL_WINDOW_OPENGL : 0));
     if (!g_win) { fprintf(stderr, "[screen] window: %s\n", SDL_GetError()); return -1; }
