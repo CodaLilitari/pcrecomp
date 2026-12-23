@@ -1200,7 +1200,18 @@ static void warp(int x, int y) {
     if (!g_win || !g_ren || g_rel || g_dst.w <= 0 || w <= 0 || h <= 0) return;   /* relative: there is no pointer to move */
     int py = y + g_src_bar_h;
     SDL_Rect p = to_points((SDL_Rect){ g_dst.x + x * g_dst.w / w, g_dst.y + py * g_dst.h / h, 0, 0 });
+#if !defined(__EMSCRIPTEN__) && SDL_VERSION_ATLEAST(2, 0, 18)
+    /* On X11 SDL moves no pointer that its barriers hold in a rectangle, and
+     * does not say so (X11_WarpMouse): let go of it for the moment. */
+    const char *driver = SDL_GetCurrentVideoDriver();
+    const SDL_Rect *set = driver && !strcmp(driver, "x11") ? SDL_GetWindowMouseRect(g_win) : NULL;
+    SDL_Rect held = set ? *set : (SDL_Rect){ 0, 0, 0, 0 };
+    if (set) SDL_SetWindowMouseRect(g_win, NULL);
     SDL_WarpMouseInWindow(g_win, p.x, p.y);
+    if (set) SDL_SetWindowMouseRect(g_win, &held);
+#else
+    SDL_WarpMouseInWindow(g_win, p.x, p.y);
+#endif
 }
 
 /* The game drew into the primary. On the window's thread, show it (present
