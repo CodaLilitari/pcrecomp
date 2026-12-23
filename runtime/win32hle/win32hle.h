@@ -372,6 +372,10 @@ extern void (*hle_dd_primary_hook)(void);            /* the primary's pixels or 
 int  hle_dd_flipping(void);                          /* 1 inside that hook for a Flip: a frame to show, each one */
 int  hle_dd_surface_pixels(uint32_t obj, uint8_t **px, int *w, int *h, int *pitch, int *bpp);   /* 0: not a surface */
 void hle_dsound_set_master(float gain);              /* 0 mutes */
+/* Everything that sounds stops where it is (buffers, waveOut, CD audio, a
+ * host's streams), and goes on from there: for a host's own pause. A game
+ * that waits for a sound's end meanwhile waits as long. */
+void hle_sound_hold(int on);
 int  hle_dsound_buffer_gains(uint32_t buffer, float *l, float *r);   /* a buffer's (or its 3D interface's) left and right gains, for tests */
 /* A host's answer to IDirectDrawSurface::QueryInterface for an interface the
  * surface does not serve itself (a Direct3D texture, a device): the object
@@ -504,6 +508,7 @@ int  hle_cdda_open(const char *cue_path);             /* 1 if >= 1 audio track *
 int  hle_cdda_find(const char *dir);                  /* 1 if a *.cue with audio opened */
 void hle_cdda_close(void);
 void hle_cdda_tick(void);                             /* feed audio stream + post MM_MCINOTIFY */
+void hle_cdda_gain(float gain);                       /* how loud the CD is, 1 as recorded: for a host's own volume */
 /* Host-supplied joystick / gamepad state for WINMM joyGet* (winmm.c). */
 typedef struct {
     uint32_t x, y, z, r, u, v;
@@ -580,6 +585,29 @@ typedef struct hle_menu_item {
 } hle_menu_item_t;
 void hle_screen_menu(const hle_menu_item_t *items, int n, void (*chosen)(int id));
 int  hle_screen_menu_open(void);
+/* A host's own layer over the finished picture, for menus of its own: draw()
+ * is called at each pump, after the picture has been scaled and before it is
+ * shown, with the window's size in pixels; picture is the game's as it was
+ * scaled from, and at its place in the window (both NULL while the game shows
+ * nothing), for a layer that shows it dimmed or blurred, and must be left as
+ * it was found, with the renderer's target. event() gets each event first and returns nonzero for the ones it
+ * takes. What it leaves goes its usual way, a key let go among them, or the
+ * window's close: the game must not be left with a key held down. pointer(),
+ * if there is one, says whether the arrow is seen. The mouse is let go while
+ * a layer is shown. The game goes on below it; a host that wants it to stand
+ * still pumps until its menu is done (hle_screen_pump), on the game's thread,
+ * where all three are called. NULL takes the layer away. No-op headless. */
+union SDL_Event;
+struct SDL_Renderer;
+struct SDL_Texture;
+struct SDL_Rect;
+typedef struct hle_screen_layer {
+    int  (*event)(const union SDL_Event *e);
+    void (*draw)(struct SDL_Renderer *r, struct SDL_Texture *picture, const struct SDL_Rect *at, int w, int h);
+    int  (*pointer)(void);
+} hle_screen_layer_t;
+void hle_screen_layer(const hle_screen_layer_t *layer);
+int  hle_screen_layer_open(void);
 int  hle_screen_desktop(int *w, int *h);  /* the display's size (logical on a Mac); 0 headless */
 /* The display modes DirectDraw offers (ddraw.c), smallest first, with a
  * display of dw x dh among them (0 x 0: none); returns how many. */

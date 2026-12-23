@@ -494,6 +494,7 @@ static int             g_cdda_loaded;
 static int             g_mci_open;
 static int             g_mci_paused;
 static int             g_cdda_stream = -1;
+static float           g_cdda_gain = 1.0f;
 static uint32_t        g_mci_fmt = MCI_FORMAT_MSF;
 static uint32_t        g_mci_notify;
 static uint32_t        g_cdda_clock_ms;
@@ -511,7 +512,14 @@ static void cdda_close_stream_locked(void) {
 static void cdda_ensure_stream_locked(void) {
     if (g_cdda_stream < 0) {
         g_cdda_stream = hle_audio_stream_open(CDDA_RATE, 2);
+        hle_audio_stream_gain(g_cdda_stream, g_cdda_gain);
     }
+}
+void hle_cdda_gain(float gain) {
+    pthread_mutex_lock(&g_cdda_mu);
+    g_cdda_gain = gain;
+    hle_audio_stream_gain(g_cdda_stream, gain);
+    pthread_mutex_unlock(&g_cdda_mu);
 }
 
 static void *cdda_pump_thread(void *arg) {

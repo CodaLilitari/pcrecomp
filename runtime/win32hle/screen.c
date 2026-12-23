@@ -90,6 +90,8 @@ static void settings_changed(void) {
 }
 static void menu_draw(void);
 static int g_menu_depth;                                 /* hle_screen_menu's levels open; 0: closed */
+static const hle_screen_layer_t *g_layer;                /* hle_screen_layer: the host's own, over it all */
+static void layer_draw(SDL_Texture *picture);
 /* macOS full screen (a window over the display, not a Space of its own):
  * the Dock and the menu bar hidden while the game is the active app
  * (NSApplicationPresentationHideDock | HideMenuBar), not only covered by the
@@ -365,10 +367,18 @@ static void present(int flip) {
      * (a message box): nobody could answer one that is not seen. */
     int box = hle_ui_paint_enabled() && hle_ui_paint_has_dialog() && hle_ui_present_frame(&px, &w, &h, &pitch, &bpp, &seq);
     int is_dd = !box && hle_dd_frame(&px, &w, &h, &pitch, &bpp, &pal, &seq);
-    if (!box && !is_dd && !hle_ui_present_frame(&px, &w, &h, &pitch, &bpp, &seq)) return;
     uint32_t now = hle_ticks_ms();
+    if (!box && !is_dd && !hle_ui_present_frame(&px, &w, &h, &pitch, &bpp, &seq)) {
+        if (!g_layer || now - g_last_present < 15) return;
+        g_last_present = now;                            /* the layer alone: the game shows nothing yet */
+        SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);
+        SDL_RenderClear(g_ren);
+        layer_draw(NULL);
+        SDL_RenderPresent(g_ren);
+        return;
+    }
     g_src_w = w, g_src_h = h, g_src_bar_h = is_dd ? 0 : hle_ui_paint_menu_bar_height();
-    if (!flip && seq == g_shown_seq && now - g_last_present < 250) return;
+    if (!flip && !g_layer && seq == g_shown_seq && now - g_last_present < 250) return;
     if (!flip && now - g_last_present < 15) return;
     g_shown_seq = seq, g_last_present = now;
     if (hle_screen_frame_hook) hle_screen_frame_hook(px, w, h, pitch, bpp);
@@ -539,6 +549,7 @@ static void present(int flip) {
         }
         SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_NONE);
     }
+    if (g_layer) layer_draw(tex);
     if (g_menu_depth) menu_draw();
     if (flip) pace();
     SDL_RenderPresent(g_ren);
@@ -587,8 +598,9 @@ static void update_cursor(void) {
     static int was_shown = 0;
     static uint32_t was_handle;
     static SDL_Cursor *made;
-    int show = g_menu_depth || (hle_screen_cursor_hook && hle_screen_cursor_hook());
-    uint32_t handle = g_menu_depth ? 0 : hle_current_cursor();   /* over a menu, the system arrow */
+    int show = g_menu_depth ? 1 : g_layer ? !g_layer->pointer || g_layer->pointer()
+             : hle_screen_cursor_hook && hle_screen_cursor_hook();
+    uint32_t handle = g_menu_depth || g_layer ? 0 : hle_current_cursor();   /* over a menu, the system arrow */
     if (show == was_shown && (!show || handle == was_handle)) return;
     if (show && handle != was_handle) {
         const hle_cursor_image_t *img = hle_cursor_image(handle);
@@ -601,6 +613,20 @@ static void update_cursor(void) {
     if (show != was_shown) SDL_ShowCursor(show ? SDL_ENABLE : SDL_DISABLE);
     fprintf(stderr, "[screen] cursor: %s\n", !show ? "drawn by the game" : made ? "the game's, from its resources" : "the system arrow");
     was_shown = show;
+}
+
+/* ---- a host's own layer (hle_screen_layer) ---- */
+void hle_screen_layer(const hle_screen_layer_t *layer) {
+    if (!g_ren) return;                                  /* headless, or the host draws the window itself */
+    g_layer = layer;
+    if (layer) g_menu_depth = 0;
+    g_shown_seq = ~0u;
+}
+int hle_screen_layer_open(void) { return g_layer != NULL; }
+static void layer_draw(SDL_Texture *picture) {
+    int w, h;
+    SDL_GetRendererOutputSize(g_ren, &w, &h);
+    g_layer->draw(g_ren, picture, picture ? &g_dst : NULL, w, h);
 }
 
 /* ---- the popup menu (hle_screen_menu) ----
@@ -882,7 +908,7 @@ static SDL_Rect to_points(SDL_Rect r) {
  * draws its own cursor, from its messages or DirectInput, and those stop at
  * the window's edge; the desktop's pointer would go on past it, and a click
  * there would land on another window. It is let go when the window loses
- * focus, while the popup menu is open, or on Ctrl+Cmd (Ctrl+Win, Ctrl+Super);
+ * focus, while a menu is open, or on Ctrl+Cmd (Ctrl+Win, Ctrl+Super);
  * a click in the window takes it back. A host turns it off with
  * hle_screen_confine. */
 #if defined(__APPLE__)
@@ -994,7 +1020,7 @@ static void confine_update(void) {
     static int held;
     static SDL_Rect at;
     if (!g_win || !g_ren) return;
-    int want = g_confine && !g_released && !g_menu_depth && g_dst.w > 0 && g_dst.h > 0
+    int want = g_confine && !g_released && !g_menu_depth && !g_layer && g_dst.w > 0 && g_dst.h > 0
                && !(g_confine == 2 && hle_screen_cursor_hook && hle_screen_cursor_hook())
                && (SDL_GetWindowFlags(g_win) & SDL_WINDOW_INPUT_FOCUS);
     SDL_Rect r = want ? to_points(g_dst) : (SDL_Rect){ 0, 0, 0, 0 };
@@ -1063,6 +1089,7 @@ void hle_screen_pump(void) {
             else if (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) fprintf(stderr, "[input] button %d %s at %d,%d\n", e.button.button, e.type == SDL_MOUSEBUTTONDOWN ? "down" : "up", e.button.x, e.button.y);
         }
 #endif
+        if (g_layer && g_layer->event(&e)) continue;
         if (g_menu_depth && menu_event(&e)) continue;
         if (g_menu_eat_up && e.type == SDL_MOUSEBUTTONUP) { g_menu_eat_up = 0; continue; }
         switch (e.type) {

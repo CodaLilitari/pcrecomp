@@ -62,6 +62,8 @@ static float g_master = 1.0f;
 static uint64_t g_mix_at;       /* when the last mix ran (SDL's counter) */
 static int g_mix_frames;        /* ...and how many output frames it made */
 void hle_dsound_set_master(float gain) { g_master = gain; }
+static int g_hold;              /* hle_sound_hold */
+void hle_sound_hold(int on) { __atomic_store_n(&g_hold, on != 0, __ATOMIC_RELAXED); }
 static dsbuf *buf_of(uint32_t self);
 int hle_dsound_buffer_gains(uint32_t buffer, float *l, float *r) {
     pthread_mutex_lock(&g_mix);
@@ -165,6 +167,10 @@ static void mix(void *ud, Uint8 *stream, int len) {
     (void)ud;
     int frames = len / 4;
     static float acc[2 * 8192];
+    static int was_held;
+    int hold = __atomic_load_n(&g_hold, __ATOMIC_RELAXED), stops = hold && !was_held, starts = !hold && was_held;
+    was_held = hold;
+    if (hold && !stops) { memset(stream, 0, (size_t)len); return; }   /* everything stays where it has got to */
     if (frames > 8192) frames = 8192;
     memset(acc, 0, sizeof(float) * 2 * (size_t)frames);
     pthread_mutex_lock(&g_mix);
@@ -202,6 +208,7 @@ static void mix(void *ud, Uint8 *stream, int len) {
     int16_t *out = (int16_t *)stream;
     for (int k = 0; k < 2 * frames; k++) {
         float v = acc[k] * g_master * 32767.0f;
+        if (stops || starts) v *= (float)(stops ? frames - k / 2 : k / 2) / (float)frames;   /* no click */
         out[k] = (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);
     }
 }
