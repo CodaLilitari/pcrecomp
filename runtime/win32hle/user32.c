@@ -174,7 +174,11 @@ void hle_set_screen_size(int w, int h) {
 }
 
 #define HWND_OF(i) (0x00010000u | ((uint32_t)(i) << 4))
+/* A handle cut to its low 16 bits is still that window's, as on Windows NT,
+ * and the window hears of itself by the whole one: Hellbender gives MCI its
+ * own so, for the notice that starts a disc's track again. */
 static win_t *W(uint32_t h) {
+    if (h - 1u < 0xFFFFu) h |= 0x00010000u;
     if ((h & 0xFFFF000Fu) != 0x00010000u) return NULL;
     uint32_t i = (h - 0x00010000u) >> 4;
     return i < MAX_WIN && g_win[i].used && g_win[i].hwnd == h ? &g_win[i] : NULL;
@@ -220,6 +224,7 @@ static void deliver_sent(void) {
 uint32_t hle_send(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
     win_t *x = W(h);
     if (!x) return 0;
+    h = x->hwnd;
     if (!x->thread || x->thread == hle_thread_id()) return call_proc(x->proc, h, m, w, l);
     int i = 0;
     while (i < MAX_SENT && g_sent[i].state) i++;
@@ -269,7 +274,7 @@ static void q_push_to(uint32_t h, uint32_t m, uint32_t w, uint32_t l, uint32_t t
 }
 static void q_push(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
     win_t *x = W(h == 0xFFFFu ? hle_first_hwnd() : h);   /* HWND_BROADCAST: the top-level windows, the game's */
-    q_push_to(h, m, w, l, x ? x->thread : 0);
+    q_push_to(x && h != 0xFFFFu ? x->hwnd : h, m, w, l, x ? x->thread : 0);
 }
 void hle_post_message(uint32_t hwnd, uint32_t message, uint32_t wParam, uint32_t lParam) {
     if (message == WM_QUIT) { g_quit = 1, g_quit_code = wParam; return; }
@@ -800,7 +805,7 @@ static uint32_t dispatch(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
     }
     win_t *x = W(h);
     if (!x) return 0;
-    uint32_t r = call_proc(x->proc, h, m, w, l);
+    uint32_t r = call_proc(x->proc, x->hwnd, m, w, l);
     if (m == WM_PAINT && (x = W(h)) && x->inval && x->kind != K_GUEST) x->inval = 0;
     return r;
 }
