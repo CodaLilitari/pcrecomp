@@ -80,6 +80,10 @@ int main(void) {
     pump();
     ok("gone: not asked and not drawn", g_events == 2 && g_draws == draws && (hle_input_vk('C') & 0x80));
 
+    /* the number pad's keys have the arrows' scan codes */
+    ok("scan codes", hle_screen_scan_code(SDL_SCANCODE_KP_4) == 0x4B && hle_screen_scan_code(SDL_SCANCODE_LEFT) == 0x4B
+       && hle_screen_scan_code(SDL_SCANCODE_KP_MINUS) == 0x4A && !hle_screen_scan_code(SDL_SCANCODE_F13));
+
     /* a second of silence, looping */
     uint32_t *out = (uint32_t *)hle_alloc(4), create[3] = { 0, A(out), 0 };
     ok("DirectSoundCreate", call("DirectSoundCreate", 3, create) == 0);

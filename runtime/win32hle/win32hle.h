@@ -608,6 +608,7 @@ typedef struct hle_screen_layer {
 } hle_screen_layer_t;
 void hle_screen_layer(const hle_screen_layer_t *layer);
 int  hle_screen_layer_open(void);
+int  hle_screen_scan_code(int sdl_scancode);              /* a key's PC scan code, as the game is given it; 0: it gets none */
 int  hle_screen_desktop(int *w, int *h);  /* the display's size (logical on a Mac); 0 headless */
 /* The display modes DirectDraw offers (ddraw.c), smallest first, with a
  * display of dw x dh among them (0 x 0: none); returns how many. */

@@ -188,7 +188,8 @@ static int vk_of(SDL_Scancode s) {
     default: return 0;
     }
 }
-/* the PC/AT set-1 scan code, which lParam carries */
+/* the PC/AT set-1 scan code, which lParam carries (the arrows and the number
+ * pad's have the same ones: the extended bit is not set for either) */
 static uint32_t scan_of(SDL_Scancode s) {
     static const uint8_t t[SDL_NUM_SCANCODES] = {
         [SDL_SCANCODE_ESCAPE] = 0x01, [SDL_SCANCODE_1] = 2, [SDL_SCANCODE_2] = 3, [SDL_SCANCODE_3] = 4, [SDL_SCANCODE_4] = 5,
@@ -207,9 +208,16 @@ static uint32_t scan_of(SDL_Scancode s) {
         [SDL_SCANCODE_F5] = 63, [SDL_SCANCODE_F6] = 64, [SDL_SCANCODE_F7] = 65, [SDL_SCANCODE_F8] = 66, [SDL_SCANCODE_F9] = 67,
         [SDL_SCANCODE_F10] = 68, [SDL_SCANCODE_F11] = 87, [SDL_SCANCODE_F12] = 88, [SDL_SCANCODE_HOME] = 71, [SDL_SCANCODE_UP] = 72,
         [SDL_SCANCODE_PAGEUP] = 73, [SDL_SCANCODE_LEFT] = 75, [SDL_SCANCODE_RIGHT] = 77, [SDL_SCANCODE_END] = 79,
-        [SDL_SCANCODE_DOWN] = 80, [SDL_SCANCODE_PAGEDOWN] = 81, [SDL_SCANCODE_INSERT] = 82, [SDL_SCANCODE_DELETE] = 83 };
+        [SDL_SCANCODE_DOWN] = 80, [SDL_SCANCODE_PAGEDOWN] = 81, [SDL_SCANCODE_INSERT] = 82, [SDL_SCANCODE_DELETE] = 83,
+        [SDL_SCANCODE_RCTRL] = 0x1D, [SDL_SCANCODE_RALT] = 0x38, [SDL_SCANCODE_PAUSE] = 0x45,
+        [SDL_SCANCODE_KP_ENTER] = 0x1C, [SDL_SCANCODE_KP_DIVIDE] = 0x35, [SDL_SCANCODE_KP_MULTIPLY] = 0x37,
+        [SDL_SCANCODE_KP_7] = 71, [SDL_SCANCODE_KP_8] = 72, [SDL_SCANCODE_KP_9] = 73, [SDL_SCANCODE_KP_MINUS] = 74,
+        [SDL_SCANCODE_KP_4] = 75, [SDL_SCANCODE_KP_5] = 76, [SDL_SCANCODE_KP_6] = 77, [SDL_SCANCODE_KP_PLUS] = 78,
+        [SDL_SCANCODE_KP_1] = 79, [SDL_SCANCODE_KP_2] = 80, [SDL_SCANCODE_KP_3] = 81, [SDL_SCANCODE_KP_0] = 82,
+        [SDL_SCANCODE_KP_PERIOD] = 83 };
     return (unsigned)s < SDL_NUM_SCANCODES ? t[s] : 0;
 }
+int hle_screen_scan_code(int sdl_scancode) { return vk_of((SDL_Scancode)sdl_scancode) ? (int)scan_of((SDL_Scancode)sdl_scancode) : 0; }
 
 /* window points -> game pixels, clamped to the picture. The last point
  * inside the picture is the game's last pixel: the mouse is held to the
