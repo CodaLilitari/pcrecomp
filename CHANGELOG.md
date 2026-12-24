@@ -5,6 +5,14 @@ versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### 64-bit recovery: incrementally linked images
+- disasm64 and generate64 read the incremental-link table (`ilt_entries`), the
+  linker's own list of functions.
+- disasm64: a function longer than one decode window stays whole; more of MSVC
+  x64's switch forms resolve; a function ends before its switch tables.
+- generate64 no longer catalogues the padding after a call that never returns.
+  Found on Star Wars: Bounty Hunter (2024); `docs/DISASM64.md` has the numbers.
+
 ### Win16 host: CivNet plays
 - Window handles, WinG DCs and surfaces, and memory selectors are recycled;
   long sessions ran out of each.

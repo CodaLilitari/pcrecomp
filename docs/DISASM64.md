@@ -18,6 +18,7 @@ the seeds are read, not guessed:
 | DIR64 relocations into code | `.reloc` | |
 | EH funclets | C++ FuncInfo, FH3 and FH4 (generate64's `eh_tables`), and `__C_specific_handler` scope tables | |
 | `jmp rel32` thunks | int3-padded stubs (generate64's `jmp_thunks`) | |
+| ILT | the table of `jmp rel32` that `link /INCREMENTAL` opens the code with (generate64's `ilt_entries`) | static functions |
 
 Recursive descent from those finds the leaves through `call rel32`.
 
@@ -60,6 +61,36 @@ are from Windows 11 24H2, build 26100.4349.
   and those were skipped too. diagtrack.dll's recall went from 79.57% to
   85.78%.
 
+## A game linked incrementally
+
+Star Wars: Bounty Hunter's 2024 remaster (`TangoPC.exe`, MSVC 14.39) was shipped
+from an incremental link. That leaves the linker's own list of functions in the
+image, and it showed four gaps. `test_disasm64_ilt.py` has a small image with
+each of them.
+
+- **The table was not read.** 18,569 packed slots over 17,874 functions. 6,053
+  of those functions have no `.pdata`, and 5,782 were missing from the catalog:
+  each had been taken in by the slot that jumps to it.
+- **A straight run longer than `MAX_RUN` was cut in two.** One function here is
+  77,814 bytes. The walk now goes on for as long as one `.pdata` range does.
+- **Switches in functions that have several.** MSVC loads the image base once,
+  far above, and checks the index in another register than the one it uses.
+  Some checks are out of sight altogether, and then the byte table's distance
+  from the table it indexes gives the length.
+- **A `.pdata` range ends behind the switch tables**, so it is a limit for a
+  function's end and not the end itself.
+
+| `TangoPC.exe` | Before | After |
+|---|---:|---:|
+| Functions in the catalog (slots included) | 30,445 | 44,561 |
+| Entries generate64 had to add | 7,499 | 195 |
+| Switches resolved, given every function | 270 | 449 |
+| `RECOMP_TODO` sites | 861 | 642 |
+| Lifted C | 244 MB | 162 MB |
+
+148 of the 642 are the guard on a 128-bit `div`, which only stops the program if
+one really comes. There is no PDB for this exe, so none of this is scored.
+
 ## The reference: stripped PDBs
 
 Microsoft's public PDBs are stripped. `llvm-pdbutil dump --summary` says
@@ -92,6 +123,7 @@ proprietary binary. Both stay in a work directory outside the repo.
 ## Current numbers
 
 Windows 11 24H2 26100.4349 (Pro), commands as in the README:
+(measured before the incremental-link changes, and not rerun since)
 
 | Image | Reference | Precision | Recall | Exact ends | Time |
 |---|---:|---:|---:|---:|---:|

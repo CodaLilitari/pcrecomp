@@ -213,6 +213,48 @@ def jmp_thunks(data, base, secs, text_lo, text_hi):
     return found
 
 
+# A run of `jmp rel32` this long at the head of a code section is the linker's
+# table. Nothing a compiler emits looks like it.
+ILT_MIN = 16
+
+
+def ilt_entries(data, base, secs, text_lo, text_hi):
+    """{slot: target} of the incremental-link table (ILT), or {}.
+
+    `link /INCREMENTAL` sends every call and every stored function pointer
+    through a table of packed `jmp rel32`, the `@ILT+n(name)` symbols, so that
+    a function can grow and move without its callers being patched. It opens the
+    code section, behind a few bytes of int3, and it is the linker's own list of
+    functions: each target is one. jmp_thunks does not see it, because its slots
+    are packed and not padded.
+
+    A game that ships an incrementally linked build is not as rare as it sounds.
+    Star Wars: Bounty Hunter (2024) has 18,569 slots over 17,874 functions, and
+    6,053 of those have no .pdata entry. Without the table 5,782 were missing
+    from the catalog, each one absorbed into the slot that jumps to it.
+    """
+    out = {}
+    for name, va, vs, ra, rs in secs:
+        lo = base + va
+        if not (lo < text_hi and lo + max(vs, rs) > text_lo):
+            continue
+        end = ra + min(rs, vs or rs)
+        p = ra
+        while p < end and p < ra + 64 and data[p] == 0xCC:
+            p += 1
+        run = {}
+        while p + 5 <= end and data[p] == 0xE9:
+            slot = base + va + (p - ra)
+            t = slot + 5 + struct.unpack_from('<i', data, p + 1)[0]
+            if not (text_lo <= t < text_hi):
+                break
+            run[slot] = t
+            p += 5
+        if len(run) >= ILT_MIN:
+            out.update(run)
+    return out
+
+
 _CODE_MD = None
 
 
@@ -503,7 +545,9 @@ def main():
 
     # Lone jump thunks: a vtable slot points at the stub, not the function, and
     # nothing calls the stub directly so the closure below never reaches it.
+    # The incremental-link table is the same thing by the thousand.
     thunks = jmp_thunks(data, base, secs, text_lo, text_hi)
+    thunks |= set(ilt_entries(data, base, secs, text_lo, text_hi))
     starts = sorted(bounds)
     added_thunk = 0
     for t in sorted(thunks):
@@ -563,6 +607,10 @@ def main():
         new = []
         for t in sorted(targets):
             if t in known or not (text_lo <= t < text_hi):
+                continue
+            # The address after a call that never returns is int3 padding. The
+            # lifter names it as the fallthrough, and nothing ever gets there.
+            if read_va(t, 1) == b'\xcc':
                 continue
             # Extent runs to the next catalogued start, capped: an entry carved
             # out of the middle of a function ends where the next one begins.

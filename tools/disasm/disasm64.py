@@ -15,6 +15,8 @@ starts, and the seeds come from that first, heuristics second:
              generate64 call .pdata "not a function list".
   Guard CF   /guard:cf images (all of Windows) list every address-taken
              function in the load config: callbacks, vtable slots, exports.
+  ILT        an incrementally linked image opens its code with the linker's
+             own table of functions, one packed `jmp rel32` each.
   exports, the entry point, DIR64 relocations into code, EH funclets,
              and the int3-padded `jmp rel32` thunks (both from generate64).
 
@@ -47,12 +49,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from disasm32 import decode  # noqa: E402
 from generate64 import (rva_to_off, reloc_code_pointers, jmp_thunks,  # noqa: E402
-                        eh_tables, _fh4_uint)
+                        ilt_entries, eh_tables, _fh4_uint)
 
 IMAGE_SCN_MEM_EXECUTE = 0x20000000
 TERMINATORS = {'ret', 'retf', 'int3', 'ud2', 'hlt', 'iretq', 'sysret'}
 # An undecoded run is cut here, so a missed terminator costs this much, not
-# the rest of the section.
+# the rest of the section. Inside one .pdata range the walk goes on past it.
 MAX_RUN = 0x4000
 MAX_TABLE = 4096
 
@@ -84,6 +86,19 @@ class PE64:
                 self.exec.append((self.base + va, self.base + va + (min(vs, rs) if vs else rs), ra))
         self.exec.sort()
         self._lo = [e[0] for e in self.exec]
+        rva, size = self.dd[3]
+        o = rva_to_off(self.secs, rva) if rva else None
+        self.unwind = sorted((self.base + b, self.base + e) for b, e in
+                             (struct.unpack_from('<II', data, o + 12 * i)
+                              for i in range(size // 12 if o is not None else 0)) if b)
+        self._ulo = [r[0] for r in self.unwind]
+
+    def unwind_range(self, va):
+        """The .pdata range that covers `va`, or None (a frameless leaf)."""
+        i = bisect.bisect_right(self._ulo, va) - 1
+        if i >= 0 and va < self.unwind[i][1]:
+            return self.unwind[i]
+        return None
 
     def exec_range(self, va):
         i = bisect.bisect_right(self._lo, va) - 1
@@ -121,6 +136,43 @@ class PE64:
             else:
                 primary.add(self.base + begin)
         return primary, chunks - primary
+
+    def unwind_ends(self):
+        """{primary start: end of its code}, chained chunks included.
+
+        A function with one frame has one entry. When the prologue saves more
+        registers further in (shrink-wrapping), the rest of the body gets
+        entries of its own, chained to the first and laid out right behind it.
+        """
+        rva, size = self.dd[3]
+        o = rva_to_off(self.secs, rva) if rva else None
+        rows, parent = {}, {}
+        for i in range(size // 12 if o is not None else 0):
+            begin, end, unwind = struct.unpack_from('<III', self.data, o + 12 * i)
+            if not begin:
+                continue
+            rows[begin] = end
+            if unwind & 1:                              # -> a RUNTIME_FUNCTION
+                parent[begin] = self.u32_rva(unwind & ~1)
+                continue
+            uo = rva_to_off(self.secs, unwind)
+            if uo is not None and self.data[uo] & 0x20:
+                parent[begin] = self.u32_rva(unwind + 4 + ((self.data[uo + 2] + 1) & ~1) * 2)
+
+        def primary(b):
+            for _ in range(32):
+                if b not in parent:
+                    return b
+                b = parent[b]
+            return None
+        out = {}
+        for b, e in rows.items():
+            if b in parent:
+                continue
+            while e in rows and e in parent and primary(e) == b:
+                e = rows[e]
+            out[self.base + b] = self.base + e
+        return out
 
     def seh_scopes(self):
         """({function start: {__except targets}}, {filter/finally funclets}).
@@ -228,6 +280,24 @@ def _canon(reg):
     return reg[1:] if len(reg) == 3 and reg[0] in 're' else reg
 
 
+def _copied_from(ins, reg):
+    """The register `reg` was copied from by `ins`, or None.
+
+    A signed switch index is widened between its check and its use: `cmp esi,
+    0xf ; ja default ; movsxd rax, esi ; mov ecx, [r10+rax*4+table]`. `cdqe`
+    widens in place, and _canon already reads eax and rax as one.
+    """
+    if ins.mnemonic not in ('mov', 'movsxd', 'movzx') or len(ins.operands) != 2:
+        return None
+    d, s = ins.operands
+    if d.type != X86_OP_REG or s.type != X86_OP_REG or s.size < 4:
+        return None
+    if _canon(ins.reg_name(d.reg)) != reg:
+        return None
+    src = _canon(ins.reg_name(s.reg))
+    return src if src != reg else None
+
+
 class Disassembler64:
     def __init__(self, data):
         self.pe = PE64(data)
@@ -248,6 +318,10 @@ class Disassembler64:
                                           pe.dd[5][1], lo, hi),
              'thunk': jmp_thunks(pe.data, pe.base, pe.secs, lo, hi),
              'funclet': set(funclets)}
+        # Slots and targets both: a slot whose target is not a known start
+        # would take the whole function in as its own code.
+        ilt = ilt_entries(pe.data, pe.base, pe.secs, lo, hi)
+        s['ilt'] = set(ilt) | set(ilt.values())
         s['reloc'] = {v for v in s['reloc'] if not looks_like_string(pe.read(v, 256))}
         for k in s:
             s[k] = {v for v in s[k] if pe.exec_range(v) and v not in self.chunks}
@@ -255,11 +329,13 @@ class Disassembler64:
 
     def jump_table(self, fn, jmp):
         """Targets of an MSVC x64 switch ending in `jmp jmp.reg`, or []."""
-        prior = sorted(a for a in fn if a < jmp.address)[-16:]
-        prior = [fn[a] for a in prior]
+        before = [fn[a] for a in sorted(a for a in fn if a < jmp.address)]
+        prior = before[-24:]
         target = _canon(jmp.reg_name(jmp.operands[0].reg))
         bases, load = {}, None
-        for ins in prior:                   # imagebase leas, in order
+        # The image base is worth a register for the whole function when more
+        # than one switch wants it, so its lea can be anywhere above.
+        for ins in before:
             if ins.mnemonic == 'lea' and ins.operands[1].type == X86_OP_MEM:
                 m = ins.operands[1].mem
                 if m.base == X86_REG_RIP and m.index == 0 and \
@@ -294,11 +370,19 @@ class Disassembler64:
                         _canon(ins.reg_name(bm.base)) in bases:
                     bytes_at, idx = self.pe.base + bm.disp, _canon(ins.reg_name(bm.index))
                 break
+        # The check can be on any register the index was copied from, and the
+        # copy can come before it: mov ecx, r15d ; cmp r15d, 0x1a ; ja ... ;
+        # movsxd rax, ecx.
+        same = {idx}
+        for ins in reversed(prior):
+            if ins.address < load.address:
+                same |= {_copied_from(ins, r) for r in same} - {None}
         bound = None
         for ins in reversed(prior):         # cmp rI, N ; ja default
-            if ins.mnemonic == 'cmp' and ins.operands[0].type == X86_OP_REG and \
+            if ins.address < load.address and \
+                    ins.mnemonic == 'cmp' and ins.operands[0].type == X86_OP_REG and \
                     ins.operands[1].type == X86_OP_IMM and \
-                    _canon(ins.reg_name(ins.operands[0].reg)) == idx:
+                    _canon(ins.reg_name(ins.operands[0].reg)) in same:
                 nxt = fn.get(ins.address + ins.size)
                 if nxt is not None and nxt.mnemonic in ('ja', 'jae'):
                     bound = ins.operands[1].imm + (1 if nxt.mnemonic == 'ja' else 0)
@@ -306,12 +390,15 @@ class Disassembler64:
         _ = target  # the add/jmp register is not needed once the table is found
         n = bound
         if bytes_at is not None:
-            if bound is None:
-                return []
-            raw = self._read_any(bytes_at, bound)
-            if len(raw) < bound:
-                return []
-            n = max(raw) + 1
+            raw = self._read_any(bytes_at, bound or 0)
+            if bound and len(raw) == bound:
+                n = max(raw) + 1
+            else:
+                # The check is out of sight. MSVC lays the byte table straight
+                # behind the one it indexes, so the gap is that one's length.
+                n = (bytes_at - table) // 4
+                if not 0 < n <= 256:
+                    return []
         out = []
         for i in range(min(n or MAX_TABLE, MAX_TABLE)):
             rva = self.pe.u32_rva(table - self.pe.base + 4 * i)
@@ -366,8 +453,10 @@ class Disassembler64:
             if a in seen or a in fn:
                 continue
             seen.add(a)
+            nxt = None
             for ins in decode(self.md, self.pe.read(a, MAX_RUN), a):
                 va = ins.address
+                nxt = va + ins.size
                 if va != a and va in starts:
                     tails.add(va)           # fell through into the next function
                     break
@@ -402,10 +491,18 @@ class Disassembler64:
                     if op.type == X86_OP_REG:
                         work.extend(self.jump_table(fn, ins))
                     break               # jmp [mem]: an import or a tail call
+            else:
+                # The window ran out, not the code. A straight run longer than
+                # MAX_RUN is one function as far as .pdata covers it: a game's
+                # table of registrations can be 77 KB without one jump back.
+                r = self.pe.unwind_range(a) if nxt is not None else None
+                if r is not None and nxt < r[1]:
+                    work.append(nxt)
         return fn, calls, tails
 
     def find_functions(self, progress=None):
         seeds, names = self.seeds()
+        unwind_end = self.pe.unwind_ends()
         starts = set().union(*seeds.values())
         work = sorted(starts)
         funcs = {}
@@ -429,6 +526,12 @@ class Disassembler64:
                         not self._padding(end, later[i]):
                     break
                 end = later[i]
+            # .pdata knows the extent, so code past a longer gap still belongs
+            # to its function. The extent itself is not the end: MSVC keeps a
+            # function's switch tables behind its last instruction and counts
+            # them in, and they are not code.
+            limit = unwind_end.get(va, va)
+            end = max([end] + [a + fn[a].size for a in later if a < limit])
             funcs[va] = {'address': va, 'end': end, 'size': end - va,
                          'name': names.get(va, 'sub_%X' % va),
                          'num_instructions': len(fn), 'entry_kind': 'start',
