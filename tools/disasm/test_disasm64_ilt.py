@@ -60,7 +60,8 @@ def build(slots=20):
     for i in range(4):
         at = put(at, b'\xb8' + struct.pack('<I', i) + b'\xc3')
     sw1_end = put(at, b'\x33\xc0\xc3')
-    put(table, struct.pack('<4I', *(arms + 6 * i for i in range(4))))
+    # The next word would pass for a fifth arm, so the check has to be believed.
+    put(table, struct.pack('<5I', *(arms + 6 * i for i in range(4)), TINY))
     unwind.append((SW1, table + 16))
 
     # A byte table in front. In SW2 the check is on the register the index was
@@ -131,7 +132,9 @@ assert not [f for f in funcs if LONG < f < long_end]
 # The switches: arms found, the tables behind them left out.
 assert funcs[SW1]['end'] == BASE + sw1_end, hex(funcs[SW1]['end'])
 starts = {BASE + f for f in funcs}
-assert all(BASE + arms + 6 * i in d.walk(BASE + SW1, starts)[0] for i in range(4))
+in_sw1 = d.walk(BASE + SW1, starts)[0]
+assert all(BASE + arms + 6 * i in in_sw1 for i in range(4))
+assert BASE + TINY not in in_sw1
 for fn, (a, b) in arms2.items():
     got = d.walk(BASE + fn, starts)[0]
     assert BASE + a in got and BASE + b in got, hex(fn)
