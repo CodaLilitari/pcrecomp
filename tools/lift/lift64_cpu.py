@@ -249,7 +249,7 @@ PCMP = {
     'pcmpeqb': ('u8', 16, '=='), 'pcmpeqw': ('u16', 8, '=='),
     'pcmpeqd': ('u32', 4, '=='), 'pcmpeqq': ('u64', 2, '=='),
     'pcmpgtb': ('i8', 16, '>'),  'pcmpgtw': ('i16', 8, '>'),
-    'pcmpgtd': ('i32', 4, '>'),
+    'pcmpgtd': ('i32', 4, '>'),  'pcmpgtq': ('i64', 2, '>'),
 }
 
 PMINMAX = {
@@ -281,13 +281,25 @@ SSE64_MOV128 = frozenset({'movntdqa', 'lddqu'})
 PINTEGER_MISC = frozenset({
     'pmullw', 'pmulhw', 'pmulhuw', 'pmaddwd', 'pavgb', 'pavgw',
     'pmovmskb', 'pslldq', 'psrldq', 'pextrw', 'pinsrw', 'pshufb',
+    'pmulld', 'pblendvb', 'pmovzxdq', 'pmovzxbd', 'haddps',
+})
+
+# 128-bit VEX/EVEX forms the XMM model can express exactly: the same lanes as
+# their SSE namesakes, with a separate first source. A 256-bit (ymm) or
+# 512-bit operand has no register to land in here - cpu64.h models XMM only -
+# so those stay RECOMP_TODO and do_cpuid reports no AVX at all (see cpu64.h):
+# code that asks the CPU first takes its SSE path and never reaches them.
+VEX128_MNEMONICS = frozenset({
+    'vmovd', 'vmovq', 'vmovdqu', 'vpxor', 'vpshufb', 'vpshufd',
+    'vpunpcklwd', 'vpunpcklqdq', 'vpcmpeqb', 'vpcmpeqw', 'vpcmpeqd',
+    'vpcmpeqq', 'vpmullq', 'vpmovmskb',
 })
 
 SSE64_MNEMONICS = (SSE_MNEMONICS | SSE64_EXTRA
                    | frozenset(PUNPCK) | frozenset(PACK) | frozenset(PSHIFT)
                    | frozenset(PLANE) | frozenset(PSAT) | frozenset(PCMP)
                    | frozenset(PMINMAX) | frozenset(PSHUF) | PINTEGER_MISC
-                   | SSE64_MOV128)
+                   | SSE64_MOV128 | VEX128_MNEMONICS)
 
 
 class Lifter:
@@ -519,6 +531,69 @@ class Lifter:
         s = ops[1] if len(ops) > 1 else None
         ea = insn.address
 
+        # Nothing 256-bit and up has a register in this CPU model. Caught here,
+        # before any xmm handler can truncate it to 128 bits and look right.
+        for _o in ops:
+            if _o.size > 16 or (_o.type == X86_OP_REG and
+                                self.rname(_o.reg)[:3] in ('ymm', 'zmm')):
+                return [_todo(ea, '%s %s' % (m, insn.op_str))]
+
+        # ---- 128-bit VEX forms: a separate first source, SSE lanes ----
+        if m in VEX128_MNEMONICS and m not in ('vmovd', 'vmovq', 'vmovdqu', 'vpmovmskb'):
+            k = self._xi(d)
+            a = ops[1]
+            b = ops[2] if len(ops) > 2 else None
+            if m == 'vpxor':
+                return ['{ XMM _a = %s, _b = %s;'
+                        ' c->xmm[%d].u64[0] = _a.u64[0] ^ _b.u64[0];'
+                        ' c->xmm[%d].u64[1] = _a.u64[1] ^ _b.u64[1]; }'
+                        % (self._xm(insn, a), self._xm(insn, b), k, k)]
+            if m == 'vpmullq':
+                return ['{ XMM _a = %s, _b = %s;'
+                        ' c->xmm[%d].u64[0] = _a.u64[0] * _b.u64[0];'
+                        ' c->xmm[%d].u64[1] = _a.u64[1] * _b.u64[1]; }'
+                        % (self._xm(insn, a), self._xm(insn, b), k, k)]
+            if m == 'vpshufb':
+                out = ['{ XMM _a = %s, _b = %s;'
+                       % (self._xm(insn, a), self._xm(insn, b))]
+                for i in range(16):
+                    out.append(' c->xmm[%d].u8[%d] = (_b.u8[%d] & 0x80) ? 0 :'
+                               ' _a.u8[_b.u8[%d] & 15];' % (k, i, i, i))
+                out.append(' }')
+                return [''.join(out)]
+            if m == 'vpshufd':
+                imm = b.imm & 0xFF
+                out = ['{ XMM _a = %s;' % self._xm(insn, a)]
+                for i in range(4):
+                    out.append(' c->xmm[%d].u32[%d] = _a.u32[%d];'
+                               % (k, i, (imm >> (2 * i)) & 3))
+                out.append(' }')
+                return [''.join(out)]
+            if m[1:] in PUNPCK:
+                fld, n, base = PUNPCK[m[1:]]
+                out = ['{ XMM _a = %s, _b = %s;'
+                       % (self._xm(insn, a), self._xm(insn, b))]
+                for i in range(n):
+                    out.append(' c->xmm[%d].%s[%d] = _a.%s[%d];'
+                               % (k, fld, 2 * i, fld, base + i))
+                    out.append(' c->xmm[%d].%s[%d] = _b.%s[%d];'
+                               % (k, fld, 2 * i + 1, fld, base + i))
+                out.append(' }')
+                return [''.join(out)]
+            if m[1:] in PCMP:
+                fld, n, op = PCMP[m[1:]]
+                ufld = 'u' + fld[1:]
+                ones = (1 << (128 // n)) - 1
+                out = ['{ XMM _a = %s, _b = %s;'
+                       % (self._xm(insn, a), self._xm(insn, b))]
+                for i in range(n):
+                    out.append(' c->xmm[%d].%s[%d] = (_a.%s[%d] %s _b.%s[%d])'
+                               ' ? UINT64_C(%d) : 0;'
+                               % (k, ufld, i, fld, i, op, fld, i, ones))
+                out.append(' }')
+                return [''.join(out)]
+            return [_todo(ea, '%s %s' % (m, insn.op_str))]
+
         # ---- packed integer ----
         if m in PLANE:
             fld, n, op = PLANE[m]
@@ -617,7 +692,7 @@ class Lifter:
             out.append(' }')
             return [''.join(out)]
 
-        if m == 'pmovmskb':
+        if m in ('pmovmskb', 'vpmovmskb'):
             n = self._xi(s)
             expr = ' | '.join('((uint32_t)(c->xmm[%d].u8[%d] >> 7) << %d)'
                               % (n, i, i) for i in range(16))
@@ -645,6 +720,50 @@ class Lifter:
                            ' _d.u8[_s.u8[%d] & 15];' % (k, i, i, i))
             out.append(' }')
             return [''.join(out)]
+
+        if m == 'pmulld':
+            k = self._xi(d)
+            out = ['{ XMM _d = c->xmm[%d], _s = %s;' % (k, self._xm(insn, s))]
+            for i in range(4):
+                out.append(' c->xmm[%d].u32[%d] = (uint32_t)((uint64_t)(uint32_t)_d.i32[%d]'
+                           ' * (uint64_t)(uint32_t)_s.i32[%d]);' % (k, i, i, i))
+            out.append(' }')
+            return [''.join(out)]
+
+        if m == 'pblendvb':
+            # The mask is XMM0, always - capstone lists it as a third operand,
+            # but the encoding has no choice in the matter.
+            k = self._xi(d)
+            out = ['{ XMM _d = c->xmm[%d], _s = %s, _m = c->xmm[0];'
+                   % (k, self._xm(insn, s))]
+            for i in range(16):
+                out.append(' c->xmm[%d].u8[%d] = (_m.u8[%d] & 0x80)'
+                           ' ? _s.u8[%d] : _d.u8[%d];' % (k, i, i, i, i))
+            out.append(' }')
+            return [''.join(out)]
+
+        if m == 'pmovzxdq':
+            k = self._xi(d)
+            return ['{ XMM _s = %s; uint32_t _a = _s.u32[0], _b = _s.u32[1];'
+                    ' c->xmm[%d].u64[0] = _a; c->xmm[%d].u64[1] = _b; }'
+                    % (self._xm(insn, s), k, k)]
+
+        if m == 'pmovzxbd':
+            k = self._xi(d)
+            out = ['{ XMM _s = %s;' % self._xm(insn, s)]
+            for i in range(4):
+                out.append(' c->xmm[%d].u32[%d] = _s.u8[%d];' % (k, i, i))
+            out.append(' }')
+            return [''.join(out)]
+
+        if m == 'haddps':
+            k = self._xi(d)
+            return ['{ XMM _d = c->xmm[%d], _s = %s;'
+                    ' c->xmm[%d].f32[0] = _d.f32[0] + _d.f32[1];'
+                    ' c->xmm[%d].f32[1] = _d.f32[2] + _d.f32[3];'
+                    ' c->xmm[%d].f32[2] = _s.f32[0] + _s.f32[1];'
+                    ' c->xmm[%d].f32[3] = _s.f32[2] + _s.f32[3]; }'
+                    % (k, self._xm(insn, s), k, k, k, k)]
 
         if m == 'pextrw':
             n = self._xi(s)
@@ -725,14 +844,14 @@ class Lifter:
             st = 'wrsd' if wide else 'wrss'
             return ['%s(%s, %s);' % (st, self.addr_expr(insn, d), rd_(insn, s))]
 
-        if m == 'movd':
+        if m in ('movd', 'vmovd'):
             if self._is_xmm(d):
                 n = self._xi(d)
                 return ['c->xmm[%d].u64[0] = (uint32_t)(%s); c->xmm[%d].u64[1] = 0;'
                         % (n, self.src(insn, s), n)]
             return [self.dst_write(insn, d, 'c->xmm[%d].u32[0]' % self._xi(s))]
 
-        if m == 'movq':
+        if m in ('movq', 'vmovq'):
             # On x64 movq also moves a whole 64-bit GPR to/from an xmm lane,
             # which the 32-bit lifter never sees.
             if self._is_xmm(d) and self._is_xmm(s):
@@ -751,7 +870,7 @@ class Lifter:
                     % (self.addr_expr(insn, d), self._xi(s))]
 
         # ---- 128-bit moves ----
-        if m in SSE_MOV128 or m in SSE64_MOV128:
+        if m in SSE_MOV128 or m in SSE64_MOV128 or m == 'vmovdqu':
             if self._is_xmm(d):
                 return ['c->xmm[%d] = %s;' % (self._xi(d), self._xm(insn, s))]
             return ['wrxm(%s, c->xmm[%d]);' % (self.addr_expr(insn, d), self._xi(s))]
@@ -1175,6 +1294,20 @@ class Lifter:
             fn = 'op_rol' if m == 'rol' else 'op_ror'
             return [self.dst_write(insn, d, '%s(c, %s, %s, %d)'
                                    % (fn, self._read_dst(insn, d), cnt, d.size))]
+        if m == 'bswap':
+            # Register only, 32-bit or 64-bit, and no flags. A 32-bit operand
+            # goes through dst_write, so SET32 clears bits 63:32 exactly as the
+            # hardware does; op_bswap32 only reverses the low four bytes. The
+            # 16-bit encoding is architecturally undefined, so any other size
+            # falls through to the RECOMP_TODO at the end rather than gaining a
+            # plausible-looking translation data read as code could depend on.
+            d = ops[0]
+            if d.type == X86_OP_REG and d.size == 4:
+                return [self.dst_write(insn, d, 'op_bswap32(%s)'
+                                       % self._read_dst(insn, d))]
+            if d.type == X86_OP_REG and d.size == 8:
+                return [self.dst_write(insn, d, 'op_bswap64(%s)'
+                                       % self._read_dst(insn, d))]
         if m in ('shld', 'shrd'):
             d, s2 = ops[0], ops[1]
             cnt = self.src(insn, ops[2]) if len(ops) > 2 else 'R8L(c->rcx)'
@@ -1201,6 +1334,23 @@ class Lifter:
             return ['{ uint64_t _s = %s & mask_sz(%d); uint64_t _n = 0;' % (self.src(insn, s), s.size),
                     '  if (!_s) _n = %d; else while (!((_s >> _n) & 1)) _n++;' % bits,
                     '  bitscan_undef_flags(c); c->cf = _s == 0; c->zf = _n == 0;',
+                    '  %s }' % self.dst_write(insn, d, '_n')]
+        if m == 'lzcnt':
+            d, s = two()
+            bits = s.size * 8
+            return ['{ uint64_t _s = %s & mask_sz(%d); uint64_t _n = %d;'
+                    % (self.src(insn, s), s.size, bits),
+                    '  if (_s) { _n = 0; while (!((_s >> (%d - 1 - _n)) & 1)) _n++; }' % bits,
+                    '  bitscan_undef_flags(c); c->cf = _s == 0; c->zf = _n == 0;',
+                    '  %s }' % self.dst_write(insn, d, '_n')]
+        if m == 'popcnt':
+            # Unlike the bit scans, POPCNT defines every flag it touches:
+            # CF/OF/SF/AF/PF clear, ZF says the source was zero.
+            d, s = two()
+            return ['{ uint64_t _s = %s & mask_sz(%d); uint64_t _n = 0;'
+                    % (self.src(insn, s), s.size),
+                    '  { uint64_t _v = _s; while (_v) { _n += _v & 1; _v >>= 1; } }',
+                    '  c->cf = c->of = c->sf = c->af = c->pf = 0; c->zf = _s == 0;',
                     '  %s }' % self.dst_write(insn, d, '_n')]
 
         if m in ('bsf', 'bsr'):
@@ -1488,6 +1638,16 @@ class Lifter:
             return ['c->cf = !c->cf;']
         if m == 'cpuid':
             return ['do_cpuid(c);']
+        if m == 'xgetbv':
+            return ['do_xgetbv(c);']
+        if m == 'sfence':
+            # The model has no non-temporal stores to order: movnt* lift as
+            # ordinary stores to real memory, which x86 already orders.
+            return ['/* sfence: no NT stores modelled */']
+        if m == 'vzeroupper':
+            # Clears YMM bits 255:128. There are none in this CPU model, and
+            # do_cpuid reports none, so there is nothing to clear.
+            return ['/* vzeroupper: no YMM state modelled */']
         if m == 'xlatb':
             return ['SET8L(c->rax, rd8(c->rbx + R8L(c->rax)));']
 

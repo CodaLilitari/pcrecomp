@@ -111,12 +111,12 @@ static inline void wr128(uint64_t a, const XMM *s) { memcpy((void *)(uintptr_t)a
  * information block accesses (stack limits, TLS, the SEH chain) come through
  * it and nothing else does. */
 #if defined(_MSC_VER)
-static inline uint64_t rd_gs64(uint64_t off) { return __readgsqword((unsigned long)off); }
+static inline uint64_t rd_gs64_real(uint64_t off) { return __readgsqword((unsigned long)off); }
 static inline uint32_t rd_gs32(uint64_t off) { return __readgsdword((unsigned long)off); }
 static inline void wr_gs64(uint64_t off, uint64_t v) { __writegsqword((unsigned long)off, v); }
 static inline void wr_gs32(uint64_t off, uint32_t v) { __writegsdword((unsigned long)off, v); }
 #else
-static inline uint64_t rd_gs64(uint64_t off) {
+static inline uint64_t rd_gs64_real(uint64_t off) {
     uint64_t v; __asm__ __volatile__("movq %%gs:(%1), %0" : "=r"(v) : "r"(off)); return v;
 }
 static inline uint32_t rd_gs32(uint64_t off) {
@@ -128,6 +128,23 @@ static inline void wr_gs64(uint64_t off, uint64_t v) {
 static inline void wr_gs32(uint64_t off, uint32_t v) {
     __asm__ __volatile__("movl %0, %%gs:(%1)" :: "r"(v), "r"(off));
 }
+#endif
+
+#ifdef ES3_GUEST_TLS_VECTOR
+/* Opt-in for hosts that map the guest image themselves instead of letting
+ * the OS loader do it: the loader's static-TLS bookkeeping never happened
+ * for the guest module, so the vector at GS:[0x58] has no slot for it, and
+ * TlsAlloc/TlsSetValue write a different array (TEB.TlsSlots) than the one
+ * __declspec(thread) code reads. The host supplies its own per-thread
+ * vector whose guest-index slot holds the guest TLS block and writes that
+ * index into the image's __tls_index. Every other GS offset still reads
+ * the executing thread's real TEB. */
+uint64_t es3_guest_tls_vector(void);
+static inline uint64_t rd_gs64(uint64_t off) {
+    return off == 0x58 ? es3_guest_tls_vector() : rd_gs64_real(off);
+}
+#else
+static inline uint64_t rd_gs64(uint64_t off) { return rd_gs64_real(off); }
 #endif
 
 /* ---- atomics ---- */
@@ -195,14 +212,49 @@ static inline uint64_t pop64(CPU *c) { uint64_t v = rd64(c->rsp); c->rsp += 8; r
  * not. */
 static inline void do_cpuid(CPU *c)
 {
+    uint32_t leaf = (uint32_t)c->rax, sub = (uint32_t)c->rcx;
     int r[4] = { 0, 0, 0, 0 };
 #if defined(_MSC_VER)
-    __cpuidex(r, (int)(uint32_t)c->rax, (int)(uint32_t)c->rcx);
+    __cpuidex(r, (int)leaf, (int)sub);
+#elif defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("cpuid"
+                         : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3])
+                         : "a"(leaf), "c"(sub));
 #endif
+    /* This CPU model has XMM registers and nothing wider: no YMM, no ZMM, no
+     * opmask state for a 256/512-bit instruction to land in. Forwarding the
+     * host's AVX bits would promise registers the lifted code cannot use and
+     * steer every runtime dispatcher (the shape SIMD libraries take: ask,
+     * then pick the widest implementation offered) onto paths that can only
+     * RECOMP_TODO. Report the widest thing actually modelled instead: SSE
+     * through SSE4.2/POPCNT on leaf 1, LZCNT on 0x80000001, and XCR0 with
+     * only x87+SSE below. do_xgetbv tells the same story. */
+    if (leaf == 1) {
+        r[2] &= ~((1 << 28) | (1 << 12));            /* ECX: AVX, FMA */
+    } else if (leaf == 7 && sub == 0) {
+        r[1] &= ~((1 << 5) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 21) |
+                  (1 << 26) | (1 << 27) | (1 << 28) | (1 << 30) | (1 << 31));
+        /* EBX: AVX2 and the AVX-512 family bits */
+    } else if (leaf == 0xDu && sub == 0) {
+        r[0] &= ~((1 << 2) | (1 << 5) | (1 << 6) | (1 << 7));
+        /* EAX: YMM and opmask/ZMM XCR0 components */
+    }
     SET32(c->rax, (uint32_t)r[0]);
     SET32(c->rbx, (uint32_t)r[1]);
     SET32(c->rcx, (uint32_t)r[2]);
     SET32(c->rdx, (uint32_t)r[3]);
+}
+
+/* XGETBV: ECX selects the control register, EDX:EAX takes the value. XCR0 is
+ * the only one user code reads, and it must agree with do_cpuid above: bits
+ * 0 (x87) and 1 (SSE) set, bit 2 (YMM) clear. A dispatcher that checks
+ * OSXSAVE, calls here, and only then trusts the AVX bit still lands on its
+ * SSE path. Any other index reads as zero rather than faulting. */
+static inline void do_xgetbv(CPU *c)
+{
+    uint64_t v = ((uint32_t)c->rcx == 0) ? UINT64_C(0x3) : UINT64_C(0);
+    SET32(c->rax, (uint32_t)v);
+    SET32(c->rdx, (uint32_t)(v >> 32));
 }
 
 #ifndef RECOMP_TODO
@@ -496,6 +548,34 @@ static inline uint64_t op_bsr(CPU *c, uint64_t old, uint64_t v, int sz) {
     c->zf = 0;
     uint64_t i = sz * 8 - 1; while (!((v >> i) & 1)) i--;
     return i;
+}
+
+/* ---- byte order ----
+ *
+ * bswap reverses the bytes of a 32-bit or 64-bit register and touches no
+ * flags. It is how a compiler writes htonl/ntohl (and the 64-bit forms)
+ * inline. The 32-bit helper only reverses the low four bytes: clearing the
+ * destination's high half is the write's job (SET32 at the call site), as it
+ * is for every other 32-bit register write in long mode.
+ *
+ * The 16-bit form is architecturally undefined, so there is deliberately no
+ * op_bswap16: the lifter leaves that encoding as a RECOMP_TODO.
+ *
+ * Plain shifts rather than _byteswap_* / __builtin_bswap*: the same text
+ * compiles under MSVC, Clang and GCC, and all three recognise the idiom. */
+static inline uint32_t op_bswap32(uint32_t v) {
+    return (v >> 24) | ((v >> 8) & 0x0000FF00u)
+         | ((v << 8) & 0x00FF0000u) | (v << 24);
+}
+static inline uint64_t op_bswap64(uint64_t v) {
+    return ((v & 0x00000000000000FFull) << 56)
+         | ((v & 0x000000000000FF00ull) << 40)
+         | ((v & 0x0000000000FF0000ull) << 24)
+         | ((v & 0x00000000FF000000ull) << 8)
+         | ((v & 0x000000FF00000000ull) >> 8)
+         | ((v & 0x0000FF0000000000ull) >> 24)
+         | ((v & 0x00FF000000000000ull) >> 40)
+         | ((v & 0xFF00000000000000ull) >> 56);
 }
 
 /* ---- SSE memory operands ----

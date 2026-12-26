@@ -106,9 +106,13 @@ def main():
         src.append('{ static CPU cpu; CPU *c = &cpu; %s\n %s }' % (body, pr))
     src.append('return 0; }')
     with tempfile.TemporaryDirectory() as t:
-        c_path, exe = os.path.join(t, 't.c'), os.path.join(t, 't')
+        c_path = os.path.join(t, 't.c')
+        exe = os.path.join(t, 't.exe' if os.name == 'nt' else 't')
         open(c_path, 'w').write('\n'.join(src) + '\n')
-        subprocess.check_call([os.environ.get('CC', 'cc'), '-O1', '-I', RUNTIME, c_path, '-o', exe, '-lm'])
+        cmd = [os.environ.get('CC', 'cc'), '-O1', '-I', RUNTIME, c_path, '-o', exe]
+        if os.name != 'nt':
+            cmd.append('-lm')
+        subprocess.check_call(cmd)
         out = subprocess.check_output([exe]).decode().split('\n')
     bad = 0
     for (body, _, want), got in zip(cases, out):

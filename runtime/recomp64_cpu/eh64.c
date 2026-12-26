@@ -5,8 +5,11 @@
  * registers and the GUEST stack using the original image's .pdata/.xdata: the
  * lifter pushes real return addresses and executes the original prologues, so
  * the frames the unwind data describes are the frames that are really there.
- * The second reads the FuncInfo behind __CxxFrameHandler3 to decide which of
- * those frames catches.
+ * The second reads the FuncInfo behind __CxxFrameHandler3 - or the packed
+ * FuncInfo4 behind __CxxFrameHandler4 - to decide which of those frames
+ * catches. Neither half runs unwind-map destructor actions for frames it
+ * passes over; that simplification is inherited from the FH3 path and is
+ * recorded here rather than hidden.
  *
  * Everything is read out of the loaded guest image, so no table has to be
  * generated alongside the lifted code and none can go stale against it.
@@ -220,6 +223,114 @@ static int unwind_one(CPU *c, uint64_t *pc, uint64_t *establisher)
     return *pc != 0;
 }
 
+/* ---- __CxxFrameHandler4 data ----------------------------------------------
+ * FH4 (MSVC 2019+) has no magic number: a one-byte header, then compressed
+ * integers and RVA fields. The layouts below follow the installed MSVC's
+ * ehdata4_export.h (FuncInfo4 / TryBlockMapEntry4 / HandlerType4 /
+ * IPtoStateMapEntry4) and are read exactly as generate64's _fh4_targets
+ * reads them. Two differences from FH3 matter at runtime: states come from a
+ * delta-encoded IP map, and a catch funclet returns a continuation INDEX
+ * (0 or 1) when its HandlerType carries continuation addresses - an address
+ * only when it carries none. */
+static uint32_t fh4_u32(uint8_t **p)
+{
+    uint32_t v;
+    memcpy(&v, *p, 4);
+    *p += 4;
+    return v;
+}
+
+static uint32_t fh4_uint(uint8_t **p)
+{
+    uint8_t *s = *p;
+    uint8_t b = s[0];
+    uint32_t v;
+    if (!(b & 1)) {
+        v = b >> 1; *p = s + 1;
+    } else if ((b & 3) == 1) {
+        v = ((uint32_t)s[0] | ((uint32_t)s[1] << 8)) >> 2; *p = s + 2;
+    } else if ((b & 7) == 3) {
+        v = (((uint32_t)s[0] | ((uint32_t)s[1] << 8) | ((uint32_t)s[2] << 16))) >> 3;
+        *p = s + 3;
+    } else if ((b & 0xf) == 7) {
+        uint32_t w;
+        memcpy(&w, s, 4);
+        v = w >> 4; *p = s + 4;
+    } else {
+        memcpy(&v, s + 1, 4); *p = s + 5;
+    }
+    return v;
+}
+
+typedef struct {
+    uint8_t  hdr;
+    uint32_t unwind_map, try_map, ip_map;
+} fh4info_t;
+
+static uint32_t fh4_langdata_rva(uint32_t unwind)
+{
+    uint8_t ver_flags, ncodes;
+    uint32_t hd;
+    if (!unwind) return 0;
+    ver_flags = *img(unwind);
+    if (!(ver_flags & 0x08)) return 0;                  /* no UNW_FLAG_EHANDLER */
+    ncodes = *img(unwind + 2);
+    hd = unwind + 4 + (((uint32_t)ncodes + 1) & ~1u) * 2;
+    return ru32(hd + 4);
+}
+
+static int fh4info_at(uint32_t unwind, uint32_t func_begin, fh4info_t *fi)
+{
+    uint32_t rva = fh4_langdata_rva(unwind);
+    uint8_t *p;
+    memset(fi, 0, sizeof *fi);
+    if (!rva) return 0;
+    if ((ru32(rva) & 0xfffffff0u) == 0x19930520u) return 0;  /* FH3, not FH4 */
+    p = img(rva);
+    fi->hdr = *p++;
+    if (fi->hdr & 0x80) return 0;                       /* reserved bit */
+    if (fi->hdr & 0x01) return 0;                       /* a catch funclet itself */
+    if (fi->hdr & 0x04) (void)fh4_uint(&p);             /* BBT flags */
+    if (fi->hdr & 0x08) fi->unwind_map = fh4_u32(&p);
+    if (fi->hdr & 0x10) fi->try_map = fh4_u32(&p);
+    if (fi->hdr & 0x02) {                               /* separated code */
+        uint32_t seg = fh4_u32(&p);
+        uint8_t *sp;
+        uint32_t i, n;
+        if (!seg) return 0;
+        sp = img(seg);
+        n = fh4_uint(&sp);
+        if (n > 4096) return 0;
+        for (i = 0; i < n; i++) {
+            uint32_t seg_rva = fh4_u32(&sp);
+            uint32_t disp = fh4_u32(&sp);
+            if (seg_rva == func_begin) { fi->ip_map = disp; break; }
+        }
+    } else {
+        fi->ip_map = fh4_u32(&p);
+    }
+    return fi->try_map != 0;
+}
+
+static int fh4_state_at(const fh4info_t *fi, uint32_t func_begin, uint32_t rva)
+{
+    uint8_t *p;
+    uint32_t i, n, rel = 0;
+    int st = -1;
+    if (!fi->ip_map) return -1;
+    p = img(fi->ip_map);
+    n = fh4_uint(&p);
+    if (n > 65536) return -1;
+    for (i = 0; i < n; i++) {
+        int s;
+        rel += fh4_uint(&p);                            /* delta-encoded IP */
+        s = (int)fh4_uint(&p) - 1;                      /* stored state + 1 */
+        if (func_begin + rel > rva) break;
+        st = s;
+    }
+    return st;
+}
+
 /* ---- __CxxFrameHandler3 data ---------------------------------------------- */
 typedef struct {
     uint32_t magic;
@@ -318,14 +429,18 @@ int es3_eh_throw(CPU *c, uint64_t ret_pc, uint64_t obj, uint64_t throw_info)
                     rf ? (funcinfo_at(rf->unwind, &fi) ? "C++ EH" : "-")
                        : "no pdata");
 
-        if (rf && funcinfo_at(rf->unwind, &fi)) {
-            uint64_t fn = es3_eh_image_base + rf->begin;
+        {
+            uint64_t fn = rf ? es3_eh_image_base + rf->begin : 0;
+            int st = -1, found = 0, is4 = 0, cont_n = 0;
+            uint32_t handler = 0, obj_off = 0, obj_size = 8;
+            uint32_t cont_rva[2] = { 0, 0 };
+            if (rf && funcinfo_at(rf->unwind, &fi)) {
             establisher = frame_establisher(c, rf);
             /* Every pc here is a RETURN address, and a return address can fall
              * into the next state's range. */
-            int st = state_at(&fi, rva - 1);
-            int t, best_low = -1, found = 0;
-            uint32_t handler = 0, obj_off = 0, obj_size = 8;
+            st = state_at(&fi, rva - 1);
+            {
+            int t, best_low = -1;
 
             for (t = 0; t < fi.n_try; t++) {
                 int32_t lo = ri32(fi.try_map + 20 * t);
@@ -344,6 +459,56 @@ int es3_eh_throw(CPU *c, uint64_t ret_pc, uint64_t obj, uint64_t throw_info)
                     obj_size = sz;
                     found = 1;
                     break;
+                }
+            }
+            }
+            } else if (rf) {
+                fh4info_t f4;
+                if (fh4info_at(rf->unwind, rf->begin, &f4)) {
+                    uint8_t *tp;
+                    uint32_t nt, t;
+                    int best_low = -1;
+                    is4 = 1;
+                    establisher = frame_establisher(c, rf);
+                    st = fh4_state_at(&f4, rf->begin, rva - 1);
+                    tp = img(f4.try_map);
+                    nt = fh4_uint(&tp);
+                    if (nt <= 4096) for (t = 0; t < nt; t++) {
+                        int lo = (int)fh4_uint(&tp);
+                        int hi = (int)fh4_uint(&tp);
+                        (void)fh4_uint(&tp);            /* catchHigh */
+                        uint32_t ha = fh4_u32(&tp);
+                        uint8_t *hp;
+                        uint32_t nh, k;
+                        if (st < lo || st > hi || lo <= best_low || !ha) continue;
+                        hp = img(ha);
+                        nh = fh4_uint(&hp);
+                        if (nh > 256) continue;
+                        for (k = 0; k < nh; k++) {
+                            uint8_t h = *hp++;
+                            uint32_t td = 0, coff = 0, hnd, cr[2] = { 0, 0 };
+                            int cn = (h >> 4) & 3, ci;
+                            uint32_t sz = 8;
+                            if (h & 1) (void)fh4_uint(&hp);      /* adjectives */
+                            if (h & 2) td = fh4_u32(&hp);
+                            if (h & 4) coff = fh4_uint(&hp);
+                            hnd = fh4_u32(&hp);
+                            if (cn > 2) cn = 0;
+                            for (ci = 0; ci < cn; ci++)
+                                cr[ci] = (h & 8) ? fh4_u32(&hp)
+                                                 : rf->begin + fh4_uint(&hp);
+                            if (!catch_matches(td, ti, &sz)) continue;
+                            if (!pdata_find(hnd)) continue;    /* not code */
+                            best_low = lo;
+                            handler = hnd;
+                            obj_off = coff;
+                            obj_size = sz;
+                            cont_rva[0] = cr[0]; cont_rva[1] = cr[1];
+                            cont_n = cn;
+                            found = 1;
+                            break;
+                        }
+                    }
                 }
             }
             if (found) {
@@ -375,6 +540,11 @@ int es3_eh_throw(CPU *c, uint64_t ret_pc, uint64_t obj, uint64_t throw_info)
                 push64(c, 0);
                 dispatch(c, es3_eh_image_base + handler);
                 cont = c->rax;
+                /* FH4 funclets return an index into the HandlerType's
+                 * continuation addresses when it carries any; a value of 2
+                 * or more is already an address (the FH3 shape). */
+                if (is4 && cont_n && cont < 2)
+                    cont = es3_eh_image_base + cont_rva[cont];
                 c->rsp = establisher;
                 if (g_eh_trace)
                     fprintf(stderr, "[eh] caught in %#llx (state %d, funclet "

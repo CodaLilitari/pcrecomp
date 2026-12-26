@@ -272,14 +272,34 @@ def plausible_code(read_va, va):
         from capstone import Cs, CS_ARCH_X86, CS_MODE_64
         _CODE_MD = Cs(CS_ARCH_X86, CS_MODE_64)
     try:
-        code = read_va(va, 16)
+        # 64 bytes, not 16: an allocator wrapper can open with lea/mov/lea,
+        # whose first three instructions alone span 20 bytes. With a 16-byte
+        # window only two decode and a real leaf entry is rejected.
+        code = read_va(va, 64)
     except Exception:
         return False
     n = 0
+    ended = False
     for ins in _CODE_MD.disasm(code, va):
-        if ins.mnemonic in ('int3', 'in', 'out', 'hlt', 'iretd', 'iretq',
+        if ins.mnemonic == 'int3':
+            # A complete two-instruction tail leaf - a load and an
+            # unconditional jump through a vtable slot is the shape that
+            # reached us from a real run - ends before the third
+            # instruction this heuristic otherwise asks for. Accept that
+            # shape only when it is unambiguous: 16-byte aligned, ends in
+            # ret/jmp, and int3 padding fills the rest of its slot.
+            if ended and va % 16 == 0:
+                off = ins.address - va
+                if off % 16 == 0:
+                    return True    # ended exactly on the boundary
+                slot_end = (off + 15) & ~15
+                if slot_end <= len(code) and set(code[off:slot_end]) == {0xCC}:
+                    return True
+            return False
+        if ins.mnemonic in ('in', 'out', 'hlt', 'iretd', 'iretq',
                             'cli', 'sti', 'lock', 'salc', 'bound'):
             return False
+        ended = ins.mnemonic in ('ret', 'jmp')
         n += 1
         if n >= 3:
             return True
@@ -443,10 +463,13 @@ def eh_tables(data, base, secs):
             # 0x1993052x is MSVC's; any other personality routine keeps its own
             # shape behind that pointer and is not ours to read.
             if magic & 0xfffffff0 != 0x19930520:
-                # FH4: entries only. Not added to `starts`, because the
-                # runtime's landing pads (eh64.c) read FH3 tables.
-                # ponytail: FH4 landing pads when a lifted module needs one.
-                handlers.update(_fh4_targets(data, secs, fo, base, begin))
+                # FH4: the funclets, and - when the header says a try-block
+                # map exists and its targets check out - a landing pad for
+                # the function itself. eh64.c reads the same FH4 tables.
+                tg = _fh4_targets(data, secs, fo, base, begin)
+                handlers.update(tg)
+                if tg and data[fo] & 0x10:      # FuncInfo4 TryBlockMap bit
+                    starts.add(base + begin)
                 break
             starts.add(base + begin)
             to = rva_to_off(secs, trymap)

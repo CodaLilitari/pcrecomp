@@ -138,6 +138,25 @@ Windows 11 24H2 26100.4349 (Pro), commands as in the README:
 kernel32's catalog lifts through generate64 with 0 lift errors. The closure
 adds 29 entries over 5 rounds.
 
+### Rerun on this PC before/after the incremental-link changes (2026-12-25)
+
+Same four images from this machine's System32, references rebuilt with
+`pdb_ref.py` from a local symbol cache, candidates from `0498c7f` (before)
+and `ec6fec3` plus local BSWAP lifter work (after; disasm64 unchanged from
+`ec6fec3`), both scored with the after `score_recovery.py`. Precision and
+recall are identical before/after on every image; exact ends improve
+everywhere, most on diagtrack (short ends 826 -> 173). Nothing got worse.
+
+| Image | Reference | Precision before=after | Recall before=after | Exact ends before -> after |
+|---|---:|---:|---:|---:|
+| ntdll.dll | 4,617 | 98.27% | 99.59% | 96.54% -> 97.03% |
+| kernel32.dll | 2,702 | 99.47% | 97.67% | 96.62% -> 96.66% |
+| kernelbase.dll | 6,189 | 99.42% | 99.42% | 96.71% -> 96.75% |
+| diagtrack.dll | 18,865 | 99.99% | 85.70% | 87.98% -> 91.82% |
+
+Reference counts differ slightly from the table above because this PC is on
+a newer servicing build. Full logs and scorecards stay outside the repo.
+
 ## Known gaps
 
 - **Unreferenced EH funclets.** 2,299 of diagtrack's 2,654 misses are
