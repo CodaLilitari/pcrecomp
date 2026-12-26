@@ -14,6 +14,23 @@
 
 This repo collects every tool, runtime, and hard-won trick from our PC static recompilation projects into one place. Next time we want to crack open a dusty `.exe` from 1995 and make it run again — on Windows 11, or **natively on Linux with no emulator and no Wine** — we start here.
 
+## Star Wars: Bounty Hunter on Windows x64
+
+The [Bounty Hunter host](https://github.com/CodaLilitari/swbh-recomp)
+used this branch's x64 lifter and runtime to reach Chapter 1 of the 2024
+PC release. These frames show the transition from the arena introduction
+to the player camera in the same Win29 run.
+
+| Arena introduction | In-game camera |
+| :---: | :---: |
+| [![The overhead arena camera frames Jango and the Borhek](docs/screenshots/swbh-win29-intro.jpg)](docs/screenshots/swbh-win29-intro.jpg) | [![The view moves behind Jango as the health and weapon displays appear](docs/screenshots/swbh-win29-gameplay.jpg)](docs/screenshots/swbh-win29-gameplay.jpg) |
+
+The Windows host ran a translation with 44,977 entries. The Borhek
+attacked, the health meter changed, and pause and resume worked. The
+game ran very slowly, and player movement and firing remain unconfirmed.
+See the [Win29 observations](https://github.com/CodaLilitari/swbh-recomp/blob/8fdc5dce3290029026c4f359c7ca519d8d7a5a51/docs/handoff.md)
+for the build details and limitations.
+
 ---
 
 ## What's In The Box
@@ -130,7 +147,7 @@ or IDA, whatever the architecture.
 | `ne_lift.py` | NE-aware x86-16 -> C: far calls through relocations, Win16 imports as `MODULE_API(cpu)`, x87, segment-aware memory |
 | `lift32.py` | x86-32 -> C against global registers (`recomp32`); a library. `dos=True` turns `int`, port I/O, cli/sti and segment loads into calls to a DOS host (`runtime/dos32`, [docs/DOS32.md](docs/DOS32.md)) |
 | `lift32_cpu.py` | x86-32 -> C against an explicit CPU struct, reentrant, needed for hybrid builds. x87 (80-bit operands, `fprem`, `fcmov`), MMX, packed SSE/SSE2, `lock`, bit-string ops, `bswap` |
-| `lift64_cpu.py` | x86-64 -> C: 32-bit writes zero-extend, RIP-relative operands rebuilt, 16 GPRs + 16 XMM, SSE2 packed integer, quadword string ops, `cpuid` forwarded. x87 and MMX deliberately emit `RECOMP_TODO` |
+| `lift64_cpu.py` | x86-64 -> C: 32-bit writes zero-extend, RIP-relative operands rebuilt, 16 GPRs + 16 XMM, SSE2 packed integer, quadword string ops, `cpuid` masks unsupported wide vector features. x87 and MMX deliberately emit `RECOMP_TODO` |
 | `translator.py` | `python -m tools`: the default 32-bit pipeline, analyse -> disassemble -> lift -> split into files |
 | `generate.py` | Fast 32-bit generation: one linear sweep, split on known boundaries |
 | `generate64.py` | Whole-PE x86-64 driver: chunked TUs, declarations, dispatch table, import map. It also finishes the catalog (below) |
@@ -717,7 +734,7 @@ pip install capstone pefile lief unicorn cryptography
    - **16-bit DOS**: `decode16` -> `analyze` -> `lift16` (with DOS compat runtime)
    - **16-bit Windows/OS-2 (NE)**: `ne/ne_parse` -> `ne/ne_decode` -> `lift/ne_lift`
      -> `ne/gen_*` -> `runtime/win16` (see `tools/ne/README.md`)
-   - **64-bit PE**: IDA catalog -> `lift/generate64` -> `runtime/recomp64_cpu`,
+   - **64-bit PE**: `disasm64` or IDA catalog -> `lift/generate64` -> `runtime/recomp64_cpu`,
      checked with `lift/difftest64`
    - **GoldSrc/SDK game**: `DecompileAll.java` -> `combined_classify.py` (SDK separation)
    - **C++ heavy**: `GhidraStats.java` + `msvc_mangler.py` + `parse_vtables.js`
