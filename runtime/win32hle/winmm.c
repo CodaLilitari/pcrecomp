@@ -3,8 +3,8 @@
  * no mixer and no recording device.
  * On libc for timing; waveOut plays through dsound.c's host streams, each
  * buffer given back as it has been played (by the clock with no audio at
- * all, so a game's mixer thread keeps its pace without a sound card); no
- * joystick; MCI stubbed.
+ * all, so a game's mixer thread keeps its pace without a sound card).
+ * Hosts can provide a joystick and CD audio from a BIN/CUE image.
  */
 #define _GNU_SOURCE
 #include <stdint.h>

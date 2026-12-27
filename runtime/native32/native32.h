@@ -204,6 +204,7 @@ unsigned long native32_wait(void *h, unsigned long ms);   /* DWORD/HANDLE: no wi
  * A lifted ntdll's RtlUnwind ends in NtContinue, a resume the lift cannot
  * make; native32_nt_boot puts the seh32 one in its place. */
 void native32_replace(uint32_t va, recomp_func_t fn);
+int native32_session_mute(int on);   /* this process's sound session muted or not, its level left alone; 1 if done */
 void native32_mute_winmm(void);   /* PCRECOMP_MUTE: a lifted winmm opens no device */
 recomp_func_t native32_shim(const char* name);
 /* The VA a plain-named import `name` is bound to when a shim (the host's or a
@@ -303,9 +304,24 @@ void native32_on_present_take(int (*cb)(void* surface, int version, const void* 
  * native32_headless, where real devices cannot be acquired; dx/dy/dz add up
  * until the next GetDeviceState; b is the button (0 left), dik a DIK_ code. */
 void native32_input_synthetic(int on);
+/* Off by default. For a game that acquires its devices once, at start, and drops
+ * the keyboard for good when its window is not in front just then (a click
+ * elsewhere, a launcher): that Acquire answers yes, and a read (GetDeviceData,
+ * GetDeviceState) of a device not acquired tries again; until it is, GetDeviceState
+ * says nothing is held. */
+void native32_input_reacquire(int on);
 void native32_input_mouse(int dx, int dy, int dz);
 void native32_input_button(int b, int down);
 void native32_input_key(int dik, int down);
+void native32_input_cursor(int x, int y);   /* the virtual cursor, screen coordinates */
+/* A joystick of the host's, for a game that reads one through DirectInput 1-7:
+ * listed last by EnumDevices under this name, and answered from the state
+ * below (a DIJOYSTATE: axes X, Y, Z, Rx, Ry, Rz as -1..1, 16 button bits, the
+ * hat in 1/100 degrees or -1). XInput pads are left out of the list, since
+ * the host reads those itself: otherwise the game would have the pad twice.
+ * Call native32_input_joystick before the game starts DirectInput. */
+void native32_input_joystick(const char* name);
+void native32_input_joy(const float axes[6], unsigned buttons, int hat);
 
 /* A look at every Windows -> guest call (a window procedure, a hook, ...):
  * in, at the guest stack's copy of its arguments before it runs; out, at
@@ -412,5 +428,23 @@ void native32_nt_section_file(const wchar_t* name, const wchar_t* file);
  * buffer and returns the status; unanswered apis are logged and succeed. */
 typedef uint32_t (*native32_csr_api_fn)(uint32_t data, uint32_t capture);
 void native32_csr_api(uint32_t number, native32_csr_api_fn fn);
+
+/* The lifted x87 stack, as either build has it: eight registers in g_st, or
+ * with RECOMP_X87_RING a pointer into a long buffer (recomp_types.h
+ * fp_push_ring). There the depth is how far the pointer is from the middle,
+ * plus what g_fp_top (unused by the ring) kept when the pointer last went back. */
+#ifdef RECOMP_X87_RING
+#define X87_ST              g_stp
+#define x87_depth()         (g_fp_top + (int)(g_stbuf + X87_RING / 2 - g_stp))
+#define x87_depth_set(d)    (g_fp_top = (d), g_stp = g_stbuf + X87_RING / 2, g_sti64p = g_sti64buf + X87_RING / 2)
+#define X87_POP()           fp_pop_ring()
+#define X87_PUSH(v)         fp_push_ring((v), 0)
+#else
+#define X87_ST              g_st
+#define x87_depth()         g_fp_top
+#define x87_depth_set(d)    (g_fp_top = (d))
+#define X87_POP()           fp_pop_impl(g_st, &g_fp_top)
+#define X87_PUSH(v)         fp_push_impl(g_st, &g_fp_top, (v))
+#endif
 
 #endif

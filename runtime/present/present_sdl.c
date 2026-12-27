@@ -232,10 +232,11 @@ static void display_menu(void) {
 }
 
 /* F10, or a right-click on the bars: Display, then the title's own pages. */
-static void settings_menu(void) {
+static void settings_menu_1(void) {
     sdl_menu m;
     capture(0);
     release_mouse();
+    present_release_held();   /* the dialog takes the key-ups */
     memset(&m, 0, sizeof m);
     snprintf(m.text, sizeof m.text, "Scaling: %s\nColor: %s%s\n", present_scale_name(g_present.scale),
              g_present.look ? "vivid" : "natural", present_title.mute && g_present.muted ? "\nSound: muted" : "");
@@ -258,6 +259,12 @@ static void settings_menu(void) {
     }
     else if (m.ids[c] == -1) display_menu();
     else if (present_title.command) { present_title.command(m.ids[c]); changed(); }
+}
+static void settings_menu(void) {
+    present_menu_open = 1;
+    if (present_title.tick) present_title.tick();   /* the dialog stops the ticks: one to read the pads as let go */
+    settings_menu_1();
+    present_menu_open = 0;
 }
 
 /* ---- input ------------------------------------------------------------------ */
@@ -289,18 +296,20 @@ static int pc_scancode(SDL_Scancode s) {
 
 /* A key of the presenter's that the title left to its game reads as no key of
  * ours (SDLK_UNKNOWN), so it goes to the game. */
-static SDL_Keycode game_key(SDL_Keycode k) {
+static SDL_Keycode game_key(SDL_Keycode k, int mod) {
     int gk = present_title.game_keys;
-    if ((k == SDLK_F9 && gk & PRESENT_KEY_F9) || (k == SDLK_F11 && gk & PRESENT_KEY_F11) || (k == SDLK_F12 && gk & PRESENT_KEY_F12))
+    if ((k == SDLK_F9 && gk & PRESENT_KEY_F9) || (k == SDLK_F11 && gk & PRESENT_KEY_F11) || (k == SDLK_F12 && gk & PRESENT_KEY_F12) ||
+        (k == SDLK_F10 && gk & PRESENT_KEY_F10 && !((mod & KMOD_CTRL) && (mod & KMOD_SHIFT))))   /* Ctrl+Shift+F10 stays the menu */
         return SDLK_UNKNOWN;
     return k;
 }
 
 static int in_dst(int x, int y) { return x >= dst.x && y >= dst.y && x < dst.x + dst.w && y < dst.y + dst.h; }
 
+/* The frame pixel under the middle of the window's, the one drawn there. */
 static void to_frame(int x, int y, int* fx, int* fy) {
-    *fx = dst.w > 0 ? (int)((long long)(x - dst.x) * s_frame.w / dst.w) : 0;
-    *fy = dst.h > 0 ? (int)((long long)(y - dst.y) * s_frame.h / dst.h) : 0;
+    *fx = dst.w > 0 ? (int)((2 * (long long)(x - dst.x) + 1) * s_frame.w / (2 * dst.w)) : 0;
+    *fy = dst.h > 0 ? (int)((2 * (long long)(y - dst.y) + 1) * s_frame.h / (2 * dst.h)) : 0;
     *fx = *fx < 0 ? 0 : *fx >= s_frame.w ? s_frame.w - 1 : *fx;
     *fy = *fy < 0 ? 0 : *fy >= s_frame.h ? s_frame.h - 1 : *fy;
 }
@@ -312,8 +321,9 @@ static void event(const SDL_Event* e) {
         if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST) { capture(0); release_mouse(); present_release_held(); }
         break;
     case SDL_KEYDOWN: {
-        SDL_Keycode k = game_key(e->key.keysym.sym);
-        int mod = e->key.keysym.mod, alt_enter = k == SDLK_RETURN && (mod & KMOD_ALT);
+        int mod = e->key.keysym.mod;
+        SDL_Keycode k = game_key(e->key.keysym.sym, mod);
+        int alt_enter = k == SDLK_RETURN && (mod & KMOD_ALT);
         if (alt_enter || k == SDLK_F11) {
             if (!e->key.repeat) { present_set_fullscreen(!g_present.fullscreen); changed(); }
             s_enter_taken |= alt_enter;
@@ -329,7 +339,7 @@ static void event(const SDL_Event* e) {
         if (sc) present_key(sc, 1);   /* repeats too, as on a PC keyboard */
         break; }
     case SDL_KEYUP: {
-        SDL_Keycode k = game_key(e->key.keysym.sym);
+        SDL_Keycode k = game_key(e->key.keysym.sym, e->key.keysym.mod);
         if (k == SDLK_F9 || k == SDLK_F10 || k == SDLK_F11 || k == SDLK_F12) return;
         if (k == SDLK_RETURN && s_enter_taken) { s_enter_taken = 0; return; }
         int sc = pc_scancode(e->key.keysym.scancode);
@@ -492,18 +502,26 @@ int present_test(const char* dir) {
 
 /* ---- the pad ------------------------------------------------------------------ */
 
-int present_pad_read(present_pad* p) {
-    static SDL_GameController* gc;
+int present_pad_read(present_pad* p) { return present_pad_read_n(0, p); }
+
+int present_pad_read_n(int n, present_pad* p) {
+    static SDL_GameController* gcs[PRESENT_PADS];   /* pad n; one that leaves frees its number */
     static int tried;
     memset(p, 0, sizeof *p);
-    if (!wnd || !(SDL_GetWindowFlags(wnd) & SDL_WINDOW_INPUT_FOCUS)) return 0;
-    if (!gc) {
+    if (n < 0 || n >= PRESENT_PADS || present_menu_open || !wnd || !(SDL_GetWindowFlags(wnd) & SDL_WINDOW_INPUT_FOCUS)) return 0;
+    if (!gcs[n]) {
         if (!tried++) SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
-        for (int i = 0; !gc && i < SDL_NumJoysticks(); i++)
-            if (SDL_IsGameController(i)) gc = SDL_GameControllerOpen(i);
-        if (!gc) return 0;
+        for (int i = 0; !gcs[n] && i < SDL_NumJoysticks(); i++) {
+            SDL_GameController* c = SDL_IsGameController(i) ? SDL_GameControllerOpen(i) : NULL;
+            int taken = 0;
+            for (int k = 0; k < PRESENT_PADS; k++) taken |= c && gcs[k] == c;
+            if (taken) SDL_GameControllerClose(c);   /* opening one again only counts it */
+            else gcs[n] = c;
+        }
+        if (!gcs[n]) return 0;
     }
-    if (!SDL_GameControllerGetAttached(gc)) { SDL_GameControllerClose(gc); gc = NULL; return 0; }
+    SDL_GameController* gc = gcs[n];
+    if (!SDL_GameControllerGetAttached(gc)) { SDL_GameControllerClose(gc); gcs[n] = NULL; return 0; }
     SDL_GameControllerUpdate();
     p->lx = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX) / 32767.0f;
     p->ly = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY) / 32767.0f;
@@ -526,6 +544,9 @@ int present_pad_read(present_pad* p) {
 }
 
 /* Windows only: a game's own window, and the pad as posted keys. */
+int present_pad_ms = 8, present_pad_sendinput;
+int (*present_pad_filter)(int vk);
+void (*present_pad_joystick)(const present_pad* p, unsigned buttons);
 int present_show(void* hwnd, const present_frame* f) { (void)hwnd; (void)f; return 0; }
 void present_attach(void* hwnd) { (void)hwnd; }
 int present_takes_message(const void* msg) { (void)msg; return 0; }

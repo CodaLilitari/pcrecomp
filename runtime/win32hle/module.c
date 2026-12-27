@@ -39,6 +39,8 @@ static const char *const g_system[] = {
     "kernel32", "user32", "gdi32", "advapi32", "shell32", "ole32", "oleaut32", "winmm",
     "wsock32", "ws2_32", "ddraw", "dsound", "dinput", "version", "comctl32", "comdlg32",
     "ntdll", "msvcrt", "imm32", "mpr", "rpcrt4", "uuid", "dplayx", "d3dim", "dmusic", "dsound3d",
+    "d3d8", "d3d9", "dinput8",      /* a host's own Direct3D or DirectInput, loaded by name */
+    "xinput1_3", "xinput9_1_0",     /* a host's own XInput, the same */
 };
 
 #define MAX_SYNTH 16

@@ -133,6 +133,7 @@ void hle_gdi_dc_set_colors(uint32_t hdc, uint32_t text_cr, uint32_t bk_cr, int b
 }
 void (*hle_gdi_window_hook)(void);                     /* the presenter: a blit reached the window */
 void hle_gdi_window_touched(void) { g_win_seq++; if (hle_gdi_window_hook) hle_gdi_window_hook(); }   /* a host drew into it directly */
+void hle_gdi_window_changed(void) { g_win_seq++; }    /* ...and will show it itself (hle_screen_flip) */
 int hle_gdi_window_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, unsigned *seq) {
     if (!g_win_px) return 0;
     *px = g_win_px, *w = g_win_w, *h = g_win_h, *pitch = g_win_pitch, *bpp = g_win_bpp;
@@ -852,6 +853,7 @@ static void put(dc_t *d, int x, int y, uint32_t v) {
     uint8_t *p = d->px + (ptrdiff_t)y * d->pitch + (size_t)x * (size_t)(d->bpp / 8);
     if (d->bpp == 16) *(uint16_t *)p = (uint16_t)v;
     else if (d->bpp == 32) *(uint32_t *)p = v;
+    else if (d->bpp == 24) p[0] = (uint8_t)v, p[1] = (uint8_t)(v >> 8), p[2] = (uint8_t)(v >> 16);   /* B, G, R */
     else if (d->bpp == 8) *p = (uint8_t)v;
 }
 static uint32_t get(dc_t *d, int x, int y) {
@@ -859,11 +861,8 @@ static uint32_t get(dc_t *d, int x, int y) {
         uint8_t b = (d->px + (ptrdiff_t)y * d->pitch)[x >> 1];
         return (x & 1) ? (uint32_t)(b & 0xF) : (uint32_t)(b >> 4);
     }
-    if (d->bpp == 24) {
-        const uint8_t *p = d->px + (ptrdiff_t)y * d->pitch + (size_t)x * 3;
-        return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
-    }
     const uint8_t *p = d->px + (ptrdiff_t)y * d->pitch + (size_t)x * (size_t)(d->bpp / 8);
+    if (d->bpp == 24) return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16;
     return d->bpp == 16 ? *(const uint16_t *)p : d->bpp == 8 ? *p : *(const uint32_t *)p;
 }
 /* A pixel as 0x00RRGGBB, and back: what a blit between depths goes through. */
@@ -955,7 +954,7 @@ static uint8_t *text_ink(const font_t *f, TTF_Font *t, const char *buf, int n, i
 }
 
 static void draw_text_at(dc_t *d, int lx, int ly, const char *s, int n, int under_idx) {
-    if (!d || !d->px || !s || n <= 0 || (d->bpp != 16 && d->bpp != 32)) return;
+    if (!d || !d->px || !s || n <= 0 || (d->bpp != 16 && d->bpp != 24 && d->bpp != 32)) return;
     font_t *f = FONT(d->font);
     TTF_Font *t = ttf_of(f);
     if (!t) return;

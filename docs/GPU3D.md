@@ -1,4 +1,4 @@
-# runtime/gpu3d: a DirectX 3-6 game's 3D on Direct3D 11
+# runtime/gpu3d: a DirectX 3-7 game's 3D on Direct3D 11
 
 The games of 1995-1999 hand Direct3D screen-space triangles: `D3DTLVERTEX`, transformed, lit and
 clipped by the game itself, drawn with the fixed-function state of the cards of the day. A lifted
@@ -12,12 +12,18 @@ each frame in the rasterizer.
 Direct3D shim is (execute buffers or `DrawPrimitive`, on whichever DirectDraw shim it has), it hands
 gpu3d the vertices with a state block in Direct3D's own values, and gpu3d does the rest.
 
+If your game is on `native32` and uses Direct3D 5, 6 or 7 through Windows' own DirectDraw, you may not
+need to write a shim at all: go to [d3d6](#direct3d-6-over-the-real-directdraw-d3d6). `gpu3d` is Windows
+only. Off Windows, `win32hle` has [its own Direct3D](../runtime/win32hle/README.md).
+
 | File | What |
 |---|---|
 | `gpu3d.h` | the interface |
 | `gpu3d.c` | Direct3D 11: the device, the pipeline, the layers, the window or offscreen picture |
 | `gpu3d_selftest.c` | the checks, offscreen: no window and no game |
+| `d3d6_selftest.c` | d3d6's DirectX 3 path, on the real DirectDraw, with no game |
 | `d3d6.h`, `d3d6.c` | Direct3D 6 on gpu3d for a game on the real DirectDraw (a native32 title): see below |
+| `d3d7.c` | Direct3D 7, part of `d3d6.c`: see [Direct3D 7](#direct3d-7-d3d7_attach) |
 | `cmake/pcrecomp_gpu3d.cmake` | `pcrecomp_gpu3d(<target>)`: the file and its libraries |
 
 ## Why its own module, and why not the whole of Direct3D
@@ -25,7 +31,7 @@ gpu3d the vertices with a state block in Direct3D's own values, and gpu3d does t
 The part every title of this era shares is the rasterizing: screen-space triangles and the
 fixed-function pipeline. X-Wing's `gpu.c` (xwing-recomp) is that part for execute buffers, and it has
 been copied into TIE Fighter, X-Wing vs. TIE Fighter and X-Wing Alliance, where a fix made in one
-(XWA's texture cache) never reached the others. gpu3d is that renderer once, generalised, so a title
+(XWA's texture cache) never reached the others. gpu3d is that renderer once, generalized, so a title
 keeps only its shim.
 
 The COM side stays with the title. A Direct3D shim is built on the title's DirectDraw shim (softdd
@@ -43,6 +49,10 @@ Three layers, composited at each present:
 | under | what the game drew before its 3D (a starfield, a backdrop), scaled up | `gpu3d_begin(image, key)` |
 | 3D | the triangles, in the game's coordinates, drawn at the size of the picture on screen | `gpu3d_clear`, `gpu3d_triangles` |
 | over | what the game drew after its 3D (a cockpit, a HUD, text); pixels of the key value are holes | `gpu3d_present(image, key)` |
+
+`gpu3d_triangles` calls in a row with an equal `gpu3d_state` go to Direct3D 11 as one draw, in their
+order; anything else asked of gpu3d sends the waiting ones first. A title draws as the game did,
+a sprite at a time, and need not gather them itself.
 
 A frame without `gpu3d_begin` is the 2D alone (menus). The way a shim gets the layers apart is
 X-Wing's: when a frame's 3D begins it gives gpu3d the back buffer as the under layer and fills the
@@ -64,8 +74,14 @@ vertices with x below 0 and above 640, and not cull what lies wholly outside its
 `wide` times wider, and stretches the sky-color fill it draws over exactly 0..640 to the wider edges.
 The game's 2D layers stay 4:3.
 
+**The depth buffer, read back.** Some engines lock their depth buffer to see whether the sun is behind
+something (a racing game does, for its suns and lens flares). `gpu3d_depth(w, h)` gives the 3D's depth in the
+game's coordinates, a frame or two old so nothing waits for the card; `d3d6.c` fills a locked depth
+buffer of the render target's size with it. It costs nothing for a game that never locks one. What the
+game asks about left and right of its own view (Hor+) is not in it.
+
 **The fixed-function state** (`gpu3d_state`, Direct3D's values): `D3DTBLEND_` DECAL, MODULATE,
-DECALALPHA, MODULATEALPHA, COPY and ADD; the color key (a keyed texture without alpha keeps the key
+DECALALPHA, MODULATEALPHA, COPY and ADD, and MODULATE's 2X and 4X (`gain`); the color key (a keyed texture without alpha keeps the key
 in its alpha, its keyed texels take their neighbors' color so bilinear filtering draws no fringe);
 specular; vertex fog (the specular's alpha); the alpha test; alpha blending (`D3DBLEND_` ZERO to
 SRCALPHASAT are Direct3D 11's own numbers, BOTHSRCALPHA and BOTHINVSRCALPHA set both ends); the depth
@@ -123,7 +139,7 @@ clang-cl /I. gpu3d_selftest.c gpu3d.c d3d11.lib dxgi.lib dxguid.lib user32.lib
 gpu3d_selftest [out.bmp]          (GPU3D_DRIVER=warp: on WARP)
 ```
 
-36 checks, offscreen at 960x480: a solid triangle, a 2x2 texture's four texels through the game's
+40 checks, offscreen at 960x480: a solid triangle, a 2x2 texture's four texels through the game's
 nearest filter, the color key (its hole shows what is under), half-white alpha blending over black,
 vertex fog, flat shading, Gouraud, the 2D over the 3D and its holes, the 2D moving, staying and
 going from frame to frame (only its changed rows go up), the bars outside the picture,
@@ -146,12 +162,15 @@ the function it found first, which ends a chain that would call itself.
 
 | Patched | What it does |
 |---|---|
-| `IDirectDraw`, `IDirectDraw2`, `IDirectDraw4` QueryInterface | `IDirect3D3` is d3d6's, and `IDirect3D2` (DirectX 5) |
+| `IDirectDraw`, `IDirectDraw2`, `IDirectDraw4` QueryInterface | `IDirect3D3` is d3d6's, and `IDirect3D2` (DirectX 5) and `IDirect3D` (DirectX 3) |
 | `IDirectDraw2`, `IDirectDraw4` CreateSurface | a surface made without a pixel format, the primary aside, is 5-6-5 (`force16`): windowed, it would take the desktop's 32 bits, which the games of the day could not draw; the primary is noted |
-| `IDirectDraw` EnumDisplayModes | each mode also as 16-bit, and `mode_w` x `mode_h`: a game that takes a windowed size only from the list (LithTech) can draw at any |
+| `IDirectDraw`, `IDirectDraw2`, `IDirectDraw4` EnumDisplayModes | each mode also as 16-bit, and `mode_w` x `mode_h`: a game that takes a windowed size only from the list (LithTech) can draw at any |
 | `IDirectDrawSurface4` QueryInterface | which surface an `IDirect3DTexture2` is; for a DirectX 5 game, the `IDirectDrawSurface` to `3` it keeps |
 | `IDirect3DTexture2` GetHandle, Load | for a DirectX 5 game: a handle d3d6's device knows; a new version of the texture |
 | `IDirectDrawSurface4` Blt, BltFast, GetDC, Lock | 2D into the back buffer; a new version of a texture; a blit of the back buffer to the primary is the present |
+| `IDirect3DTexture` GetHandle, Load | the same for a DirectX 3 game |
+| `IDirectDraw2`, `IDirectDraw4` GetAvailableVidMem | `windowed`: 64 MB where the driver says none; `vidmem_max`: never more than that |
+| `IDirectDrawSurface4` GetSurfaceDesc | `windowed`: the flip chain, and a depth buffer asked for in video memory, say video memory (they are in system memory) |
 | `IDirectDrawPalette` SetEntries | 8-bit textures made again |
 | `IDirectDraw`, `IDirectDraw2`, `IDirectDraw4` SetCooperativeLevel, SetDisplayMode, GetDisplayMode, RestoreDisplayMode, TestCooperativeLevel (4) | `windowed`: a full-screen game stays in its window (below) |
 | `IDirectDrawSurface4` Flip, GetAttachedSurface, Unlock | `windowed`: the flip chain's back buffer is d3d6's, Flip is the present |
@@ -187,7 +206,7 @@ colors, up to two texture coordinate sets) as lists, strips and fans with stage 
 ops and arguments, its coordinate set; `gpu3d_state.op2` .. `uv2`); table fog becomes vertex fog
 from w.
 Textures stay the game's real surfaces and are uploaded when a lock, blit or palette changed them.
-What d3d6 does not answer logs once (`D3D6_LOG=1`) and fails: execute buffers, lights, vertex
+What d3d6 does not answer logs once (`D3D6_LOG=1`) and fails: lights, vertex
 buffers, untransformed vertices, stage 2 and later. Which stages a game uses
 follows the RGB device's caps and `ValidateDevice` (one pass here; `g_d3d6.stages = 1` or
 `D3D6_STAGES=1` fails a second stage, for the game's one-stage paths): Shogo (LithTech 1) lightmaps
@@ -210,6 +229,18 @@ d3d6 hooks are the same), the primary, back buffer and target following it. `IDi
 enumerated as `DDSURFACEDESC`s, and `TEXTUREMAPBLEND` `MODULATE` to start with, DirectX 5's default.
 `SwapTextureHandles` is not answered.
 
+**DirectX 3** (Overboard!, 1997). The game asks `IDirectDraw` for `IDirect3D` and its *back buffer*
+for the device, by the device's GUID; the device draws execute buffers. `IDirect3D` is `IDirect3D3`'s
+slots over a real `IDirect3D3` asked for beside it (the devices and formats are that one's). An
+execute buffer is memory the game fills: `Execute` copies its vertices where `PROCESSVERTICES` says
+(`COPY` only, so transformed ones: a game that has Direct3D transform or light them is told once,
+under `D3D6_LOG=1`), sets its states and draws its triangles and lines, one draw for each run between
+states. Textures are `IDirect3DTexture`s by handle, loaded from another surface with `Load` or
+`TEXTURELOAD`; one asked for as `ALLOCONLOAD` in video memory is made in system memory at once.
+Its films may come with a player of their own, that makes a second `IDirectDraw`, sets a 32-bit mode
+and writes into a primary with no back buffer: that primary is a surface of d3d6's in that mode, and
+each `Unlock` shows it. `d3d6_selftest.c` does all of this without a game.
+
 The 2D: the game's blits and locks go into its real back buffer. When it next draws 3D, d3d6 puts
 the back buffer in as a layer (`gpu3d_overlay`) and fills it with the key, so the 2D lands where it
 was drawn in the order. The game's present (a blit of the back buffer to the primary) becomes
@@ -217,6 +248,18 @@ was drawn in the order. The game's present (a blit of the back buffer to the pri
 through gpu3d: the original picture in gpu3d's window. `g_d3d6_counts` has the draws, uploads,
 layers and time a frame for a title's frame-rate line. Pilot: Shogo (shogo-recomp); stage 1 came
 with KISS Psycho Circus (kiss-recomp).
+
+## Direct3D 7: d3d7_attach
+
+After the game's `DirectDrawCreateEx`, `d3d7_attach(ddraw7)`. The surfaces, `windowed`, `force16` and the present are
+`d3d6_attach`'s own hooks (`IDirectDrawSurface7` keeps their slots); `IDirect3D7`, its device and its vertex buffers are
+`d3d7.c`'s and need nothing of Windows' Direct3D. The device says "Direct3D HAL", a card of 1999 without transform and
+lighting of its own. A game that leaves those to Direct3D has them done on the CPU: matrices, materials and up to eight
+lights, fog by distance, generated and transformed texture coordinates, and triangles cut at the near plane. Left out,
+and logged once each: state blocks, vertex blending, user clip planes, stencil, a third texture stage. A game may probe
+the card through the older `DirectDrawCreate` first (Test Drive 6 does): attach `d3d6_attach` there too.
+
+There is no self-test of its own yet; Test Drive 6 is the one title on it.
 
 ## Adopting it
 

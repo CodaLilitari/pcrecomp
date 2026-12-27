@@ -49,11 +49,22 @@ static int keys_down, mute_calls;
 static void key(int sc, int down) { (void)sc; keys_down += down ? 1 : -1; }
 static void mute(int on) { (void)on; mute_calls++; }
 #ifdef _WIN32
+static int game_down, menus;        /* keys down, less those let go; settings menus opened */
 static int game_keys;               /* what reached a present_attach'd window's own procedure */
 static LPARAM game_mouse;
+static char game_said[64];          /* its mouse messages: m, D or U, and the last one's flags in game_mk */
+static WPARAM game_mk;
+static int game_held;               /* it still had the mouse when the button came up */
 static LRESULT CALLBACK game_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_KEYDOWN) game_keys++;
-    if (m == WM_MOUSEMOVE) game_mouse = lp;
+    if (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) game_down++;
+    if (m == WM_KEYUP) game_down--;
+    if (m == WM_INITMENUPOPUP) menus += present_menu_open, EndMenu();   /* the settings menu, gone before it is seen */
+    if (m >= WM_MOUSEMOVE && m <= WM_LBUTTONUP) {
+        game_mouse = lp, game_mk = wp;
+        if (m == WM_LBUTTONUP) game_held = GetCapture() == h;
+        if (strlen(game_said) < sizeof game_said - 1) strcat(game_said, m == WM_MOUSEMOVE ? "m" : m == WM_LBUTTONDOWN ? "D" : "U");
+    }
     return DefWindowProcA(h, m, wp, lp);
 }
 #endif
@@ -79,6 +90,45 @@ static uint32_t bmp_px(const char* path, int x, int y, int* w, int* h) {
     fclose(f);
     return v;
 }
+
+#ifndef _WIN32
+/* present_run with SDL's dummy driver, whose dialogs return at once */
+static int run_tick, run_buttons, run_held, run_up = -1;
+static void run_mouse(int x, int y, int b) { (void)x; (void)y; run_buttons = b; }
+static void run_push(int type, SDL_Scancode sc, SDL_Keycode k) {
+    SDL_Event e;
+    memset(&e, 0, sizeof e);
+    e.type = (Uint32)type;
+    if (type == SDL_MOUSEBUTTONDOWN) e.button.button = SDL_BUTTON_LEFT, e.button.x = 400, e.button.y = 300;
+    else e.key.keysym.scancode = sc, e.key.keysym.sym = k;
+    SDL_PushEvent(&e);
+}
+static int pad_ids[PRESENT_PADS], pads_own, pads_held, pads_up = 1;
+static unsigned pads(void) {        /* a nibble a pad: the buttons A B X Y */
+    unsigned b = 0;
+    for (int n = 0; n < PRESENT_PADS; n++) {
+        present_pad p;
+        if (present_pad_read_n(n, &p)) b |= (p.buttons >> 12) << 4 * n;
+    }
+    return b;
+}
+static void run_ticked(void) {
+    if (present_menu_open) { pads_up &= pads() == 0; pads_up |= 2; return; }   /* the menu's own tick */
+    if (++run_tick == 3) {
+        run_push(SDL_KEYDOWN, SDL_SCANCODE_LCTRL, SDLK_LCTRL);
+        run_push(SDL_KEYDOWN, SDL_SCANCODE_UP, SDLK_UP);
+        run_push(SDL_MOUSEBUTTONDOWN, 0, 0);
+    } else if (run_tick == 5) {
+        run_held = keys_down == 2 && run_buttons == 1;
+        pads_own = pads() == 0x8421;   /* pad n holds button n alone */
+        run_push(SDL_KEYDOWN, SDL_SCANCODE_F10, SDLK_F10);
+    } else if (run_tick == 7) {
+        run_up = keys_down == 0 && run_buttons == 0;
+        pads_held = pads() == 0x8421;
+        present_close();
+    }
+}
+#endif
 
 int main(int argc, char** argv) {
     present_rect r;
@@ -189,17 +239,99 @@ int main(int argc, char** argv) {
             d = present_pad_press(VK_UP, 0);
         check("two inputs on one key: down with the first, up with the last", a && !b && !c && d);
         char l3[] = "pointer = left_stick", l4[] = "a = MOUSE1", l5[] = "pointer = middle";
+        char l6[] = "y = JOY16", l7[] = "y = JOY17";
+        check("present_pad_ms: 0 and -1 neither spin nor stall", present_pad_period(0) == 1 && present_pad_period(-1) == 1 &&
+              present_pad_period(2) == 2 && present_pad_period(1 << 30) == 100);
+        {   /* a second of pointer at 2, 8 and 16 ms: Sleep(n) takes n + 1, or 15.6 a tick on a coarse timer */
+            float f2 = present_pad_step(3, 2) / 3, f8 = present_pad_step(9, 8) / 9, f16 = present_pad_step(17, 16) / 17;
+            float c2 = present_pad_step(15.6, 2), c8 = present_pad_step(15.6, 8), c16 = present_pad_step(31.2, 16) / 2;
+            check("present_pad_ms: the pointer's speed is the same at 2, 8 and 16", f2 > f8 * 0.99f && f2 < f8 * 1.01f &&
+                  f16 > f8 * 0.99f && f16 < f8 * 1.01f && c2 == c8 && c16 == c8);
+        }
+        check("a joystick button, and one past the last", present_pad_line(l6, 6) && present_pad_mapped("y") == 0x100 + 15 && !present_pad_line(l7, 7));
         check("the pointer: a stick, the mouse's buttons", present_pad_line(l3, 3) && present_pad_pointer == 1 &&
               present_pad_line(l4, 4) && present_pad_mapped("a") == VK_LBUTTON && !present_pad_line(l5, 5));
+        present_pad p = { 0 };         /* which JOYn buttons a pad presses, any pad */
+        char l8[] = "rt = JOY1", l9[] = "stick_left = JOY3";
+        p.rt = 1; p.lx = -1; p.buttons = PRESENT_PAD_Y | PRESENT_PAD_A;
+        check("a pad's joystick buttons", present_pad_line(l8, 8) && present_pad_line(l9, 9) && present_pad_joy_buttons(&p) == 0x8005);
         remove(ini);
     }
-    /* present_attach: a window the game draws itself (hidden, as a --headless run's is) */
+    /* present_show: the game's window, its mouse in frame pixels: every pixel of
+     * the picture is reached, and is the one drawn under the pointer */
     {
+        static uint8_t big[640 * 480];
+        present_frame g = { big, 640, 480, 8, 640, pal, 0, 0 };
+        static const int sizes[][2] = { { 640, 480 }, { 853, 640 }, { 1000, 517 }, { 1440, 1080 }, { 1921, 1003 } };
         WNDCLASSA wc = { 0 };
         wc.lpfnWndProc = game_proc;
         wc.lpszClassName = "present_selftest_game";
         RegisterClassA(&wc);
         HWND h = CreateWindowExA(0, wc.lpszClassName, "game", WS_POPUP, 0, 0, 640, 480, NULL, NULL, NULL, NULL);
+        int bad = 0, i, scale;
+        g_present.fullscreen = 0, g_present.gdi = 1;
+        present_show(h, &g);
+        ShowWindow(h, SW_HIDE);
+        for (scale = 0; scale < PRESENT_SCALES; scale++)
+            for (i = 0; i < (int)(sizeof sizes / sizeof sizes[0]); i++) {
+                RECT c;
+                present_rect d;
+                g_present.scale = scale;
+                SetWindowLongA(h, GWL_STYLE, WS_POPUP);
+                SetWindowPos(h, NULL, 0, 0, sizes[i][0], sizes[i][1], SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                GetClientRect(h, &c);
+                present_show(h, &g);
+                present_fit(c.right, c.bottom, &g, scale, &d);
+                int dw = d.right - d.left, was = -1;
+                for (int x = d.left; x < d.right; x++) {
+                    int want = (int)((x - d.left + 0.5) * 640 / dw);
+                    SendMessageA(h, WM_MOUSEMOVE, 0, MAKELPARAM(x, d.top));
+                    if (LOWORD(game_mouse) != want || (dw >= 640 && want > was + 1)) bad++;
+                    was = want;
+                }
+                if (was != 639) bad++;
+            }
+        check("show: at every scaling and size the mouse is on the pixel drawn there, first to last", !bad);
+        RECT c;
+        present_rect d;
+        g_present.scale = PRESENT_INTEGER;
+        SetWindowPos(h, NULL, 0, 0, 1000, 600, SWP_NOZORDER | SWP_NOACTIVATE);
+        present_show(h, &g);
+        GetClientRect(h, &c);
+        present_fit(c.right, c.bottom, &g, PRESENT_INTEGER, &d);
+        game_said[0] = 0;
+        SendMessageA(h, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(2, 2));
+        SendMessageA(h, WM_LBUTTONUP, 0, MAKELPARAM(2, 2));
+        check("show: a press on the bars is not the game's", !game_said[0]);
+        SendMessageA(h, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(d.left + 10, d.top + 20));
+        int held = GetCapture() == h;
+        SendMessageA(h, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(-50, d.top + 30));
+        int edge = game_mouse == MAKELPARAM(0, 30);
+        SendMessageA(h, WM_LBUTTONUP, 0, MAKELPARAM(-60, d.top + 30));
+        check("show: a drag that leaves the picture is held to it and ends", held && edge && game_held && !strcmp(game_said, "DmU") && GetCapture() != h);
+        /* the pad's pointer (pad.c posts these): 1/1000 pixels of a 320-wide picture */
+        SendMessageA(h, WM_MOUSEMOVE, 0, MAKELPARAM(d.left + 100, d.top + 100));
+        game_said[0] = 0;
+        SendMessageA(h, PRESENT_WM_PAD_POINTER, 5000, (LPARAM)-10000);
+        int moved = game_mouse == MAKELPARAM(110, 80);
+        SendMessageA(h, WM_MOUSEMOVE, 0, MAKELPARAM(d.left + 100, d.top + 100));   /* Windows', with no motion */
+        SendMessageA(h, PRESENT_WM_PAD_BUTTON, 1, 1);
+        int down = game_mouse == MAKELPARAM(110, 80) && game_mk == MK_LBUTTON;
+        SendMessageA(h, PRESENT_WM_PAD_POINTER, 1000, 0);
+        int drag = game_mk == MK_LBUTTON;
+        SendMessageA(h, PRESENT_WM_PAD_BUTTON, 1, 0);
+        check("show: the pad's pointer and button reach the game's procedure as the mouse's", moved && down && drag &&
+              !strcmp(game_said, "mDmU") && game_mk == 0);
+        SendMessageA(h, PRESENT_WM_PAD_BUTTON, 1, 1);
+        SendMessageA(h, WM_ACTIVATE, WA_INACTIVE, 0);
+        check("show: a button held when the window loses the focus is let go", !strcmp(game_said, "mDmUDU"));
+        present_release();
+        g_present.gdi = 0;
+        DestroyWindow(h);
+    }
+    /* present_attach: a window the game draws itself (hidden, as a --headless run's is) */
+    {
+        HWND h = CreateWindowExA(0, "present_selftest_game", "game", WS_POPUP, 0, 0, 640, 480, NULL, NULL, NULL, NULL);
         g_present.fullscreen = 0;
         present_attach(h);
         check("attach: the presenter's window, its style a window's, still hidden",
@@ -208,10 +340,30 @@ int main(int argc, char** argv) {
         MSG f11 = { h, WM_KEYDOWN, VK_F11, 0 }, f12 = { h, WM_KEYDOWN, VK_F12, 0 }, f9 = { h, WM_KEYDOWN, VK_F9, 0 };
         check("attach: F11 is ours, F9 and F12 the game's", present_takes_message(&f11) && !present_takes_message(&f12) &&
               !present_takes_message(&f9));
+        {   /* F10 is the menu unless the title leaves it to its game; then Ctrl+Shift+F10 is */
+            MSG f10 = { h, WM_KEYDOWN, VK_F10, 0 };
+            BYTE ks[256], held[256];
+            int own = present_takes_message(&f10);
+            present_title.game_keys |= PRESENT_KEY_F10;
+            int game = !present_takes_message(&f10);
+            GetKeyboardState(ks); memcpy(held, ks, sizeof held);
+            held[VK_CONTROL] = held[VK_SHIFT] = 0x80; SetKeyboardState(held);
+            int chord = present_takes_message(&f10);
+            SetKeyboardState(ks);
+            present_title.game_keys &= ~PRESENT_KEY_F10;
+            check("attach: F10 the menu; with PRESENT_KEY_F10 the game's, Ctrl+Shift+F10 still the menu", own && game && chord);
+        }
         SendMessageA(h, WM_KEYDOWN, VK_F12, 0);
         SendMessageA(h, WM_MOUSEMOVE, 0, MAKELPARAM(600, 400));
         check("attach: F12 and the mouse reach the game's procedure, the mouse unmapped",
               game_keys == 1 && game_mouse == MAKELPARAM(600, 400));
+        SendMessageA(h, WM_KEYUP, VK_F12, 0);
+        game_down = menus = 0, game_said[0] = 0;
+        SendMessageA(h, WM_KEYDOWN, VK_CONTROL, 0x001D0001);
+        SendMessageA(h, WM_SYSKEYDOWN, VK_MENU, 0x20380001);
+        SendMessageA(h, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, 5));
+        SendMessageA(h, WM_KEYDOWN, VK_F10, 0);
+        check("attach: keys and a button held when the menu opens are let go", menus && !present_menu_open && !game_down && !strcmp(game_said, "DU"));
         SetWindowLongA(h, GWL_STYLE, WS_POPUP);   /* as a game's own fullscreen toggle (the SDK's) makes it */
         present_set_fullscreen(1);
         present_set_fullscreen(0);
@@ -241,6 +393,19 @@ int main(int argc, char** argv) {
     }
 #ifndef _WIN32
     SDL_Init(0);
+    setenv("SDL_VIDEODRIVER", "dummy", 1);
+    setenv("SDL_RENDER_DRIVER", "software", 1);
+    keys_down = 0;
+    present_title.key = key, present_title.mouse = run_mouse, present_title.frame = frame, present_title.tick = run_ticked;
+    SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
+    for (int n = 0; n < PRESENT_PADS; n++) {
+        pad_ids[n] = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_CONTROLLER_AXIS_MAX, SDL_CONTROLLER_BUTTON_MAX, 0);
+        SDL_JoystickSetVirtualButton(SDL_JoystickOpen(pad_ids[n]), SDL_CONTROLLER_BUTTON_A + n, 1);
+    }
+    present_run();
+    check("run: keys and a button held when the menu opens are let go", run_held && run_up == 1);
+    check("run: four pads, each its own, let go while the menu is open", pads_own && pads_up == 3 && pads_held);
+    present_title.mouse = NULL, present_title.tick = NULL;
 #endif
     int bad = present_test(dir);
     check("present_test drew all five", bad == 0);

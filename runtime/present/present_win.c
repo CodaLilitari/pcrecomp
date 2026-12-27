@@ -37,11 +37,13 @@ static int s_cw, s_ch;
 static WINDOWPLACEMENT s_placed = { sizeof s_placed };   /* the window before fullscreen */
 static int s_have_placed;                                 /* ... if it was a window then */
 static int s_buttons, s_enter_taken;
+static int s_captured;              /* the game's window: we took the mouse for a held button */
 static POINT s_last;                /* captured: where the pointer was, client pixels */
 static volatile int s_closing;
 
 enum { ID_SCALE = 0x7F00, ID_VIVID = 0x7F10, ID_FULL, ID_PAD, ID_PADINI, ID_MUTE, ID_GAMEMENU };
 static POINT s_at;                  /* not captured: where the game's pointer is, frame pixels */
+static int s_pad_has;               /* the pad moved the pointer last (the game's window) */
 static double s_pad_x, s_pad_y;     /* the pad's pointer (pad.c), frame pixels, to the fraction */
 static LPARAM s_mouse_lp = -1;      /* not captured: the last WM_MOUSEMOVE's client point */
 
@@ -89,8 +91,14 @@ static void capture(int on) {
 }
 
 /* Not captured: the buttons the game holds, let go (the menu, the focus lost). */
+static void game_button(int bit, int down);
 static void release_mouse(void) {
-    if (present_title.mouse_move || !s_buttons) return;
+    if (s_attached || (!s_adopted && present_title.mouse_move) || !s_buttons) return;
+    if (s_adopted) {
+        for (int b = 1; b <= 4; b <<= 1) game_button(b, 0);
+        if (s_captured) s_captured = 0, ReleaseCapture();
+        return;
+    }
     s_buttons = 0;
     ReleaseCapture();
     if (present_title.mouse) present_title.mouse(s_at.x, s_at.y, 0);
@@ -122,13 +130,14 @@ static void pointer_moved(int x, int y) {
 
 /* A client point in frame pixels, held to the picture: in the bars it is the
  * picture's edge, where a game's edge scrolling expects a player at the
- * screen's edge. */
+ * screen's edge. It is the frame pixel under the middle of the client's, the
+ * one drawn there. */
 static POINT to_frame(int x, int y) {
     POINT p = { 0, 0 };
     int dw = s_dst.right - s_dst.left, dh = s_dst.bottom - s_dst.top;
     if (dw <= 0 || dh <= 0) return p;
-    p.x = (LONG)((long long)(x - s_dst.left) * s_frame.w / dw);
-    p.y = (LONG)((long long)(y - s_dst.top) * s_frame.h / dh);
+    p.x = (LONG)((2 * (long long)(x - s_dst.left) + 1) * s_frame.w / (2 * dw));
+    p.y = (LONG)((2 * (long long)(y - s_dst.top) + 1) * s_frame.h / (2 * dh));
     p.x = p.x < 0 ? 0 : p.x >= s_frame.w ? s_frame.w - 1 : p.x;
     p.y = p.y < 0 ? 0 : p.y >= s_frame.h ? s_frame.h - 1 : p.y;
     return p;
@@ -286,9 +295,33 @@ static void next_scale(void) {
     fprintf(stderr, "[present] scaling: %s\n", present_scale_name(g_present.scale));
 }
 
+/* What is down in the game's own window: its keys reach its procedure without
+ * present_key (and an attached one's mouse without s_buttons), so they are let
+ * go here (by WM_KEYUP: an Alt's WM_SYSKEYUP is
+ * the window's menu). A game that takes its keys off the queue itself is not
+ * seen. */
+static LPARAM s_game_down[256];
+static void game_key(WPARAM vk, LPARAM lp, int down) { if (vk < 256) s_game_down[vk] = down ? lp | 1 : 0; }
+static void release_game_keys(void) {
+    POINT p;
+    GetCursorPos(&p);
+    ScreenToClient(s_wnd, &p);
+    for (int vk = 0; vk < 256; vk++) {
+        LPARAM lp = s_game_down[vk];
+        s_game_down[vk] = 0;
+        if (!lp || !s_adopted) continue;
+        if (vk > VK_MBUTTON) CallWindowProcA(s_game_proc, s_wnd, WM_KEYUP, vk, (lp & 0x01FF0000) | (LPARAM)0xC0000001);
+        else CallWindowProcA(s_game_proc, s_wnd, vk == VK_LBUTTON ? WM_LBUTTONUP : vk == VK_RBUTTON ? WM_RBUTTONUP : WM_MBUTTONUP,
+                             0, MAKELPARAM(p.x, p.y));
+    }
+}
+
 static void menu_at(int sx, int sy) {
+    present_menu_open = 1;
     capture(0);
     release_mouse();
+    present_release_held();   /* the menu takes the key-ups: Ctrl and Shift of its own chord stayed down */
+    release_game_keys();
     HMENU m = CreatePopupMenu(), sc = CreatePopupMenu();
     int gk = present_title.game_keys;
     for (int i = 0; i < PRESENT_SCALES; i++)
@@ -317,6 +350,7 @@ static void menu_at(int sx, int sy) {
         if (GetMenuItemCount(m) == n + 1) DeleteMenu(m, n, MF_BYPOSITION);   /* it added nothing */
     }
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, 0, s_wnd, NULL);
+    present_menu_open = 0;
     DestroyMenu(m);   /* and its submenus */
     if (cmd == ID_GAMEMENU) {        /* the game's key, pressed and let go */
         present_key(present_title.menu_key, 1);
@@ -348,13 +382,18 @@ static void menu_at_mouse(void) {
     menu_at(p.x, p.y);
 }
 
+/* F10 left to the game (PRESENT_KEY_F10): the menu is Ctrl+Shift+F10. */
+static int settings_chord(void) { return (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000); }
+static const char* settings_key(void) { return present_title.game_keys & PRESENT_KEY_F10 ? "Ctrl+Shift+F10" : "F10"; }
+
 /* The presenter's keys: F9, F10, F11, F12 and Alt+Enter, less any the title
- * leaves to its game (Warcraft's F9), and the picture's (F9, F12) when the
- * game draws its window itself. */
+ * leaves to its game (Warcraft's F9; G-Nome's F9 and F10, two of its F1-F10
+ * orders), and the picture's (F9, F12) when the game draws its window itself. */
 static int is_ours(WPARAM vk, LPARAM lp) {
     int gk = present_title.game_keys | (s_attached ? PRESENT_KEY_F9 | PRESENT_KEY_F12 : 0);
-    return (vk == VK_F9 && !(gk & PRESENT_KEY_F9)) || vk == VK_F10 || (vk == VK_F11 && !(gk & PRESENT_KEY_F11)) ||
-           (vk == VK_F12 && !(gk & PRESENT_KEY_F12)) || (vk == VK_RETURN && (lp & (1 << 29)));
+    return (vk == VK_F9 && !(gk & PRESENT_KEY_F9)) || (vk == VK_F10 && (!(gk & PRESENT_KEY_F10) || settings_chord())) ||
+           (vk == VK_F11 && !(gk & PRESENT_KEY_F11)) || (vk == VK_F12 && !(gk & PRESENT_KEY_F12)) ||
+           (vk == VK_RETURN && (lp & (1 << 29)));
 }
 
 /* One of them on its first press (holding F12 no longer runs through the
@@ -376,19 +415,33 @@ static void key(LPARAM lp, int down) {
     present_key(((lp >> 16) & 0xFF) | ((lp & (1 << 24)) ? 0xE000 : 0), down);
 }
 
+/* The game's window: the mouse as it was handed on last, to its procedure. */
+static LRESULT game_mouse(UINT m) {
+    WPARAM mk = (s_buttons & 1 ? MK_LBUTTON : 0) | (s_buttons & 2 ? MK_RBUTTON : 0) | (s_buttons & 4 ? MK_MBUTTON : 0);
+    return CallWindowProcA(s_game_proc, s_wnd, m, mk, MAKELPARAM(s_at.x, s_at.y));
+}
+static void game_button(int bit, int down) {
+    if (!(s_buttons & bit) == !down) return;
+    s_buttons ^= bit;
+    game_mouse(bit == 1 ? down ? WM_LBUTTONDOWN : WM_LBUTTONUP : bit == 2 ? down ? WM_RBUTTONDOWN : WM_RBUTTONUP
+             : down ? WM_MBUTTONDOWN : WM_MBUTTONUP);
+}
+
 /* The pad as the mouse (pad.c's mapper): a move, in 1/1000 pixel of a
  * 320-wide picture, or a button (bit, down). The pointer starts where the
  * mouse left it. */
 static void pad_mouse(double dx, double dy, int bit, int down) {
     double k = s_frame.w / 320.0 / 1000;
-    if (bit) s_buttons = down ? s_buttons | bit : s_buttons & ~bit;
-    if (present_title.mouse_move) { present_title.mouse_move(dx * k, dy * k, s_buttons); return; }
-    if (!present_title.mouse) return;
+    if (s_adopted ? s_attached || !s_frame.w : !present_title.mouse && !present_title.mouse_move) return;
+    if (bit && !s_adopted) s_buttons = down ? s_buttons | bit : s_buttons & ~bit;
+    if (!s_adopted && present_title.mouse_move) { present_title.mouse_move(dx * k, dy * k, s_buttons); return; }
     if ((int)s_pad_x != s_at.x || (int)s_pad_y != s_at.y) { s_pad_x = s_at.x; s_pad_y = s_at.y; }
     s_pad_x += dx * k; s_pad_y += dy * k;
     s_pad_x = s_pad_x < 0 ? 0 : s_pad_x > s_frame.w - 1 ? s_frame.w - 1 : s_pad_x;
     s_pad_y = s_pad_y < 0 ? 0 : s_pad_y > s_frame.h - 1 ? s_frame.h - 1 : s_pad_y;
     s_at.x = (LONG)s_pad_x; s_at.y = (LONG)s_pad_y;
+    s_pad_has = 1;
+    if (s_adopted) { if (bit) game_button(bit, down); else game_mouse(WM_MOUSEMOVE); return; }
     present_title.mouse(s_at.x, s_at.y, s_buttons);
 }
 
@@ -452,7 +505,8 @@ static LRESULT CALLBACK own_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             POINT p;
             GetCursorPos(&p);
             ScreenToClient(h, &p);
-            SetCursor(on_bars(MAKELPARAM(p.x, p.y)) ? LoadCursor(NULL, IDC_ARROW) : NULL);
+            SetCursor(on_bars(MAKELPARAM(p.x, p.y)) ? LoadCursor(NULL, IDC_ARROW) :
+                      present_title.cursor && !present_captured ? (HCURSOR)present_title.cursor() : NULL);
             return TRUE;
         }
         break;
@@ -515,15 +569,42 @@ void present_close(void) {
 
 /* ---- the game's window -------------------------------------------------- */
 
+/* A mouse message of the game's window, before it is handed on: where it is in
+ * frame pixels, a button held keeps the mouse (a drag that leaves the window
+ * still ends), a press on the bars is not the game's. 1 to drop it. */
+static int adopted_mouse(HWND h, UINT m, LPARAM* lp) {
+    int bit = m >= WM_LBUTTONDOWN && m <= WM_LBUTTONDBLCLK ? 1 : m >= WM_RBUTTONDOWN && m <= WM_RBUTTONDBLCLK ? 2
+            : m >= WM_MBUTTONDOWN && m <= WM_MBUTTONDBLCLK ? 4 : 0;
+    int up = m == WM_LBUTTONUP || m == WM_RBUTTONUP || m == WM_MBUTTONUP;
+    if (m == WM_MOUSEMOVE) {
+        int same = *lp == s_mouse_lp;
+        s_mouse_lp = *lp;
+        if (same && s_pad_has) return 1;   /* nothing moved: the pointer stays where the pad has it */
+        s_pad_has = 0;
+    }
+    if (bit && on_bars(*lp) && !(s_buttons & (up ? bit : 7))) return 1;
+    if (bit && !up) {
+        if (!s_buttons && GetCapture() != h) SetCapture(h), s_captured = 1;
+        s_buttons |= bit;
+    } else if (bit) {
+        s_buttons &= ~bit;
+    }
+    s_at = to_frame(GET_X_LPARAM(*lp), GET_Y_LPARAM(*lp));
+    *lp = MAKELPARAM(s_at.x, s_at.y);
+    return 0;
+}
+
 /* Ahead of the game's own procedure: our keys, the menu's right-click, and
  * its mouse in frame pixels. */
 static LRESULT CALLBACK adopted_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
         if (our_key(wp, lp, 1)) return 0;
+        game_key(wp, lp, 1);
         break;
     case WM_KEYUP: case WM_SYSKEYUP:
         if (our_key(wp, lp, 0)) return 0;
+        game_key(wp, lp, 0);
         break;
     case WM_SYSCHAR:
         if (wp == VK_RETURN) return 0;                            /* no beep on Alt+Enter */
@@ -534,13 +615,26 @@ static LRESULT CALLBACK adopted_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_EXITSIZEMOVE:
         remember_place();
         break;
+    case PRESENT_WM_PAD_POINTER: pad_mouse((int)wp, (int)lp, 0, 0); return 0;
+    case PRESENT_WM_PAD_BUTTON: pad_mouse(0, 0, (int)wp, (int)lp); return 0;
+    case WM_ACTIVATE:   /* Alt+Tab in a drag: the button's release goes elsewhere */
+        if (LOWORD(wp) == WA_INACTIVE) release_mouse();
+        break;
     case WM_SIZE:
         if (s_attached) s_cw = LOWORD(lp), s_ch = HIWORD(lp);   /* present_client's */
         break;
     }
+    if (s_attached) switch (m) {
+    case WM_LBUTTONDOWN: case WM_LBUTTONUP: game_key(VK_LBUTTON, 0, m == WM_LBUTTONDOWN); break;
+    case WM_RBUTTONDOWN: case WM_RBUTTONUP: game_key(VK_RBUTTON, 0, m == WM_RBUTTONDOWN); break;
+    case WM_MBUTTONDOWN: case WM_MBUTTONUP: game_key(VK_MBUTTON, 0, m == WM_MBUTTONDOWN); break;
+    }
     if (!s_attached && m >= WM_MOUSEFIRST && m <= WM_XBUTTONDBLCLK && m != WM_MOUSEWHEEL) {
-        POINT p = to_frame(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        lp = MAKELPARAM(p.x, p.y);
+        if (adopted_mouse(h, m, &lp)) return 0;
+        LRESULT r = CallWindowProcA(s_game_proc, h, m, wp, lp);
+        /* after the game has its button's release: losing the capture first cancels a drag */
+        if (!s_buttons && s_captured) s_captured = 0, ReleaseCapture();
+        return r;
     }
     return CallWindowProcA(s_game_proc, h, m, wp, lp);
 }
@@ -559,8 +653,8 @@ static void adopt(HWND h) {
     RECT r = first_place(0, 0);
     SetWindowPos(h, HWND_NOTOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     s_game_proc = (WNDPROC)SetWindowLongPtrA(h, GWLP_WNDPROC, (LONG_PTR)adopted_proc);
-    fprintf(stderr, "[present] the game's window: scaling %s (F10 settings, F11 fullscreen, F12 scaling, F9 color)\n",
-            present_scale_name(g_present.scale));
+    fprintf(stderr, "[present] the game's window: scaling %s (%s settings, F11 fullscreen, F12 scaling, F9 color)\n",
+            present_scale_name(g_present.scale), settings_key());
     if (g_present.fullscreen) present_set_fullscreen(1);
 }
 
@@ -578,7 +672,7 @@ void present_attach(void* hwnd) {
     RECT r = first_place(cr.right, cr.bottom);   /* its last place, else its own size, centered */
     SetWindowPos(h, HWND_NOTOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
     s_game_proc = (WNDPROC)SetWindowLongPtrA(h, GWLP_WNDPROC, (LONG_PTR)adopted_proc);
-    fprintf(stderr, "[present] the game's window, drawn by the game (F10 settings, F11 fullscreen)\n");
+    fprintf(stderr, "[present] the game's window, drawn by the game (%s settings, F11 fullscreen)\n", settings_key());
     if (g_present.fullscreen) present_set_fullscreen(1);
 }
 

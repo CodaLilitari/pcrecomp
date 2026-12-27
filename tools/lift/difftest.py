@@ -248,6 +248,16 @@ CASES = [
     # as a whole number rather than a last-place one.
     Case('fpu.int-roundtrip', bytes.fromhex('db06db1f'),           # fild [esi]; fistp [edi]
          mem={SCRATCH: struct.pack('<i', -12345)}),
+    # A value the integer cannot hold, or NaN, stores the integer indefinite:
+    # 0x8000, 0x80000000, 0x8000000000000000. `edge` crosses the limit by rounding.
+    *[Case('fpu.%s-indefinite-%s' % (name, half), b''.join(
+        bytes([0xDD, 0x46, 8 * i, op, modrm + 0x47, 8 * i]) + (b'' if pops else bytes.fromhex('ddd8')) for i in range(4)),
+           mem={SCRATCH: struct.pack('<4d', *vals)})
+      for name, op, modrm, pops, limit in (('fist16', 0xDF, 0x10, 0, 2.0 ** 15), ('fistp16', 0xDF, 0x18, 1, 2.0 ** 15),
+                                           ('fist32', 0xDB, 0x10, 0, 2.0 ** 31), ('fistp32', 0xDB, 0x18, 1, 2.0 ** 31),
+                                           ('fistp64', 0xDF, 0x38, 1, 2.0 ** 63))
+      for half, vals in (('edge', (-limit, limit, limit - 0.5, -limit - 1)),
+                         ('far', (limit * 2.5 + 7, -1e300, float('inf'), float('nan'))))],
 
     # Single precision in, double out: the model holds everything as a double,
     # so a float load that does not narrow first will disagree here.
@@ -385,6 +395,10 @@ CASES = [
     Case('cmpsb.repe-equal', bytes.fromhex('f3a6'),          # repe cmpsb
          {'ecx': 4},
          mem={SCRATCH: b'ABCD', SCRATCH + 0x100: b'ABCD'}, undef=('AF',)),
+    Case('cmpsb.setp-setl', bytes.fromhex('a60f9ac10f9cc0'),   # cmpsb; setp cl; setl al
+         mem={SCRATCH: b'\x90', SCRATCH + 0x100: b'\x10'}),
+    Case('scasw.setp-sets', bytes.fromhex('66af0f9ac10f98c2'), # scasw; setp cl; sets dl
+         {'eax': 0x7fff}, mem={SCRATCH + 0x100: b'\xfe\xff'}),
     # The inlined memcmp sign idiom: the sbb reads CF straight after the loop.
     Case('cmpsb.repe-less-sbb', bytes.fromhex('f3a61bdb'),   # repe cmpsb; sbb ebx,ebx
          {'ecx': 4, 'ebx': 0x12345678},
@@ -682,6 +696,13 @@ CASES = [
     # sahf; setp cl -- stored first so TOP (which fnstsw does not model) is 0
     Case('fsin.c2', bytes.fromhex('dd06' 'd9e5' 'd9fe' 'dd1f' 'dfe0' '9e' '0f9ac1'),
          mem={SCRATCH: struct.pack('<d', 0.5) + bytes(24)}, undef=('OF',)),
+    # MSVC's fprem helper: fnstenv; set a condition bit in the stored status;
+    # fldenv; fnstsw ax. fld [esi]; fld [esi+4]; fcompp; fnstenv [edi];
+    # or byte [edi+5], 1; fldenv [edi]; fnstsw ax; then the image is cleared
+    # (mov [edi+n], ecx): its reserved halves, tags and pointers differ.
+    Case('fnstenv.fldenv', bytes.fromhex('d906' 'd94604' 'ded9' 'd937' '804f0501' 'd927' 'dfe0' '890f'
+                                         '894f04' '894f08' '894f0c' '894f10' '894f14' '894f18'),
+         regs={'ecx': 0}, mem={SCRATCH: struct.pack('<ff', 1.0, 1.0) + bytes(24)}, undef=('AF',)),
     # fsincos leaves ST(0)=cos, ST(1)=sin: fld qword [esi]; fsincos;
     # fstp qword [edi]; fstp qword [edi+8] (MechCommander 2's camera)
     Case('fsincos', bytes.fromhex('dd06' 'd9fb' 'dd1f' 'dd5f08'),
@@ -825,7 +846,9 @@ def _sse_forms():
                      'psrlw.sat': '660f71d011', 'psllw.imm': '660f71f004',
                      'pcmpeqb': '660f74c1', 'pcmpeqw': '660f75c1', 'pcmpeqd': '660f76c1',
                      'pcmpgtb': '660f64c1', 'pcmpgtw': '660f65c1', 'pcmpgtd': '660f66c1',
-                     'pmaxsw': '660feec1', 'pminsw': '660feac1',
+                     'pmaxsw': '660feec1', 'pminsw': '660feac1', 'pmaxub': '660fdec1', 'pminub': '660fdac1',
+                     'packssdw': '660f6bc1', 'packsswb': '660f63c1', 'packuswb': '660f67c1',
+                     'packssdw.self': '660f6bc0', 'packuswb.mem': '660f674610',
                      'pextrw': '660fc5c003', 'pextrw.6': '660fc5c906', 'pinsrw': '660fc4c005',
                      'pinsrw.mem': '660fc44e0802', 'pmovmskb': '660fd7c0', 'cvtdq2pd': 'f30fe6c1',
                      'pshuflw': 'f20f70c11b', 'pshuflw.0': 'f20f70c100', 'pshufhw': 'f30f70c1b1',
@@ -838,6 +861,12 @@ def _sse_forms():
         for tag, data in (('', ps), ('.int', ints)):
             out.append(Case('sse.%s%s' % (name, tag), load + bytes.fromhex(op) + store,
                             regs={'eax': 0xFFFFFF85, 'ecx': 0x12345678}, mem={SCRATCH: data + extra}))
+    # the same on mm: movq mm0, [esi]; movq mm1, [esi+8]; op mm0, mm1; movq [edi], mm0; emms
+    for name, op in {'pmaxsw': '0feec1', 'pminsw': '0feac1', 'pmaxub': '0fdec1', 'pminub': '0fdac1',
+                     'packssdw': '0f6bc1', 'packsswb': '0f63c1', 'packuswb': '0f67c1'}.items():
+        for tag, data in (('', ps), ('.int', ints)):
+            out.append(Case('mmx.%s%s' % (name, tag), bytes.fromhex('0f6f06' '0f6f4e08' + op + '0f7f07' '0f77'),
+                            mem={SCRATCH: data + extra}))
     # double precision on its own data
     for name, op in {'addsd': 'f20f58c1', 'subsd': 'f20f5cc1', 'mulsd': 'f20f59c1', 'divsd': 'f20f5ec1',
                      'minsd': 'f20f5dc1', 'maxsd': 'f20f5fc1', 'comisd': '660f2fc1', 'ucomisd': '660f2ec1',
@@ -1325,17 +1354,40 @@ def uc_function(base, img, va, insns, c):
     return out
 
 
+# The x87 stack's storage as a runtime defines it, and what the harness needs of
+# it: under RECOMP_X87_RING st(i) is g_stp[i], and a push moves only the pointer.
+X87_C = r'''
+double   g_st[8];
+int      g_fp_top;
+#ifdef RECOMP_X87_RING
+double   g_stbuf[X87_RING], *g_stp;
+int64_t  g_sti64buf[X87_RING], *g_sti64p;
+void recomp_x87_recentre(void) { abort(); }   /* 2048 deep: the stack is not balanced */
+void dt_x87_set(int depth, double st0) {
+    memset(g_stbuf, 0, sizeof g_stbuf); memset(g_sti64buf, 0, sizeof g_sti64buf);
+    g_stp = g_stbuf + X87_RING / 2 - depth; g_sti64p = g_sti64buf + X87_RING / 2 - depth;
+    g_stp[0] = st0;
+}
+int dt_x87_depth(void) { return (int)(g_stbuf + X87_RING / 2 - g_stp); }
+#else
+void dt_x87_set(int depth, double st0) { memset(g_st, 0, sizeof g_st); g_st[0] = st0; g_fp_top = depth; }
+int dt_x87_depth(void) { return g_fp_top; }
+#endif
+double *dt_x87_st(void) { return _st; }
+'''
+
+
 FN_BODY_C = r'''/* generated by tools/lift/difftest.py --pe: the lifted body under test */
 #define RECOMP_GENERATED_CODE
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "recomp_types.h"
 %(funcs_h)s
 uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi, g_ebp;
-double   g_st[8];
-int      g_fp_top;
-uint16_t g_fpu_cw = 0x027F;
+%(x87)suint16_t g_fpu_cw = 0x027F;
 uint16_t g_seg_cs, g_seg_ds, g_seg_es, g_seg_fs, g_seg_gs, g_seg_ss;
 uint32_t g_fs_base = 0x%(teb)08Xu, g_gs_base, g_es_base, g_cs_base, g_cur_func;
 uint64_t g_mm[8];
@@ -1377,8 +1429,9 @@ static void commit(unsigned char *p, size_t n) { mprotect(p, n, PROT_READ | PROT
 #endif
 
 extern uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi, g_ebp;
-extern double g_st[8];
-extern int g_fp_top;
+void dt_x87_set(int depth, double st0);
+int dt_x87_depth(void);
+double *dt_x87_st(void);
 extern ptrdiff_t g_mem_base;
 void dt_run(void);
 uint32_t dt_eflags(void);
@@ -1391,8 +1444,8 @@ static struct { uint32_t va, n; unsigned char *ref; } reg[3] = {
 static void report(uint32_t stop) {
     int i, k;
     printf("S %%08X\nR %%08X %%08X %%08X %%08X %%08X %%08X %%08X %%08X\nF %%08X\nT %%d\n", stop,
-           g_eax, g_ecx, g_edx, g_ebx, g_esp, g_ebp, g_esi, g_edi, dt_eflags(), g_fp_top);
-    for (k = 0; k < g_fp_top && k < 8; k++) printf("V %%.17g\n", g_st[k]);
+           g_eax, g_ecx, g_edx, g_ebx, g_esp, g_ebp, g_esi, g_edi, dt_eflags(), dt_x87_depth());
+    for (k = 0; k < dt_x87_depth() && k < 8; k++) printf("V %%.17g\n", dt_x87_st()[k]);
     for (i = 0; i < 3; i++) {
         unsigned char *p = mem + reg[i].va;
         uint32_t o;
@@ -1438,7 +1491,7 @@ int main(int argc, char **argv) {
         for (int k = 0; k < 3; k++) memcpy(mem + reg[k].va, reg[k].ref, reg[k].n);
         g_eax = r[0]; g_ecx = r[1]; g_edx = r[2]; g_ebx = r[3];
         g_esp = r[4]; g_ebp = r[5]; g_esi = r[6]; g_edi = r[7];
-        memset(g_st, 0, sizeof g_st); g_st[0] = st0; g_fp_top = (int)depth;
+        dt_x87_set((int)depth, st0);
         if (!setjmp(jb)) { dt_run(); report(0x%(ret)08Xu); }
     }
     return 0;
@@ -1458,7 +1511,7 @@ def build_harness(body, name, workdir, defines, funcs_h, base, imglen):
     exe = os.path.join(workdir, 'fn.exe')
     with open(body_c, 'w') as f:
         f.write(FN_BODY_C % {'funcs_h': '#include "%s"' % funcs_h.replace('\\', '/') if funcs_h else '',
-                             'teb': FN_TEB, 'decls': ''.join('void %s(void);\n' % c for c in callees),
+                             'teb': FN_TEB, 'x87': X87_C, 'decls': ''.join('void %s(void);\n' % c for c in callees),
                              'body': body, 'name': name})
     for _ in range(4):
         stubs = ''.join('void %s(void) { dt_stop(0x%su); }\n' % (c, c[4:]) for c in callees)
@@ -1607,8 +1660,9 @@ def self_check():
     cases = fn_cases(1, 40)
     workdir = tempfile.mkdtemp(prefix='difftest-fn-')
     try:
-        bad, n = test_function(base, bytes(img), va, body, cases, workdir, ["RECOMP_LOCAL_REGS"], None)
-        assert bad == 0, f'the correct lift differs from the CPU on {bad}/{n} cases'
+        for x87 in ([], ['RECOMP_X87_RING'], ['RECOMP_X87_RING', 'RECOMP_X87_LOCAL']):
+            bad, n = test_function(base, bytes(img), va, body, cases, workdir, ['RECOMP_LOCAL_REGS'] + x87, None)
+            assert bad == 0, f'the correct lift differs from the CPU on {bad}/{n} cases {x87}'
         swapped = body.replace('sin(_a)', 'SWAP').replace('cos(_a)', 'sin(_a)').replace('SWAP', 'cos(_a)')
         bad, n = test_function(base, bytes(img), va, swapped, cases, workdir, ['RECOMP_LOCAL_REGS'], None, show=0)
         assert bad > 0, 'a body with sin and cos swapped went unnoticed'

@@ -12,6 +12,7 @@
  *   F9               color: natural or vivid
  *   F11, Alt+Enter   borderless fullscreen on the window's monitor
  *   F10, right-click on the bars   the settings menu, which a title extends
+ *                                  (Ctrl+Shift+F10 when F10 is the game's)
  *
  * A title uses it one of two ways:
  *   - its own window (a dos32 game): present_run() on the main thread; the
@@ -59,7 +60,8 @@ typedef struct {
 } present_frame;
 
 /* Keys of the presenter's that a title can leave to its game (game_keys). */
-enum { PRESENT_KEY_F9 = 1, PRESENT_KEY_F11 = 2, PRESENT_KEY_F12 = 4 };
+enum { PRESENT_KEY_F9 = 1, PRESENT_KEY_F11 = 2, PRESENT_KEY_F12 = 4,
+       PRESENT_KEY_F10 = 8 };   /* F10 the game's: Ctrl+Shift+F10 (or a right-click on the bars) is the menu */
 
 /* What the title tells the presenter. A hook left NULL is not called. */
 typedef struct {
@@ -100,6 +102,9 @@ typedef struct {
     void (*command)(int id);  /* one of them was chosen */
     const char* (*note)(void);/* a few words for the title bar now, or NULL */
     void (*mute)(int on);     /* set: the menu has Mute, and the sound follows g_present.muted */
+    void* (*cursor)(void);    /* Windows, present_run, absolute mouse: the pointer over the picture
+                               * now (an HCURSOR), for a game that uses Windows' and draws none;
+                               * NULL: none */
 } present_hooks;
 
 /* Defined by the title. */
@@ -193,6 +198,10 @@ enum { PRESENT_PAD_UP = 1, PRESENT_PAD_DOWN = 2, PRESENT_PAD_LEFT = 4, PRESENT_P
        PRESENT_PAD_X = 0x4000, PRESENT_PAD_Y = 0x8000 };
 typedef struct { float lx, ly, rx, ry, lt, rt; unsigned buttons; } present_pad;
 int present_pad_read(present_pad* p);
+/* Pad n of up to four (0 is the one above), numbered as they connect; a pad keeps its number until
+ * it is unplugged. For games with several players. */
+enum { PRESENT_PADS = 4 };
+int present_pad_read_n(int n, present_pad* p);
 
 /* Windows: the pad as keys, by controller.ini beside the program, written
  * with `defaults` on the first run: each input presses a key, posted to the
@@ -200,6 +209,27 @@ int present_pad_read(present_pad* p);
  * The F10 menu gains "Xbox controller" (on/off, [section] controller) and
  * "Edit controller.ini". Starts a thread; call once. */
 void present_pad_keys(const char* defaults);
+/* For a game that reads a joystick (native32_input_joy): the sticks and
+ * triggers as they are and the inputs controller.ini gives JOY1..JOY16, 125
+ * times a second on the mapper's thread; all zero while there is no pad, it is
+ * switched off, the window is not in front or the settings menu is open. Set
+ * before present_pad_keys. */
+extern void (*present_pad_joystick)(const present_pad* p, unsigned buttons);
+/* The same for every pad, for a game with several players: pad n (0-3) and the JOY1..JOY16 its
+ * inputs press by the same controller.ini, as often as the other; p is NULL (and buttons 0) while
+ * there is no pad n or the settings menu is open. The keys in controller.ini are pressed by pad 0
+ * alone. */
+extern void (*present_pad_joysticks)(int n, const present_pad* p, unsigned buttons);
+/* 1: the mapper's keys go in by SendInput, for a game that reads the keyboard
+ * through DirectInput and would miss a posted one. */
+extern int present_pad_sendinput;
+/* Windows: 0 keeps the pad from pressing this key now, and lets it go if it is down. For a game with
+ * the pad as a second player's joystick: its keys would drive the first player too. */
+extern int (*present_pad_filter)(int vk);
+/* How often the mapper reads the pad, in ms (8). A game where a press must
+ * count at once (pinball) sets less, and timeBeginPeriod(1), or Windows makes
+ * it 16; the pointer keeps its speed. 1 to 100: anything else is the nearest. */
+extern int present_pad_ms;
 
 #ifdef __cplusplus
 }

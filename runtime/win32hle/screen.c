@@ -363,6 +363,10 @@ static SDL_Texture *card_texture(void *texture, int w, int h) {
     return NULL;
 #endif
 }
+/* The picture's size the guest's last SetCursorPos was placed by, until a
+ * frame is shown (warp, present). */
+static int g_warp_w, g_warp_h;
+static void warp_to_cursor(void);
 /* flip: the game flipped, and this frame is shown, paced (pace). */
 static void present(int flip) {
     const uint8_t *px;
@@ -495,6 +499,10 @@ static void present(int flip) {
             g_dst.x = (int)((ww - cw * k) / 2 - cx * k), g_dst.y = (int)((wh - ch * k) / 2 - cy * k);
         }
     }
+    /* SetCursorPos after SetDisplayMode, before the new mode's first frame:
+     * the pointer was placed on the old picture, so place it on this one */
+    if (g_warp_w && (g_warp_w != w || g_warp_h != h)) warp_to_cursor();
+    g_warp_w = 0;
     SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);
     SDL_RenderClear(g_ren);
     if (g_bars && (g_dst.w < ww || g_dst.h < wh)) {     /* the bars: the picture, tiny then stretched, dark */
@@ -1193,8 +1201,22 @@ void hle_screen_present(void) {
 
 static void present_gdi(void) { present(0); }
 
+/* A host whose own renderer draws the game's frames into the window surface
+ * (a Direct3D 9 device's back buffer, copied down: stl-recomp) ends each with
+ * this, as a DirectDraw game flips: the frame is shown now, and paced as a
+ * flip is (pace: held to the display's refresh, near 60 a second), where a
+ * touched surface is shown as soon as it changes and the game, never made to
+ * wait, draws as many frames as the machine allows. On the window's thread;
+ * anywhere else (or with no window) it is only shown, unpaced, as before. */
+void hle_screen_flip(void) {
+    if (!g_ren || !pthread_equal(pthread_self(), g_video_thread)) { present(0); return; }
+    present(1);
+}
+
 /* The guest moved the cursor (SetCursorPos): move the real one with it. */
 static void warp(int x, int y) {
+    /* the picture's size, as to_game takes the mouse back by: a Direct3D game
+     * has no DirectDraw mode, and its picture is the window surface's */
     int w = g_src_w, h = g_src_h, bpp;
     if (w <= 0 || h <= 0) hle_dd_mode(&w, &h, &bpp);
     if (!g_win || !g_ren || g_rel || g_dst.w <= 0 || w <= 0 || h <= 0) return;   /* relative: there is no pointer to move */
@@ -1212,6 +1234,7 @@ static void warp(int x, int y) {
 #else
     SDL_WarpMouseInWindow(g_win, p.x, p.y);
 #endif
+    g_warp_w = w, g_warp_h = h;
 }
 
 /* The game drew into the primary. On the window's thread, show it (present

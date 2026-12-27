@@ -173,17 +173,18 @@ def lift_module(path, catalog, args, out, extra_roots):
     # disasm32 takes a scope table's __except pointers for functions, and
     # dispatched as one an __except block would run as a call and "return"
     # into _except_handler3.
-    frames = {}
+    frames, inner = {}, {}
     for a in sorted(byaddr):
-        head = list(md.disasm(code[a - cs:a - cs + 64], a, 12))
-        if not any(i.op_str == 'dword ptr fs:[0], esp' for i in head):
+        head = list(md.disasm(code[a - cs:a - cs + 5 * eh32.FRAME_WINDOW], a, eh32.FRAME_WINDOW))
+        if not any(i.op_str in ('dword ptr fs:[0], esp', 'dword ptr fs:[0], eax') for i in head):
             continue
         reached = set()
         end, _ = true_extent(md, code, cs, a, min(a + EXTENT_REACH, ce), set(byaddr), reached=reached)
         insns, _ = linear_disassemble_function(md, code, cs, a, end, reached=reached)
-        fr = eh32.frame(md, read, insns)
+        fr = eh32.frame(md, read, insns, inner)
         if fr and fr[0]:
             frames[a] = fr
+    frames.update((f, (points, 'funclet')) for f, points in inner.items())
     resume = set().union(*(r for r, _ in frames.values())) if frames else set()
     dropped = resume & set(byaddr)
     for a in dropped:

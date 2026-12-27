@@ -150,6 +150,9 @@ typedef struct {
     int      fp_top;
     uint16_t fpu_cw;
     uint64_t mm[8];
+    int64_t  st_i64[8];       /* fild's exact 64 bits, beside st */
+    xmm_t    xmm[8];
+    uint32_t mxcsr;
 } regs_t;
 
 static void regs_save(regs_t *r) {
@@ -157,20 +160,39 @@ static void regs_save(regs_t *r) {
     r->ebx=g_ebx; r->esi=g_esi; r->edi=g_edi; r->ebp=g_ebp;
     r->fs=g_fs_base; r->cur=g_cur_func;
     memcpy(r->st, X87_TOP, sizeof r->st); r->fp_top=g_fp_top; r->fpu_cw=g_fpu_cw;
-    memcpy(r->mm, g_mm, sizeof g_mm);
+    memcpy(r->mm, g_mm, sizeof g_mm); memcpy(r->st_i64, g_st_i64, sizeof r->st_i64);
+    memcpy(r->xmm, g_xmm, sizeof g_xmm); r->mxcsr=g_mxcsr;
 }
 static void regs_load(const regs_t *r) {
     g_eax=r->eax; g_ecx=r->ecx; g_edx=r->edx; g_esp=r->esp;
     g_ebx=r->ebx; g_esi=r->esi; g_edi=r->edi; g_ebp=r->ebp;
     g_fs_base=r->fs; g_cur_func=r->cur;
     memcpy(X87_TOP, r->st, sizeof r->st); g_fp_top=r->fp_top; g_fpu_cw=r->fpu_cw;
-    memcpy(g_mm, r->mm, sizeof g_mm);
+    memcpy(g_mm, r->mm, sizeof g_mm); memcpy(g_st_i64, r->st_i64, sizeof r->st_i64);
+    memcpy(g_xmm, r->xmm, sizeof g_xmm); g_mxcsr=r->mxcsr;
 }
 
 /* A guest thread's stack and simulated TIB. Lifted code reads fs:[n] as
  * MEM32(g_fs_base + n); the host's own TLS stays separate, so a guest SEH frame
  * never lands on a chain the host walks. */
 #define GUEST_STACK (4u << 20)
+
+/* Static TLS (__declspec(thread)): a module's IMAGE_TLS_DIRECTORY, as the
+ * host gives it with hle_set_static_tls. Each thread's TIB gets an array at
+ * fs:[0x2C] whose one slot (index 0) is that thread's own copy of the
+ * template, as Windows' loader builds it for the executable. */
+static uint32_t g_tls_index, g_tls_start, g_tls_len, g_tls_zero;
+
+static void tls_attach(uint32_t tib) {
+    if (!g_tls_index) return;
+    uint32_t size = g_tls_len + g_tls_zero;
+    uint8_t *block = (uint8_t *)hle_alloc(size ? size : 4);
+    uint32_t *slots = (uint32_t *)hle_alloc(16);
+    if (!block || !slots) hle_fatal("no guest memory for a thread's static TLS");
+    if (g_tls_len) memcpy(block, hle_ptr(g_tls_start), g_tls_len);
+    slots[0] = hle_va(block);
+    MEM32(tib + 0x2C) = hle_va(slots);       /* ThreadLocalStoragePointer */
+}
 
 static uint32_t make_tib(uint32_t lo, uint32_t hi) {
     uint32_t *t = (uint32_t *)hle_alloc(0x1000);
@@ -179,11 +201,21 @@ static uint32_t make_tib(uint32_t lo, uint32_t hi) {
     t[1]        = hi;                          /* StackBase                   */
     t[2]        = lo;                          /* StackLimit                  */
     t[0x18/4]   = hle_va(t);                   /* Self (fs:[0x18])            */
+    tls_attach(hle_va(t));
     return hle_va(t);
 }
 
 typedef struct { regs_t r; int depth, inited; } mstate;
 static __thread mstate g_ms;
+
+void hle_set_static_tls(uint32_t index_va, uint32_t start, uint32_t end, uint32_t zero_fill) {
+    g_tls_index = index_va, g_tls_start = start, g_tls_len = end > start ? end - start : 0, g_tls_zero = zero_fill;
+    MEM32(index_va) = 0;                       /* the executable's slot */
+    if (g_ms.inited) {                         /* this thread already has its TIB */
+        uint32_t tib = g_ms.depth ? g_fs_base : g_ms.r.fs;
+        tls_attach(tib);
+    }
+}
 
 void mach_enter(void) {
     if (g_ms.depth++ == 0) {
@@ -193,10 +225,13 @@ void mach_enter(void) {
             g_ms.r.esp    = lo + GUEST_STACK - 64;
             g_ms.r.fs     = make_tib(lo, lo + GUEST_STACK);
             g_ms.r.fpu_cw = 0x027F;
+            g_ms.r.mxcsr  = 0x1F80;
             g_ms.inited   = 1;
         }
         mach_take();
         regs_load(&g_ms.r);
+        if (g_tls_index && !MEM32(g_fs_base + 0x2C))   /* a thread made before TLS was set */
+            tls_attach(g_fs_base);
     }
 }
 void mach_leave(void) {
@@ -259,7 +294,7 @@ recomp_func_t recomp_lookup_manual(uint32_t va) { (void)va; return NULL; }
  * Each shim gets a synthetic VA in a reserved range that no real image uses. */
 #define SHIM_BASE  0x7F000000u
 #define SHIM_STEP  16u
-#define MAX_SHIMS  2048
+#define MAX_SHIMS  8192   /* a big title's own shims and stubs passed 2048 */
 static struct { const char *name; recomp_func_t fn; uint32_t va; } g_shim[MAX_SHIMS];
 static int g_shim_n;
 

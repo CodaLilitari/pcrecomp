@@ -77,6 +77,9 @@ static inline uint32_t hle_a32(int i) {
 void     hle_mem_init(void);                            /* map the guest block; idempotent */
 uint32_t hle_vm_reserve(uint32_t va, uint32_t size);
 void     hle_vm_release(uint32_t va, uint32_t size);
+/* 1 if all of [va, va+n) is reserved guest memory a read will not fault on
+ * (based); on a flat host, any address above page zero. */
+int      hle_vm_readable(uint32_t va, uint32_t n);
 void     hle_vm_zero(uint32_t va, uint32_t size);       /* decommit: reads as zero again */
 /* The heap every Heap/Local/Global block comes from: a 16-byte header before
  * each block holds its size. */
@@ -184,8 +187,24 @@ void     hle_input_position(int *screen_x, int *screen_y);                /* whe
 void     hle_input_motion(int dx, int dy);                                /* a relative mouse moved: the cursor stops at the screen's edge, the count does not */
 void     hle_input_wheel(int delta);                                      /* the wheel turned: WHEEL_DELTA (120) a notch, away from the user positive */
 int      hle_input_wheel_total(void);                                     /* the wheel's turning so far (DirectInput's z axis) */
+/* A game controller, as the host reads it (an Xbox-style pad, from SDL's
+ * GameController): DirectInput shows it as Windows shows an Xbox 360
+ * controller (dinput.c). The host sets it at each poll, holding the machine;
+ * connected 0 when there is none. */
+enum { HLE_PAD_A = 1, HLE_PAD_B = 2, HLE_PAD_X = 4, HLE_PAD_Y = 8, HLE_PAD_LB = 16, HLE_PAD_RB = 32,
+       HLE_PAD_BACK = 64, HLE_PAD_START = 128, HLE_PAD_LS = 256, HLE_PAD_RS = 512,
+       HLE_PAD_UP = 1024, HLE_PAD_DOWN = 2048, HLE_PAD_LEFT = 4096, HLE_PAD_RIGHT = 8192 };
+typedef struct {
+    int connected;
+    char name[64];
+    int16_t lx, ly, rx, ry;                  /* the sticks, -32768..32767, right and down positive */
+    uint8_t lt, rt;                          /* the triggers, 0..255 */
+    uint16_t buttons;                        /* HLE_PAD_* */
+} hle_pad_t;
+void     hle_input_pad(const hle_pad_t *pad);
 void     hle_input_raw(int *x, int *y);                                   /* the mouse's movement so far, edges or not (DirectInput's relative axes) */
 extern void (*hle_input_relative_hook)(int on);                           /* a game holds the mouse for its movement alone (an exclusive DirectInput mouse) */
+void     hle_dinput_relative_shared(int on);                              /* ...a non-exclusive one too: a game that draws its own cursor */
 uint8_t  hle_input_vk(uint32_t vk);                                       /* a key or button's state: bit 7 down */
 extern void (*hle_input_hook)(void);                                      /* after hle_input_mouse/_key: the state changed */
 uint32_t hle_window_at(int screen_x, int screen_y, int *client_x, int *client_y);
@@ -252,6 +271,12 @@ int  hle_host_path(const char *guest, char *out, size_t n);
 /* A mod's folder over the game's: reads look in overlay first, writes go
  * there, directory listings show both (hle_path.c). NULL turns it off. */
 void hle_set_overlay(const char *base, const char *overlay);
+/* The executable's static TLS (IMAGE_TLS_DIRECTORY: AddressOfIndex,
+ * StartAddressOfRawData, EndAddressOfRawData, SizeOfZeroFill): from then on
+ * every thread's TIB has fs:[0x2C] pointing at its own copy, in slot 0.
+ * Call it once, after mapping the module and before starting threads. TLS
+ * callbacks are the caller's to run. */
+void hle_set_static_tls(uint32_t index_va, uint32_t start, uint32_t end, uint32_t zero_fill);
 int  hle_overlay_of(const char *host, char *out, size_t n);       /* -1: not under base; else whether it exists there */
 int  hle_host_path_for_write(const char *guest, char *out, size_t n, int keep);
 int  hle_host_path_base(const char *guest, char *out, size_t n);  /* ignoring the overlay */
@@ -308,6 +333,10 @@ extern const win32hle_shim win32hle_kernel32[];
 extern const win32hle_shim win32hle_kernel32_ext[];   /* file I/O, Global*, .ini */
 extern const win32hle_shim win32hle_kernel32_crt[];   /* CRT startup -> WinMain */
 extern const win32hle_shim win32hle_module[];         /* modules, resources, current directory */
+extern const win32hle_shim win32hle_eh32[];           /* _CxxThrowException: guest C++ exceptions (eh32.c) */
+/* _CxxThrowException as a shim: dispatched to the guest's own catch blocks. */
+void hle_eh_throw(void);
+void hle_eh_raise(uint32_t n, uint32_t args);          /* RaiseException(0xE06D7363): a throw by a C runtime in the exe */
 extern const win32hle_shim win32hle_gdi32[];
 extern const win32hle_shim win32hle_gdidc[];          /* DCs, fonts, text (SDL2_ttf) */
 uint32_t hle_gdi_surface_dc(uint8_t *px, int w, int h, int pitch, int bpp);   /* a DC drawing into those pixels */
@@ -322,6 +351,7 @@ void     hle_gdi_behind(uint8_t *px);                 /* windows beneath a drawn
                                                        * window surface's size and format (NULL: into the surface again) */
 unsigned hle_gdi_behind_seq(void);                    /* changes when one has */
 void     hle_gdi_dc_beneath(uint32_t hdc);            /* a window DC of such a window */
+void     hle_gdi_window_changed(void);                /* ...drawn into, and the host shows it (hle_screen_flip) */
 extern void (*hle_gdi_window_hook)(void);              /* called after a blit to it: screen.c presents */
 /* Window-scoped client DCs (origin + clip rect in window surface coordinates)
  * and DrawTextA rendering helper (gdidc.c, used by user32.c / ui_paint.c). */
@@ -497,6 +527,9 @@ int  hle_audio_stream_queued(int id);                 /* frames pushed and not y
 void hle_audio_stream_gain(int id, float gain);
 void hle_audio_stream_close(int id);
 extern void (*hle_audio_stream_tap)(int id, int rate, int channels, const int16_t *pcm, int frames);
+/* The mix as it goes out: 16-bit stereo blocks at rate, from the audio
+ * thread (dsound.c). NULL (the default) for none. */
+extern void (*hle_audio_tap)(const int16_t *stereo, int frames, int rate);
 int  hle_file_fd(uint32_t handle);                    /* a file HANDLE's descriptor, or -1 */
 extern const win32hle_shim win32hle_mss[];            /* Miles: file helpers, an MP3 ASI codec on ffmpeg (mss.c) */
 extern const win32hle_shim win32hle_bink[];           /* binkw32 on ffmpeg (bink.c; stubs without HLE_WITH_FFMPEG) */
@@ -526,6 +559,7 @@ int  hle_dplay1_get_listen_addr(uint32_t *ipv4_be, uint16_t *port); /* getsockna
  * itself as the pump hook. headless: no window (a script drives input). */
 int  hle_screen_open(const char *title, int fullscreen, int headless);
 void hle_screen_pump(void);
+void hle_screen_flip(void);                /* a host's own renderer finished a frame in the window surface: shown, paced as a flip */
 extern int (*hle_screen_key_hook)(int sdl_scancode, int down);   /* nonzero: the host took the key */
 /* Called on the window's thread at each pump, after the window's events, holding
  * the machine: a host polls what SDL has no events for here (a game controller

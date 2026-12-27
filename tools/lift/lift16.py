@@ -34,6 +34,14 @@ from decode16 import (Decoder, Instruction, OpType, Operand,
 # Projects carrying the old name only need `#define catz_div0 recomp_div0`.
 DIV0_FN = 'recomp_div0'
 
+# On a 286 and later a divide fault returns to the divide itself, and a game's
+# INT 0 handler may count on it: Red Baron's halves the dividend and lets the
+# divide run again until the quotient fits. Set this to a function name to get
+# that: `int NAME(CPU *cpu)` is called instead of DIV0_FN, with cpu->cs:ip at
+# the divide, runs the handler, and returns nonzero to run the divide again
+# with the registers and memory as the handler left them. None: as before.
+DIV0_RETRY_FN = None
+
 
 def _reg8(op: Operand) -> str:
     """Generate C expression for 8-bit register access."""
@@ -84,6 +92,9 @@ def _mem_addr(op: Operand) -> tuple:
         seg = f'cpu->{op.seg}'
     else:
         seg = 'cpu->ds'
+
+    if op.disp_ip is not None:
+        return seg, f'mem_read16(cpu, {_cseg()}, 0x{op.disp_ip:X})'
 
     parts = []
     if op.base:
@@ -190,11 +201,38 @@ def _label(addr: int, prefix: str = '') -> str:
     return f'L_{addr:06X}'
 
 
+def patch_immediates(inst, smc, segment_base):
+    """Rewrite immediates in place using write sites in inst.offset coordinates."""
+    # Self-modified immediates. Hand-written inner loops patch constants
+    # into their own instructions before running them -- the JAM wall
+    # scaler stores its per-column step into an `add edx, imm32` with
+    # `mov cs:[imm], edx` -- so a constant lifted as a C literal is the
+    # placeholder the programmer typed (often 12345678h), not the value.
+    # `smc_imm` holds the linear addresses something writes to; an
+    # immediate overlapping one is read from guest memory instead. The
+    # immediate is always an instruction's trailing bytes.
+    for op in (inst.op1, inst.op2, inst.op3):
+        if op is None or op.type not in (OpType.IMM8, OpType.IMM16, OpType.IMM32):
+            continue
+        n = {OpType.IMM8: 1, OpType.IMM16: 2, OpType.IMM32: 4}[op.type]
+        opc = inst.raw.lstrip(bytes([0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF2, 0xF3]))[:1]
+        sext = opc in (b'\x83', b'\x6b', b'\x6a')    # imm8, widened by the CPU
+        if sext:
+            n = 1
+        at = inst.offset + inst.length - n
+        if not any(a in smc for a in range(at, at + n)):
+            continue
+        if sext:
+            raise ValueError(f'self-modified sign-extended imm8 at {inst.offset:X}')
+        op.type, op.seg, op.base, op.index = OpType.MEM, 'cs', '', ''
+        op.disp, op.size = (at - segment_base) & 0xFFFF, n
+
+
 class Lifter:
     """Lifts x86-16 instructions to C code."""
 
     def __init__(self, overlay_bases=None, hdr_size=0x200, known_funcs=None,
-                 reloc_words=None, load_seg=0):
+                 reloc_words=None, load_seg=0, computed_ret=False):
         self.output = []
         self.indent = 1
         self.labels_needed = set()
@@ -220,6 +258,11 @@ class Lifter:
         # INT numbers lowered to int_handler() (through the vector table)
         # instead of the direct dos_int21/bios_int10/bios_int16/mouse_int33
         self.vectored_ints = set()
+        # A near `ret` whose popped IP is not the 0xFFFF call sentinel is a
+        # computed jump (`push continuation; ...; ret`), dispatched in this
+        # function's code segment instead of returning to the C caller.
+        # Opt-in: output unchanged when off.
+        self.computed_ret = computed_ret
 
     def _emit(self, code: str, comment: str = ''):
         """Emit a line of C code with optional comment."""
@@ -298,31 +341,9 @@ class Lifter:
                 if op and op.type == OpType.IMM16:
                     op.disp = (op.disp + self.load_seg) & 0xFFFF
 
-        # Self-modified immediates. Hand-written inner loops patch constants
-        # into their own instructions before running them -- the JAM wall
-        # scaler stores its per-column step into an `add edx, imm32` with
-        # `mov cs:[imm], edx` -- so a constant lifted as a C literal is the
-        # placeholder the programmer typed (often 12345678h), not the value.
-        # `smc_imm` holds the linear addresses something writes to; an
-        # immediate overlapping one is read from guest memory instead. The
-        # immediate is always an instruction's trailing bytes.
         smc = getattr(self, 'smc_imm', None)
         if smc and _CODE_SEG is not None:
-            for op in (op1, op2, op3):
-                if op is None or op.type not in (OpType.IMM8, OpType.IMM16, OpType.IMM32):
-                    continue
-                n = {OpType.IMM8: 1, OpType.IMM16: 2, OpType.IMM32: 4}[op.type]
-                opc = inst.raw.lstrip(bytes([0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF2, 0xF3]))[:1]
-                sext = opc in (b'\x83', b'\x6b', b'\x6a')    # imm8, widened by the CPU
-                if sext:
-                    n = 1
-                at = inst.offset + inst.length - n
-                if not any(a in smc for a in range(at, at + n)):
-                    continue
-                if sext:
-                    raise ValueError(f'self-modified sign-extended imm8 at {inst.offset:X}')
-                op.type, op.seg, op.base, op.index = OpType.MEM, 'cs', '', ''
-                op.disp, op.size = (at - int(_CODE_SEG, 16) * 16) & 0xFFFF, n
+            patch_immediates(inst, smc, int(_CODE_SEG, 16) * 16)
 
         # The source operand of a string instruction is DS:SI *by default* and
         # takes a segment override like any other memory reference; the ES:DI
@@ -403,9 +424,10 @@ class Lifter:
                            f'uint16_t _s = mem_read16(cpu, {seg}, (uint16_t)({off} + 4)); '
                            f'{_reg32(op1)} = _o; {sreg} = _s; }}', orig)
                 return
-            self._emit(f'{{ uint16_t _o = mem_read16(cpu, {seg}, {off}); '
-                       f'uint16_t _s = mem_read16(cpu, {seg}, (uint16_t)({off} + 2)); '
-                       f'{_reg16(op1)} = _o; {sreg} = _s; }}', orig)
+            # m16:16 is one contiguous operand even at offset FFFEh.
+            read = _acc('mem_read32', off)
+            self._emit(f'{{ uint32_t _p = {read}(cpu, {seg}, {off}); '
+                       f'{_reg16(op1)} = (uint16_t)_p; {sreg} = _p >> 16; }}', orig)
 
         elif m == 'cbw':
             self._emit('cpu->ax = (uint16_t)(int16_t)(int8_t)cpu->al;', orig)
@@ -434,14 +456,15 @@ class Lifter:
                 self._emit(_write(op1, 'pop16(cpu)'), orig)
 
         elif m == 'pushf':
-            # bit 1 of FLAGS is reserved and always reads 1; the helpers never set it
+            # bit 1 of FLAGS is reserved and always reads 1; the helpers never set it. Spelled out:
+            # runtime/win16/cpu.h, which ne_lift.py's output uses, has no cpu_flags16
             self._emit('push16(cpu, (uint16_t)(cpu->flags | 0x0002));', orig)
 
         elif m == 'popf':
             self._emit('cpu->flags = pop16(cpu);', orig)
 
         elif m == 'pushfd':
-            self._emit('push32(cpu, cpu->flags);', orig)
+            self._emit('push32(cpu, (uint16_t)(cpu->flags | 0x0002));', orig)
 
         elif m == 'popfd':
             self._emit('cpu->flags = (uint16_t)pop32(cpu);', orig)
@@ -587,42 +610,45 @@ class Lifter:
             # kills the host process.)
             ip = inst.address & 0xFFFF
             fault = f'{{ cpu->cs = {_cseg()}; cpu->ip = 0x{ip:04X}; {DIV0_FN}("{m}{_wsz(op1) if op1.size != 1 and op1.type != OpType.REG8 else "8"}"); }}'
+            if DIV0_RETRY_FN:
+                fault = f'{{ cpu->cs = {_cseg()}; cpu->ip = 0x{ip:04X}; if ({DIV0_RETRY_FN}(cpu)) continue; }}'
+            begin, end = ('for (;;) {', ' break; }') if DIV0_RETRY_FN else ('{', ' }')
             if m == 'div' and _wsz(op1) == '32':
-                self._emit(f'{{ uint64_t _n = ((uint64_t)cpu->edx << 32) | cpu->eax; '
+                self._emit(f'{begin} uint64_t _n = ((uint64_t)cpu->edx << 32) | cpu->eax; '
                            f'uint32_t _d = (uint32_t){_read(op1)}; '
                            f'if (_d && _n / _d <= 0xFFFFFFFFull) {{ cpu->eax = (uint32_t)(_n / _d); '
-                           f'cpu->edx = (uint32_t)(_n % _d); }} else {fault} }}', orig)
+                           f'cpu->edx = (uint32_t)(_n % _d); }} else {fault}{end}', orig)
             elif m == 'div' and (op1.size == 1 or op1.type == OpType.REG8):
-                self._emit(f'{{ uint16_t _n = cpu->ax; uint8_t _d = {_read(op1)}; '
+                self._emit(f'{begin} uint16_t _n = cpu->ax; uint8_t _d = {_read(op1)}; '
                            f'if (_d && _n / _d <= 0xFF) {{ cpu->al = (uint8_t)(_n / _d); '
-                           f'cpu->ah = (uint8_t)(_n % _d); }} else {fault} }}', orig)
+                           f'cpu->ah = (uint8_t)(_n % _d); }} else {fault}{end}', orig)
             elif m == 'div':
-                self._emit(f'{{ uint32_t _n = ((uint32_t)cpu->dx << 16) | cpu->ax; '
+                self._emit(f'{begin} uint32_t _n = ((uint32_t)cpu->dx << 16) | cpu->ax; '
                            f'uint16_t _d = {_read(op1)}; '
                            f'if (_d && _n / _d <= 0xFFFFu) {{ cpu->ax = (uint16_t)(_n / _d); '
-                           f'cpu->dx = (uint16_t)(_n % _d); }} else {fault} }}', orig)
+                           f'cpu->dx = (uint16_t)(_n % _d); }} else {fault}{end}', orig)
             elif _wsz(op1) == '32':
                 # `cdq; idiv dword` is the standard 32-bit scale-then-divide.
                 # The 16-bit fallback built the dividend from DX:AX and truncated
                 # the divisor to int16, so a divisor of 0x10000 became 0 and the
                 # host took a #DE the guest would never have raised.
-                self._emit(f'{{ long long _n = (long long)(((uint64_t)cpu->edx << 32) '
+                self._emit(f'{begin} long long _n = (long long)(((uint64_t)cpu->edx << 32) '
                            f'| cpu->eax); int32_t _d = (int32_t){_read(op1)}; '
                            f'long long _q = (_d && !(_d == -1 && _n == (-0x7FFFFFFFFFFFFFFFLL - 1))) ? _n / _d : 0; '
                            f'if (_d && _q == (long long)(int32_t)_q && !(_d == -1 && _n == (-0x7FFFFFFFFFFFFFFFLL - 1))) '
                            f'{{ cpu->eax = (uint32_t)(int32_t)_q; '
-                           f'cpu->edx = (uint32_t)(int32_t)(_n % _d); }} else {fault} }}', orig)
+                           f'cpu->edx = (uint32_t)(int32_t)(_n % _d); }} else {fault}{end}', orig)
             elif op1.size == 1 or op1.type == OpType.REG8:
-                self._emit(f'{{ int16_t _n = (int16_t)cpu->ax; '
+                self._emit(f'{begin} int16_t _n = (int16_t)cpu->ax; '
                            f'int8_t _d = (int8_t){_read(op1)}; int _q = _d ? (int)_n / _d : 0; '
                            f'if (_d && _q >= -128 && _q <= 127) {{ cpu->al = (uint8_t)(int8_t)_q; '
-                           f'cpu->ah = (uint8_t)(int8_t)((int)_n % _d); }} else {fault} }}', orig)
+                           f'cpu->ah = (uint8_t)(int8_t)((int)_n % _d); }} else {fault}{end}', orig)
             else:
-                self._emit(f'{{ int32_t _n = (int32_t)(((uint32_t)cpu->dx << 16) '
+                self._emit(f'{begin} int32_t _n = (int32_t)(((uint32_t)cpu->dx << 16) '
                            f'| cpu->ax); int16_t _d = (int16_t){_read(op1)}; '
                            f'long long _q = _d ? (long long)_n / _d : 0; '
                            f'if (_d && _q >= -32768 && _q <= 32767) {{ cpu->ax = (uint16_t)(int16_t)_q; '
-                           f'cpu->dx = (uint16_t)(int16_t)((long long)_n % _d); }} else {fault} }}', orig)
+                           f'cpu->dx = (uint16_t)(int16_t)((long long)_n % _d); }} else {fault}{end}', orig)
 
         # ─── Logic ───
 
@@ -1047,8 +1073,19 @@ class Lifter:
                 self._emit(f'/* UNHANDLED: {orig} */', orig)
 
         elif m == 'ret':
-            # Simulate NEAR RET: pop 2-byte return IP + optional extra bytes
-            if op1:
+            # Simulate NEAR RET: pop 2-byte return IP + optional extra bytes.
+            # With computed_ret, a popped IP other than the lifted call's
+            # sentinel (0xFFFF, or the 0 some hand-written call sites push) is
+            # a computed jump within this code segment: `push continuation;
+            # ...; ret` hands control to the pushed offset. The stack is
+            # adjusted exactly as a real RET would leave it before dispatch.
+            if self.computed_ret:
+                extra = op1.disp if op1 else 0
+                pop_extra = f' cpu->sp += 0x{extra:X};' if extra else ''
+                self._emit(f'{{ uint16_t _rt = pop16(cpu);{pop_extra} '
+                           f'if (_rt != 0xFFFF && _rt != 0) {{ recomp_dispatch(cpu, {_cseg()}, _rt); return; }} '
+                           f'return; }}', orig)
+            elif op1:
                 total = op1.disp + 2
                 self._emit(f'cpu->sp += 0x{total:X}; return;', orig)
             else:

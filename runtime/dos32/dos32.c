@@ -9,7 +9,7 @@
  *   0x00000080  copy of the command tail
  *   0x00000100  PSP (selector SEL_PSP)
  *   0x00000400  BIOS data area: tick count at 0x46C, shift flags at 0x417
- *   0x00001000  conventional memory for DPMI 0100h, up to 0x9F000
+ *   0x00008000  conventional memory for DPMI 0100h, up to 0x9F000
  *   0x000A0000  VGA window
  *   image_base  the LE objects (0x400000 by convention)
  *   HEAP_LO     DPMI 0501h / int 21h 48h blocks
@@ -92,6 +92,7 @@ typedef int LONG;
 #define SwitchToThread() sched_yield()
 #define _AddressOfReturnAddress() ((char*)__builtin_frame_address(0) + sizeof(void*))
 #define _open open
+#define _strdup strdup
 #define _read read
 #define _write write
 #define _close close
@@ -190,27 +191,28 @@ double dos32_speed = 1.0;
 volatile int dos32_quit;
 void (*dos32_on_retrace)(void);
 void (*dos32_on_poll)(void);
+void (*(*dos32_code_at)(uint32_t va))(void);
+int (*dos32_on_real_int)(int n, dos32_rmregs* r);
 int (*dos32_port_in)(uint32_t port, uint8_t* v);
 int (*dos32_port_out)(uint32_t port, uint8_t v);
 
 /* ---- layout ------------------------------------------------------------- */
 #define HEAP_LO      0x01000000u
-#define CONV_LO      0x00001000u
+#define CONV_LO      0x00008000u   /* DOS and the extender are below: a program may refuse a block
+                                    * under 7C00h (The Need for Speed) */
 #define CONV_HI      0x0009F000u
 #define VRAM_SIZE    0x00400000u   /* 4 MB, 1024x768x8 with room */
 #ifdef DOS32_SMALL_HOST
 #ifndef DOS32_MEM
 #define DOS32_MEM    0x04000000u   /* 64 MB in all */
 #endif
-#define HOSTVEC_VA   (DOS32_MEM - 0x10000u)
-#define LFB_VA       (HOSTVEC_VA - VRAM_SIZE)
+#define LFB_VA       (DOS32_MEM - 0x10000u - VRAM_SIZE)
 #define HEAP_HI      LFB_VA
 #define COMMIT_SIZE  DOS32_MEM
 #else
 #define COMMIT_SIZE  0x10000000u   /* 256 MB, demand-zero */
 #define HEAP_HI      0x05000000u   /* 64 MB: more than any DOS game expects */
 #define LFB_VA       0xE0000000u
-#define HOSTVEC_VA   0xFFF00000u   /* default interrupt handlers live here */
 #endif
 
 #define SEL_CODE 0x0170
@@ -255,6 +257,13 @@ static void once(const char* what, uint32_t a, uint32_t b) {
 static struct { uint32_t base, limit; uint8_t used; } sel[NSEL];
 
 static uint32_t sel_base(uint32_t s) { return sel[(s >> 3) & (NSEL - 1)].base; }
+
+int dos32_selector_limit(uint16_t selector, uint32_t* limit) {
+    unsigned i = selector >> 3;
+    if (i >= NSEL || !sel[i].used) return 0;
+    if (limit) *limit = sel[i].limit;
+    return 1;
+}
 
 static void sel_set(uint32_t s, uint32_t base, uint32_t limit) {
     s = (s >> 3) & (NSEL - 1);
@@ -301,12 +310,18 @@ static const dos32_module* mods;
 static int mod_n;
 static uint32_t mod_load[DOS32_MAX_MODULES];
 
+void dos32_module_at(int m, uint32_t p) {
+    if (m < 0 || m >= mod_n) return;
+    /* the newest load wins: whatever module lay there is gone */
+    for (int i = 0; i < mod_n; i++)
+        if (mod_load[i] && mod_load[i] < p + mods[m].size && p < mod_load[i] + mods[i].size) mod_load[i] = 0;
+    mod_load[m] = p;
+    LOG("dos32: module %d loaded at %08X\n", m, p);
+}
+
 static void module_loaded(uint32_t p, uint32_t n) {
     for (int i = 0; i < mod_n; i++)
-        if (n == mods[i].size && !memcmp(LIN(p), mods[i].bytes, n)) {
-            mod_load[i] = p;
-            LOG("dos32: module %d loaded at %08X\n", i, p);
-        }
+        if (mods[i].bytes && n == mods[i].size && !memcmp(LIN(p), mods[i].bytes, n)) { dos32_module_at(i, p); return; }
 }
 
 static recomp_func_t module_lookup(uint32_t va) {
@@ -329,9 +344,11 @@ static void hostvec_default(void);
 static void int_stub(void) { recomp_int(stub_n); g_esp += 4; }
 
 recomp_func_t recomp_lookup_manual(uint32_t va) {
-    if (va - HOSTVEC_VA < 256 * 16) { hostvec_n = (va - HOSTVEC_VA) / 16; return hostvec_default; }
+    int vector = dos32_default_vector(va);
+    if (!g_cs_base && vector >= 0) { hostvec_n = vector; return hostvec_default; }
     if (va - 0x1000u < COMMIT_SIZE - 0x1000u && R8(va) == 0xCD && R8(va + 2) == 0xC3) { stub_n = R8(va + 1); return int_stub; }
-    return module_lookup(va);
+    recomp_func_t f = module_lookup(va);
+    return f || !dos32_code_at ? f : dos32_code_at(va);
 }
 recomp_func_t recomp_lookup_import(uint32_t va) { (void)va; return NULL; }
 
@@ -409,7 +426,7 @@ static uint8_t pic_mask[2];
  * checks for a spurious IRQ 7 reads it (Miles' AIL/32 Sound Blaster driver). */
 static uint8_t pic_isr[2], pic_read_isr[2];
 
-static int vec_hooked(int v) { return pmvec[v].off - HOSTVEC_VA >= 256 * 16; }
+static int vec_hooked(int v) { return dos32_default_vector(pmvec[v].off) < 0; }
 
 typedef struct {
     uint32_t eax, ebx, ecx, edx, esi, edi, ebp, esp;
@@ -477,10 +494,17 @@ static void irq(int v) {
 
 int dos32_irq(int n) {
     int v = n < 8 ? 8 + n : 0x70 + (n - 8);
-    if (!vec_hooked(v)) return -1;
+    if (!vec_hooked(v) && !dos32_on_real_int) return -1;
     if (!g_if || in_irq || (pic_mask[n >> 3] >> (n & 7) & 1) || (n >= 8 && (pic_mask[0] & 4))) return 0;
-    irq(v);
-    return 1;
+    if (vec_hooked(v)) { irq(v); return 1; }
+    /* The extender passes what the program did not hook on to real mode. */
+    int is = pic_isr[n >> 3], f = g_if;
+    pic_isr[n >> 3] |= (uint8_t)(1 << (n & 7));
+    in_irq++; g_if = 0;
+    int done = dos32_on_real_int(v, NULL);
+    in_irq--; g_if = f;
+    pic_isr[n >> 3] = (uint8_t)is;
+    return done ? 1 : -1;
 }
 
 /* A cdecl call into the guest from host code on the guest thread (an override, or
@@ -523,6 +547,9 @@ static double now_s(void) {
 static uint32_t pit_div = 65536;
 static int pit_latch, pit_lohi, pit_mode_byte;
 static double pit_next, bios_next;
+static double tick_due, joy_fired;   /* when the tick being handled was due; when port 201h was written */
+static double joy_lost;              /* ticks dropped since then, in seconds */
+static int in_tick;
 static double guest_time, last_real;
 
 /* Guest time runs at dos32_speed times real time; everything the program can
@@ -546,6 +573,7 @@ static CRITICAL_SECTION input_lock;
 static uint16_t scq[256];
 static int scq_r, scq_w;
 static uint8_t port60;
+static int kbc_full;                  /* port 64h bit 0: port60 holds a byte the program has not read */
 static uint16_t kbbuf[64];
 static int kb_r, kb_w;
 static uint8_t shift_flags;
@@ -564,6 +592,7 @@ static const char sc_ascii[2][0x3A] = {
 static void bios_key(uint8_t sc) {
     int up = sc & 0x80;
     uint8_t k = sc & 0x7F;
+    kbc_full = 0;                     /* the BIOS's int 9 reads port 60h */
     if (k == 0x2A || k == 0x36) { shift_flags = up ? shift_flags & ~3 : shift_flags | (k == 0x2A ? 2 : 1); }
     else if (k == 0x1D) { shift_flags = up ? shift_flags & ~4 : shift_flags | 4; }
     else if (k == 0x38) { shift_flags = up ? shift_flags & ~8 : shift_flags | 8; }
@@ -615,12 +644,26 @@ void dos32_mouse_move(double dx, double dy, int buttons) {
 static int vmode = 3;
 static int vw = 80, vh = 25, vpitch = 80;
 static int vesa_lfb;
+static uint8_t vga_latch[4];
 static int xw;                        /* mode X / 12h: the plane in the window */
 static uint32_t vbank;                /* current 64 KB bank in banked modes */
 static uint8_t* vram;                 /* host copy of video memory past the window */
 static uint8_t dac[256][3];
 static int dac_w, dac_r, dac_c, dac_rc;
 static uint8_t seq_idx, seq[8], crtc_idx, crtc[32], gc_idx, gc[16];
+static double frame_hz = 70.0;       /* the retrace rate */
+static uint8_t misc_out = 0x63;      /* port 3C2h: bits 2-3 pick the dot clock */
+/* A program that scrolls by the pixel sets the start address before the retrace, which latches it, and the pel
+ * panning after the retrace has begun: both are the next picture's. Once one has done so, the hook waits for the
+ * write, or the retrace's end, so that a picture never has the new start with the old panning. PAN_WAIT retraces
+ * without such a write end the waiting: one from a mode's setup must not cost a program that draws in the retrace
+ * its whole pictures. */
+#define PAN_WAIT 70
+static int pan_late, pic_due;        /* retraces left to wait in; this retrace's picture is still to be taken */
+/* The attribute controller, of which only the pel panning and the mode are kept. Not in a save state: a program
+ * that pans writes it every frame. */
+static uint8_t attr_idx, attr_pan, attr_mode = 0x41;
+static int attr_data;                 /* port 3C0h's flip-flop: the next write is data */
 static CRITICAL_SECTION video_lock;
 
 int dos32_video_mode(void) { return vmode; }
@@ -633,14 +676,48 @@ static struct { uint16_t mode; uint16_t w, h; } vesa_modes[] = {
 
 void dos32_vesa_custom(int w, int h) { vesa_modes[4].w = (uint16_t)w; vesa_modes[4].h = (uint16_t)h; }
 
+/* Mode 13h's CRTC as the BIOS sets it: what a mode X program reads and changes. */
+static const uint8_t crtc13[25] = { 0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0xBF, 0x1F, 0, 0x41, 0, 0, 0, 0, 0, 0,
+                                    0x9C, 0x8E, 0x8F, 0x28, 0x40, 0x96, 0xB9, 0xA3, 0xFF };
+
+/* The picture a mode X program has made of the CRTC (320x240, 256x224...): its size, and how often
+ * the retrace comes. Mode X only: a chained mode 13h program keeps 320x200 at 70 Hz. */
+static void crtc_geometry(void) {
+    if (vmode != 0x13 || !crtc[0]) return;   /* no CRTC: a state saved before mode 13h set it */
+    EnterCriticalSection(&video_lock);
+    int w = 320, h = 200;
+    double hz = 70.0;
+    if (!(seq[4] & 8)) {
+        int ov = crtc[7];
+        int lines = (crtc[0x12] | (ov & 2) << 7 | (ov & 0x40) << 3) + 1;
+        int total = (crtc[6] | (ov & 1) << 8 | (ov & 0x20) << 4) + 2;
+        w = (crtc[1] + 1) * 4;
+        h = lines / ((crtc[9] & 31) + 1) / (crtc[9] & 0x80 ? 2 : 1);
+        double f = ((misc_out & 0x0C) == 4 ? 28322000.0 : 25175000.0) / ((crtc[0] + 5) * 8) / total;
+        if (f > 40 && f < 130 && !(f > 69.5 && f < 70.5)) hz = f;
+        if (w > 400) w = 400;
+        if (h < 1) h = 1; else if (h > 600) h = 600;
+    }
+    vw = w; vh = h; frame_hz = hz;
+    LeaveCriticalSection(&video_lock);
+}
+
 static void set_mode(int mode, int clear) {
     EnterCriticalSection(&video_lock);
     vmode = mode; vbank = 0; vesa_lfb = 0;
+    frame_hz = 70.0; misc_out = 0x63; attr_pan = 0; attr_mode = 0x41; attr_data = 0; pan_late = pic_due = 0;
+    if (mode == 0x13) memcpy(crtc, crtc13, sizeof crtc13);
     if (mode == 0x12) {   /* 640x480, 16 colours: four planes, as mode X (Syndicate's missions) */
         vw = 640; vh = 480; vpitch = 80; seq[2] = 15; gc[5] = 0; crtc[0x0C] = crtc[0x0D] = 0; xw = 0;
+        if (C->planar_vga) {
+            memset(vga_latch, 0, sizeof vga_latch);
+            memset(gc, 0, sizeof gc);
+            gc[8] = 0xff;
+            seq_idx = gc_idx = 0;
+        }
         memset(vram, 0, 0x40000);
     }
-    else if (mode == 0x13) { vw = 320; vh = 200; vpitch = 320; seq[2] = 15; seq[4] = 0x0E; crtc[0x0C] = crtc[0x0D] = 0; crtc[0x13] = 40; gc[5] = 0x40; }
+    else if (mode == 0x13) { vw = 320; vh = 200; vpitch = 320; seq[2] = 15; seq[4] = 0x0E; gc[5] = 0x40; }
     else if (mode < 0x100) { vw = 80; vh = 25; vpitch = 80; }
     else {
         for (int i = 0; i < NVESA; i++)
@@ -673,11 +750,10 @@ static void set_bank(uint32_t bank) {
  * or the one read). Write mode 1 copies (the latches) come in through
  * recomp_vga_movs. A byte written with its old value under a multi-plane mask
  * reaches only plane xw: a known ceiling, rare in practice. */
-/* Mode 12h (640x480x16) keeps its four planes the same way; only the frame
- * reads them differently. ponytail: write mode 0 with all bits and plain
- * Map Mask writes only (no set/reset, no bit mask), and the attribute
- * palette taken as identity: what Syndicate does. */
+/* Mode 12h defaults to the same window. With planar_vga the lifted
+ * program uses explicit reads and writes and the planes stay current. */
 #define MODEX ((vmode == 0x13 && !(seq[4] & 8)) || vmode == 0x12)
+#define LATCHED12 (vmode == 0x12 && C->planar_vga)
 #define PLANE(p) (vram + (uint32_t)(p) * 0x10000u)
 
 static void modex_flush(void) {
@@ -702,7 +778,48 @@ static void modex_show(int plane) {
 
 static int lowest(int m) { for (int p = 0; p < 4; p++) if (m >> p & 1) return p; return xw; }
 
+/* Explicit VGA accesses bypass the window entirely. Reads fill all four
+ * latches, even when only one plane is returned to the CPU. */
+uint8_t recomp_vga_read8(uint32_t va) {
+    if (!LATCHED12 || va - 0xA0000u >= 0x10000u) return R8(va);
+    uint8_t match = 0xff;
+    for (int p = 0; p < 4; ++p) {
+        uint8_t v = vga_latch[p] = PLANE(p)[(uint16_t)va];
+        if (gc[7] & (1u << p)) match &= (gc[2] & (1u << p)) ? v : (uint8_t)~v;
+    }
+    return (gc[5] & 8) ? match : vga_latch[gc[4] & 3];
+}
+
+void recomp_vga_write8(uint32_t va, uint8_t value) {
+    if (!LATCHED12 || va - 0xA0000u >= 0x10000u) { R8(va) = value; return; }
+    unsigned mode = gc[5] & 3, rotate = gc[3] & 7;
+    uint8_t rotated = (value >> rotate) | (value << (8 - rotate));
+    uint8_t mask = mode == 3 ? gc[8] & rotated : gc[8];
+    for (int p = 0; p < 4; ++p) {
+        unsigned bit = 1u << p;
+        if (!(seq[2] & bit)) continue;
+        uint8_t* dst = &PLANE(p)[(uint16_t)va];
+        uint8_t old = vga_latch[p], v = rotated;
+        if (mode == 1) { *dst = old; continue; }
+        if (mode == 2) v = (value & bit) ? 255 : 0;
+        else if (mode == 3 || (gc[1] & bit)) v = (gc[0] & bit) ? 255 : 0;
+        switch (gc[3] & 24) {
+        case 8: v &= old; break;
+        case 16: v |= old; break;
+        case 24: v ^= old; break;
+        }
+        *dst = (v & mask) | (old & ~mask);
+    }
+}
+
 int recomp_vga_movs(uint32_t edi, uint32_t esi, uint32_t n, uint32_t esz, int df) {
+    if (LATCHED12) {
+        for (; n; --n, edi += df * esz, esi += df * esz)
+            for (unsigned i = 0; i < esz; ++i)
+                recomp_vga_write8(edi + i, recomp_vga_read8(esi + i));
+        return 1;
+    }
+    if (edi - 0xA0000u >= 0x10000u) return 0;
     if (!MODEX || (gc[5] & 3) != 1 || esi - 0xA0000u >= 0x10000u) return 0;
     modex_flush();      /* the planes are now current; copy on them */
     int m = seq[2] & 15;
@@ -714,20 +831,29 @@ int recomp_vga_movs(uint32_t edi, uint32_t esi, uint32_t n, uint32_t esz, int df
     return 1;
 }
 
-int dos32_frame(uint32_t* out, int maxw, int maxh, int* w, int* h) {
-    if (vmode < 0x12) return 0;
-    uint32_t pal[256];
+void dos32_palette(uint32_t pal[256]) {
     for (int i = 0; i < 256; i++) {
         uint32_t r = dac[i][0] & 63, g = dac[i][1] & 63, b = dac[i][2] & 63;
         pal[i] = (r << 18 | (r >> 4) << 16) | (g << 10 | (g >> 4) << 8) | (b << 2 | b >> 4);
     }
+}
+
+int dos32_frame(uint32_t* out, int maxw, int maxh, int* w, int* h) {
+    if (vmode < 0x12) return 0;
+    uint32_t pal[256];
+    dos32_palette(pal);
     int fw = vw < maxw ? vw : maxw, fh = vh < maxh ? vh : maxh;
     EnterCriticalSection(&video_lock);
     int modex = MODEX;
     uint32_t start = (uint32_t)crtc[0x0C] << 8 | crtc[0x0D], xpitch = crtc[0x13] * 2u;
+    int pan = modex && vmode == 0x13 ? attr_pan >> 1 & 3 : 0;   /* two steps a pixel in 256 colours */
+    /* The split screen: past the scan line in Line Compare the picture goes on from address 0. */
+    int split = fh, rep = ((crtc[9] & 31) + 1) << (crtc[9] >> 7);
+    if (modex && vmode == 0x13 && crtc[0]) split = (crtc[0x18] | (crtc[7] & 0x10) << 4 | (crtc[9] & 0x40) << 3) / rep + 1;
     for (int y = 0; y < fh; y++) {
-        uint32_t off = (uint32_t)y * vpitch;
-        for (int x = 0; x < fw; x++, off++) {
+        uint32_t off = (uint32_t)y * vpitch, row = y < split ? start + (uint32_t)y * xpitch : (uint32_t)(y - split) * xpitch;
+        for (int sx = 0; sx < fw; sx++, off++) {
+            int x = y < split || !(attr_mode & 0x20) ? sx + pan : sx;   /* bit 5: no panning below the split */
             uint8_t p;
             if (vmode == 0x12) {
                 uint32_t a = (start + (uint32_t)y * 80u + (x >> 3)) & 0xFFFF;
@@ -735,14 +861,14 @@ int dos32_frame(uint32_t* out, int maxw, int maxh, int* w, int* h) {
                 uint8_t wv = R8(0xA0000 + a);
                 p = 0;
                 for (int pl = 0; pl < 4; pl++) {
-                    uint8_t b = (pl == xw || ((seq[2] >> pl & 1) && wv != PLANE(xw)[a])) ? wv : PLANE(pl)[a];
+                    uint8_t b = !LATCHED12 && (pl == xw || ((seq[2] >> pl & 1) && wv != PLANE(xw)[a])) ? wv : PLANE(pl)[a];
                     p |= (uint8_t)((b >> bit & 1) << pl);
                 }
             }
             else if (modex) {
                 /* what the program last wrote: the window for plane xw, and
                  * for the other masked planes where it differs from xw's copy */
-                uint32_t a = (start + (uint32_t)y * xpitch + (x >> 2)) & 0xFFFF;
+                uint32_t a = (row + (x >> 2)) & 0xFFFF;
                 int pl = x & 3;
                 uint8_t wv = R8(0xA0000 + a);
                 p = (pl == xw || ((seq[2] >> pl & 1) && wv != PLANE(xw)[a])) ? wv : PLANE(pl)[a];
@@ -750,7 +876,7 @@ int dos32_frame(uint32_t* out, int maxw, int maxh, int* w, int* h) {
             else if (vmode == 0x13) p = R8(0xA0000 + off);
             else if (vesa_lfb) p = R8(LFB_VA + off);
             else p = (off >> 16) == vbank ? R8(0xA0000 + (off & 0xFFFF)) : vram[off];
-            out[y * fw + x] = pal[p];
+            out[y * fw + sx] = pal[p];
         }
     }
     LeaveCriticalSection(&video_lock);
@@ -758,24 +884,33 @@ int dos32_frame(uint32_t* out, int maxw, int maxh, int* w, int* h) {
     return 1;
 }
 
-/* Retrace: 70 Hz in guest time, in retrace for the first ~5% of each frame. */
+/* Retrace: 70 Hz in guest time, or what a mode X program set, in retrace for the first ~5% of each frame. */
 static int spin;
 static long long last_frame;
 
-/* The 70 Hz frame clock: dos32_on_retrace runs once per frame of guest time,
+static void picture(void) {
+    pic_due = 0;
+    if (dos32_on_retrace) dos32_on_retrace();
+}
+
+/* The frame clock, 70 Hz unless a mode X program set another: dos32_on_retrace runs once per frame of guest time,
  * from the poll, whether or not the program ever looks at port 3DAh. */
 static void frame_clock(double t) {
-    long long f = (long long)(t * 70.0);
+    long long f = (long long)(t * frame_hz);
+    int over = t * frame_hz - (double)f >= 0.05;
     if (f != last_frame) {
+        if (pic_due) picture();
+        if (pan_late) pan_late--;
         last_frame = f;
-        if (dos32_on_retrace) dos32_on_retrace();
-    }
+        pic_due = 1;
+        if (over || !pan_late) picture();
+    } else if (pic_due && over) picture();
 }
 
 static int retrace(void) {
     double t = gtime();
     frame_clock(t);
-    t *= 70.0;
+    t *= frame_hz;
     return t - (double)(long long)t < 0.05;
 }
 
@@ -790,7 +925,7 @@ static void poll_input(void) {
     mouse.rdx = mouse.rdy = 0;
     LeaveCriticalSection(&input_lock);
     for (int i = 0; i < n; i++) {
-        port60 = (uint8_t)q[i];
+        port60 = (uint8_t)q[i]; kbc_full = 1;
         if (vec_hooked(9) && g_if) irq(9);
         else bios_key(port60);
     }
@@ -798,18 +933,21 @@ static void poll_input(void) {
         /* An absolute pointer: the screen maps onto whatever range the
          * program set with int 33h 7/8 (Theme Park asks for 640x400 in mode
          * 13h and halves it), which is where a real driver's mickeys would
-         * have taken the cursor. */
+         * have taken the cursor. With cfg.mouse_confine the range only confines the pointer,
+         * in the driver's own units (640x200 in 320x200). */
         int lo = vmode <= 0x13 && vmode != 0x12;   /* 320x200 modes; 12h is 640x480 */
         int sw = lo ? 320 : vw, sh = lo ? 200 : vh;
-        int vx = mouse.minx + px * (mouse.maxx - mouse.minx + 1) / sw;
-        int vy = mouse.miny + py * (mouse.maxy - mouse.miny + 1) / sh;
+        int own = C->mouse_confine, x0 = own ? 0 : mouse.minx, y0 = own ? 0 : mouse.miny;
+        int rw = own ? (lo ? 640 : vw) : mouse.maxx - mouse.minx + 1, rh = own ? sh : mouse.maxy - mouse.miny + 1;
+        int vx = x0 + px * rw / sw;
+        int vy = y0 + py * rh / sh;
         int mx = vx - mouse.x, my = vy - mouse.y;
         if (rel) {
             /* A relative pointer, as a real driver moves: from wherever the
              * cursor is, including where the program put it with AX=04h.
              * Mickeys count the whole motion, clamped at the edge or not. */
-            mouse.fx += rdx * (mouse.maxx - mouse.minx + 1) / sw;
-            mouse.fy += rdy * (mouse.maxy - mouse.miny + 1) / sh;
+            mouse.fx += rdx * rw / sw;
+            mouse.fy += rdy * rh / sh;
             mx = (int)mouse.fx; my = (int)mouse.fy;
             mouse.fx -= mx; mouse.fy -= my;
             vx = mouse.x + mx; vy = mouse.y + my;
@@ -860,13 +998,19 @@ static void dos32_poll(void) {
     if (t >= pit_next) {
         int k = 0;
         while (t >= pit_next && k++ < 4) {
+            tick_due = pit_next;
             pit_next += period;
             if (g_if && !(pic_mask[0] & 1)) {
+                in_tick = 1;
                 if (vec_hooked(8)) irq(8);
                 else if (vec_hooked(0x1C)) irq(0x1C);
+                in_tick = 0;
             }
         }
-        if (t >= pit_next) pit_next = t + period;   /* fell behind: drop, don't storm */
+        if (t >= pit_next) {                        /* fell behind: drop, don't storm */
+            joy_lost += t + period - pit_next;      /* a one-shot timed by the ticks waits for them */
+            pit_next = t + period;
+        }
     }
     poll_input();
     if (dos32_on_poll && g_if) dos32_on_poll();
@@ -879,6 +1023,8 @@ void dos32_advance(double seconds) {
     dos32_poll();
 }
 
+double dos32_time(void) { return guest_time; }
+
 void dos32_idle(double seconds) {
     if (dos32_virtual_clock) { dos32_advance(seconds); return; }
     double end = now_s() + seconds;
@@ -888,6 +1034,11 @@ void dos32_idle(double seconds) {
         if (left <= 0) break;
         if (left > 0.002) Sleep(1); else SwitchToThread();
     }
+}
+
+/* Until the BIOS has a key. Time passes meanwhile, on the virtual clock too. */
+static void wait_key(void) {
+    while (kb_r == kb_w) if (dos32_virtual_clock) dos32_advance(0.001); else { dos32_poll(); Sleep(1); }
 }
 
 /* The default for every vector the program did not hook, and what a hooked
@@ -906,13 +1057,19 @@ static int fh[NFILES];        /* host fd, -1 = closed; 0-4 are the DOS std handl
 static char cwd[260];
 static uint32_t dta = 0x180;  /* default DTA: PSP:80h */
 
+#define CD_DRIVE 3                /* D:, MSCDEX's one drive */
+/* A path on the CD drive, when the host gave the disc a folder of its own (cfg.cd). */
+static int on_cd(const char* dos) { return C->cd && (dos[0] | 0x20) == 'a' + CD_DRIVE && dos[1] == ':'; }
+
 static void host_path(const char* dos, char* out, size_t n) {
     char tmp[512];
     const char* p = dos;
+    int cd = on_cd(dos);
     if (p[0] && p[1] == ':') p += 2;
     if (*p == '\\' || *p == '/') snprintf(tmp, sizeof tmp, "%s", p);
+    else if (cd) snprintf(tmp, sizeof tmp, "\\%s", p);   /* the disc's current directory stays its root */
     else snprintf(tmp, sizeof tmp, "%s\\%s", cwd, p);
-    snprintf(out, n, "%s%s", C->root, tmp);
+    snprintf(out, n, "%s%s", cd ? C->cd : C->root, tmp);
 #ifdef _WIN32
     for (char* q = out; *q; q++) if (*q == '/') *q = '\\';
 #else
@@ -936,11 +1093,7 @@ static int alloc_handle(int fd) {
 }
 
 /* ---- registers for int handlers ---------------------------------------- */
-typedef struct {
-    uint32_t eax, ebx, ecx, edx, esi, edi, ebp, flags;
-    uint16_t ds, es;
-    int rm;     /* a real-mode call from DPMI 0300h: pointers are seg:off */
-} regs_t;
+typedef dos32_regs regs_t;
 
 #define AL(r) ((uint8_t)(r)->eax)
 #define AH(r) ((uint8_t)((r)->eax >> 8))
@@ -1001,7 +1154,7 @@ static void int21(regs_t* r) {
     case 0x02: putchar(DL(r)); break;
     case 0x06: if (DL(r) != 0xFF) putchar(DL(r)); else { r->flags |= ZF; SET8L(r->eax, 0); } break;
     case 0x07: case 0x08: {
-        while (kb_r == kb_w) { dos32_poll(); Sleep(1); }
+        wait_key();
         SET8L(r->eax, kbbuf[kb_r] & 0xFF); kb_r = (kb_r + 1) & 63;
         break; }
     case 0x09: { uint32_t p = dsdx(r); while (R8(p) != '$') putchar(R8(p++)); break; }
@@ -1025,8 +1178,12 @@ static void int21(regs_t* r) {
     case 0x2B: case 0x2D: SET8L(r->eax, 0); break;     /* set date/time: accepted, the guest clock runs on */
     case 0x30: SET16(r->eax, 0x0006); r->ebx &= 0xFFFF0000u; r->ecx &= 0xFFFF0000u; break;  /* DOS 6.0 */
     case 0x33: SET8L(r->edx, 0); break;
-    case 0x36: SET16(r->eax, 64); SET16(r->ebx, 0x7FFF); SET16(r->ecx, 512); SET16(r->edx, 0xFFFF); break;
+    case 0x36:   /* free space. A CD has none, which is how a program knows one (Micro Machines 2) */
+        if (C->cd && DL(r) == CD_DRIVE + 1) { SET16(r->eax, 1); SET16(r->ebx, 0); SET16(r->ecx, 2048); SET16(r->edx, 0xFFFF); }
+        else { SET16(r->eax, 64); SET16(r->ebx, 0x7FFF); SET16(r->ecx, 512); SET16(r->edx, 0xFFFF); }
+        break;
     case 0x3B: guest_str(dsdx(r), name, sizeof name);
+        if (on_cd(name)) { OK(r); break; }   /* D:'s own current directory: always its root */
         if (name[0] && name[1] == ':') memmove(name, name + 2, strlen(name + 2) + 1);
         if (name[0] == '\\' || name[0] == '/') snprintf(cwd, sizeof cwd, "%s", name);
         else { size_t l = strlen(cwd); snprintf(cwd + l, sizeof cwd - l, "\\%s", name); }
@@ -1039,7 +1196,8 @@ static void int21(regs_t* r) {
         int fl = AH(r) == 0x3D ? ((AL(r) & 3) == 0 ? _O_RDONLY : (AL(r) & 3) == 1 ? _O_WRONLY : _O_RDWR)
                               : (_O_RDWR | _O_CREAT | (AH(r) == 0x5B ? _O_EXCL : _O_TRUNC));
         int fd = -1;
-        if (C->overlay && fl == _O_RDONLY) {   /* a mod's copy of the file wins, for reading */
+        if (on_cd(name) && fl != _O_RDONLY) { FAIL(r, 5); break; }   /* a disc is read-only */
+        if (C->overlay && fl == _O_RDONLY && !on_cd(name)) {   /* a mod's copy of the file wins, for reading */
             char opath[600];
             snprintf(opath, sizeof opath, "%s%s", C->overlay, path + strlen(C->root));
 #ifndef _WIN32
@@ -1074,7 +1232,7 @@ static void int21(regs_t* r) {
         if (put < 0) { FAIL(r, 5); break; }
         r->eax = r->rm ? (r->eax & 0xFFFF0000u) | (uint16_t)put : (uint32_t)put; OK(r); break; }
     case 0x41: guest_str(dsdx(r), name, sizeof name); host_path(name, path, sizeof path);
-        if (_unlink(path)) FAIL(r, 2); else OK(r); break;
+        if (on_cd(name) || _unlink(path)) FAIL(r, 2); else OK(r); break;
     case 0x42: { int h = BX(r);
         if (h >= NFILES || fh[h] < 0) { FAIL(r, 6); break; }
         /* The DOS devices (con, aux, prn) seek nowhere. Host fds 3 and 4 are
@@ -1131,6 +1289,18 @@ static void int21(regs_t* r) {
             guest_str(dsdx(r), name, sizeof name); host_path(name, path, sizeof path);
             if (fhandle != -1) _findclose(fhandle);
             fattr = CX(r);
+            if (fattr == 8 && C->cd_label && on_cd(name)) {   /* the volume label: one entry, no files */
+                memset(LIN(dta + 0x15), 0, 22);
+                R8(dta + 0x15) = 8;
+                size_t i = 0, o = 0;
+                for (; C->cd_label[i] && i < 11; i++) {       /* as a file's name: 8, a point, 3 */
+                    if (i == 8) R8(dta + 0x1E + o++) = '.';
+                    R8(dta + 0x1E + o++) = (uint8_t)toupper((uint8_t)C->cd_label[i]);
+                }
+                R8(dta + 0x1E + o) = 0;
+                fhandle = -1;
+                OK(r); break;
+            }
             fhandle = _findfirst(path, &fd);
             rc = fhandle == -1 ? -1 : 0;
         } else rc = fhandle == -1 ? -1 : _findnext(fhandle, &fd);
@@ -1148,7 +1318,7 @@ static void int21(regs_t* r) {
     case 0x56: { char n2[260], p2[600];
         guest_str(dsdx(r), name, sizeof name); host_path(name, path, sizeof path);
         guest_str(es_ptr(r, r->rm ? (uint16_t)r->edi : r->edi), n2, sizeof n2); host_path(n2, p2, sizeof p2);
-        if (rename(path, p2)) FAIL(r, 5); else OK(r); break; }
+        if (on_cd(name) || on_cd(n2) || rename(path, p2)) FAIL(r, 5); else OK(r); break; }
     case 0x57: { int h = BX(r);
         if (h >= NFILES || fh[h] < 0) { FAIL(r, 6); break; }
         if (AL(r) == 0) { SET16(r->ecx, 0); SET16(r->edx, (14 << 9) | (1 << 5) | 1); }
@@ -1220,8 +1390,26 @@ static void int10(regs_t* r) {
         case 0x03: SET16(r->ebx, vmode | (vesa_lfb ? 0x4000 : 0)); SET16(r->eax, 0x004F); break;
         case 0x05: if (BH(r) == 0) set_bank(DX(r)); else SET16(r->edx, vbank);
             SET16(r->eax, 0x004F); break;
-        case 0x06: if (BL(r) == 1 || BL(r) == 0) {} SET16(r->ebx, vpitch); SET16(r->ecx, vw);
-            SET16(r->edx, VRAM_SIZE / vpitch); SET16(r->eax, 0x004F); break;
+        case 0x06: {  /* logical scanline length, one byte per pixel in our VBE modes */
+            unsigned op = BL(r);
+            if (vmode < 0x100 || vh <= 0 || vw <= 0 || op > 3) {
+                SET16(r->eax, 0x014F); break;
+            }
+            uint32_t limit = VRAM_SIZE / vh;
+            if (limit > UINT16_MAX) limit = UINT16_MAX;
+            uint32_t pitch = op == 3 ? limit : op == 1 ? (uint32_t)vpitch : CX(r);
+            if (pitch < (uint32_t)vw || pitch > limit) {
+                SET16(r->eax, 0x014F); break;
+            }
+            if (op == 0 || op == 2) {
+                EnterCriticalSection(&video_lock);
+                vpitch = (int)pitch;
+                LeaveCriticalSection(&video_lock);
+            }
+            uint32_t lines = VRAM_SIZE / pitch;
+            SET16(r->ebx, pitch); SET16(r->ecx, pitch);
+            SET16(r->edx, lines > UINT16_MAX ? UINT16_MAX : lines);
+            SET16(r->eax, 0x004F); break; }
         case 0x07: SET16(r->eax, 0x004F); SET16(r->ecx, 0); SET16(r->edx, 0); break;
         default: once("int 10h 4Fh", AL(r), 0); SET16(r->eax, 0x014F); break;
         }
@@ -1234,7 +1422,7 @@ static void int10(regs_t* r) {
 static void int16(regs_t* r) {
     switch (AH(r)) {
     case 0x00: case 0x10:
-        while (kb_r == kb_w) { dos32_poll(); Sleep(1); }
+        wait_key();
         SET16(r->eax, kbbuf[kb_r]); kb_r = (kb_r + 1) & 63;
         LOG("dos32: int 16h key %04X\n", AX(r)); break;
     case 0x01: case 0x11:
@@ -1280,6 +1468,9 @@ static void int33(regs_t* r) {
     case 0x0A: case 0x0F: case 0x10: case 0x13: case 0x1A: case 0x1D: break;
     case 0x1B: SET16(r->ebx, 50); SET16(r->ecx, 50); SET16(r->edx, 50); break;
     case 0x24: SET16(r->ebx, 0x0626); SET16(r->ecx, 0x0400); break;
+    case 0x31:
+        SET16(r->eax, mouse.minx); SET16(r->ebx, mouse.miny);
+        SET16(r->ecx, mouse.maxx); SET16(r->edx, mouse.maxy); break;
     default: once("int 33h", AX(r), 0); break;
     }
 }
@@ -1328,7 +1519,7 @@ static void int31(regs_t* r) {
         else FAIL(r, 8); break;
     case 0x0200: SET16(r->ecx, rmvec[BL(r)] >> 16); SET16(r->edx, rmvec[BL(r)]); OK(r); break;
     case 0x0201: rmvec[BL(r)] = (uint32_t)CX(r) << 16 | DX(r); OK(r); break;
-    case 0x0202: SET16(r->ecx, SEL_CODE); r->edx = HOSTVEC_VA; OK(r); break;
+    case 0x0202: SET16(r->ecx, SEL_CODE); r->edx = DOS32_HOSTVEC_VA; OK(r); break;
     case 0x0203: OK(r); break;
     case 0x0204: SET16(r->ecx, pmvec[BL(r)].sel); r->edx = pmvec[BL(r)].off; OK(r); break;
     case 0x0205: pmvec[BL(r)].sel = CX(r); pmvec[BL(r)].off = r->edx;
@@ -1339,6 +1530,7 @@ static void int31(regs_t* r) {
         rr.edi = R32(p); rr.esi = R32(p + 4); rr.ebp = R32(p + 8); rr.ebx = R32(p + 16);
         rr.edx = R32(p + 20); rr.ecx = R32(p + 24); rr.eax = R32(p + 28); rr.flags = R16(p + 32);
         rr.es = R16(p + 34); rr.ds = R16(p + 36); rr.rm = 1;
+        if (AX(r) == 0x0300 && dos32_on_real_int && dos32_on_real_int(BL(r), (dos32_rmregs*)LIN(p))) { OK(r); break; }
         if (AX(r) == 0x0300) run_int(BL(r), &rr);
         else once("DPMI real-mode far call", AX(r), R32(p + 44));
         R32(p) = rr.edi; R32(p + 4) = rr.esi; R32(p + 8) = rr.ebp; R32(p + 16) = rr.ebx;
@@ -1382,13 +1574,13 @@ static void int31(regs_t* r) {
     }
 }
 
-/* MSCDEX: one CD drive, D:, whose files are the game folder like every drive (host_path drops the
- * letter). Enough for a game that checks its CD is in before it runs (Warcraft II), and for its CD
+/* MSCDEX: one CD drive, D:, whose files are cfg.cd's, or without one the game folder's like every
+ * drive's (host_path drops the letter). Enough for a game that checks its CD is in before it runs (Warcraft II), and for its CD
  * audio: the host gives the tracks (dos32_cd_tracks) and plays what is asked (dos32_cd_play). The
- * playing position is kept by the guest clock, at 75 sectors a second. Other requests are answered
- * "done" and reported once. */
-#define CD_DRIVE 3
+ * playing position is kept by the guest clock, at 75 sectors a second. Files are read by sector too
+ * (cd_read). Other requests are answered "done" and reported once. */
 void (*dos32_cd_play)(int track, uint32_t offset, uint32_t count);
+void (*dos32_cd_volume)(int left, int right);
 static uint32_t cd_start[101];   /* each track's first sector; [cd_n + 1] is the lead-out */
 static int cd_n = 1;
 static int cd_playing, cd_paused;
@@ -1449,6 +1641,85 @@ static void cd_ioctl_input(uint32_t cb) {
     }
 }
 
+/* Reads by sector (int 2Fh 150Fh, a file's directory entry, then device request 80h), for a program
+ * that streams its CD's files that way (The Need for Speed). There is no disc image, only its files:
+ * each one asked for gets sectors of its own, in the order they are asked for.
+ * ponytail: the table is not in a save state; a program that both keeps sectors and is restored in a
+ * new process needs it there. */
+static struct { uint32_t lba, bytes; char* path; } *cd_file;
+static int cd_files, cd_fd = -1;
+
+static int cd_file_of(const char* path) {
+    struct stat st;
+    for (int i = 0; i < cd_files; i++) if (!strcmp(cd_file[i].path, path)) return i;
+    if (stat(path, &st) || (st.st_mode & S_IFDIR)) return -1;
+    void* more = cd_files % 256 ? cd_file : realloc(cd_file, (cd_files + 256) * sizeof *cd_file);
+    char* name = _strdup(path);
+    if (!more || !name) { free(name); return -1; }
+    cd_file = more;
+    int i = cd_files++;
+    cd_file[i].lba = i ? cd_file[i - 1].lba + (cd_file[i - 1].bytes + 2047) / 2048 : 32;
+    cd_file[i].bytes = (uint32_t)st.st_size;
+    cd_file[i].path = name;
+    return i;
+}
+
+/* n bytes of guest memory the host has: a request's length and address are the program's word. */
+static int guest_range(uint32_t a, uint32_t n) {
+    return (a <= COMMIT_SIZE && n <= COMMIT_SIZE - a) || (a >= LFB_VA && a - LFB_VA <= VRAM_SIZE && n <= VRAM_SIZE - (a - LFB_VA));
+}
+
+static int cd_read(uint32_t lba, uint32_t n, uint32_t to) {   /* n sectors to guest memory; 0 past the files */
+    static int open_i = -1;
+    int i = 0;
+    while (i < cd_files && lba >= cd_file[i].lba + (cd_file[i].bytes + 2047) / 2048) i++;
+    if (i == cd_files || lba < cd_file[i].lba || !guest_range(to, n * 2048)) return 0;
+    for (; n && i < cd_files; i++) {       /* on into the next files, as on a disc */
+        uint32_t at = lba - cd_file[i].lba, k = (cd_file[i].bytes + 2047) / 2048 - at;
+        if (k > n) k = n;
+        if (!k) continue;
+        if (i != open_i) {
+            if (cd_fd >= 0) _close(cd_fd);
+            cd_fd = _open(cd_file[i].path, _O_RDONLY | _O_BINARY);
+            open_i = cd_fd >= 0 ? i : -1;
+        }
+        int got = cd_fd >= 0 && _lseek(cd_fd, (long)at * 2048, SEEK_SET) >= 0 ? (int)_read(cd_fd, LIN(to), k * 2048) : -1;
+        if (got < 0) return 0;
+        memset(LIN(to + got), 0, k * 2048 - got);   /* the rest of its last sector */
+        lba += k; to += k * 2048; n -= k;
+    }
+    /* Past the last file asked for: a disc has something there, and a program that reads whole buffers
+     * at a file's end takes no notice of it. An error it would. */
+    memset(LIN(to), 0, n * 2048);
+    return 1;
+}
+
+static void cd_dirent(regs_t* r) {         /* CX = drive, CH = 0 (as on the disc); ES:BX path, SI:DI 255 bytes */
+    char dos[128] = "D:", path[600];
+    uint32_t to = r->rm ? (uint32_t)(uint16_t)r->esi * 16 + (uint16_t)r->edi : r->edi;
+    guest_str(es_ptr(r, r->rm ? BX(r) : r->ebx), dos + 2, sizeof dos - 2);
+    host_path(dos, path, sizeof path);
+    int i = (CX(r) >> 8) ? -1 : cd_file_of(path);
+    if (CX(r) >> 8) once("MSCDEX directory entry format", CX(r) >> 8, 0);
+    LOG("dos32: CD entry %s -> %d\n", path, i);
+    if (i < 0) { FAIL(r, 2); return; }
+    uint32_t lba = cd_file[i].lba, len = cd_file[i].bytes;
+    const char* name = dos + 2;
+    for (const char* p = name; *p; p++) if (*p == '\\' || *p == '/') name = p + 1;
+    int nl = (int)strlen(name);
+    memset(LIN(to), 0, 33 + nl);
+    R8(to) = (uint8_t)((33 + nl + 1) & ~1);
+    for (int k = 0; k < 4; k++) {
+        R8(to + 2 + k) = R8(to + 9 - k) = (uint8_t)(lba >> 8 * k);
+        R8(to + 10 + k) = R8(to + 17 - k) = (uint8_t)(len >> 8 * k);
+    }
+    R8(to + 28) = R8(to + 31) = 1;
+    R8(to + 32) = (uint8_t)nl;
+    memcpy(LIN(to + 33), name, nl);
+    SET16(r->eax, 1);                      /* ISO 9660 */
+    OK(r);
+}
+
 static void int2f_cd(regs_t* r) {
     switch (AX(r)) {
     case 0x1500: SET16(r->ebx, 1); SET16(r->ecx, CD_DRIVE); break;
@@ -1466,14 +1737,16 @@ static void int2f_cd(regs_t* r) {
     case 0x150B: SET16(r->eax, CX(r) == CD_DRIVE ? 0x5AD8 : 0); SET16(r->ebx, 0xADAD); break;
     case 0x150C: SET16(r->ebx, 0x0215); break;   /* 2.21: a game sends device requests only from 2.10 */
     case 0x150D: R8(es_ptr(r, r->rm ? BX(r) : r->ebx)) = CD_DRIVE; break;
+    case 0x150F: cd_dirent(r); break;
     case 0x1510: {
         uint32_t q = es_ptr(r, r->rm ? BX(r) : r->ebx);
         uint8_t cmd = R8(q + 2);
         uint32_t xfer = R32(q + 14), cb = (xfer >> 16) * 16u + (xfer & 0xFFFF);   /* real-mode far */
         if (getenv("DOS32_CDLOG")) fprintf(stderr, "[cd] req %#x code %#x\n", cmd, (cmd == 3 || cmd == 12) ? R8(cb) : 0);
         if (cmd == 3) cd_ioctl_input(cb);   /* IOCTL input: the control block says what */
-        else if (cmd == 12) {               /* IOCTL output: 3, the channels' volume, is let be */
-            if (R8(cb) != 3) once("MSCDEX IOCTL output", R8(cb), 0);
+        else if (cmd == 12) {               /* IOCTL output: 3, the channels' volume, is the host's; 1, the door's lock, is let be */
+            if (R8(cb) == 3 && dos32_cd_volume) dos32_cd_volume(R8(cb + 2), R8(cb + 4));
+            if (R8(cb) != 1 && R8(cb) != 3) once("MSCDEX IOCTL output", R8(cb), 0);
         } else if (cmd == 0x84) {           /* play: from a sector (HSG, or Red Book), so many */
             uint32_t s = R32(q + 14), n = R32(q + 18);
             if (R8(q + 13)) s = (s >> 16 & 0xFF) * 4500 + (s >> 8 & 0xFF) * 75 + (s & 0xFF) - 150;
@@ -1483,6 +1756,13 @@ static void int2f_cd(regs_t* r) {
             fprintf(stderr, "[cd] play %u +%u (track %d)\n", s, n, cd_track_of(s));
         } else if (cmd == 0x85) cd_stop();
         else if (cmd == 0x88) { if (cd_paused) cd_start_play(); }
+        else if (cmd == 0x80) {             /* read long: sectors of the files 150Fh named */
+            if (R8(q + 13) || R8(q + 24) || !cd_read(R32(q + 20), R16(q + 18), cb)) {
+                once("MSCDEX read", R32(q + 20), R16(q + 18));
+                R16(q + 3) = 0x8108;        /* sector not found */
+                break;
+            }
+        } else if (cmd == 0x82 || cmd == 0x83) {}   /* read ahead, seek: nothing to do */
         else once("MSCDEX device request", cmd, 0);
         R16(q + 3) = cd_pos() < cd_end && cd_playing ? 0x0300 : 0x0100;   /* done; busy while it plays */
         break; }
@@ -1501,6 +1781,7 @@ static void int2f(regs_t* r) {
 }
 
 static void run_int(int n, regs_t* r) {
+    if (C->interrupt && C->interrupt(n, r)) return;
     if (C->log && n != 0x33 && n != 0x16 && !(n == 0x21 && (AH(r) == 0x2C || AH(r) == 0x2A))) LOG("dos32: int %02Xh ax=%04X bx=%04X cx=%04X dx=%04X (0x%08X)\n",
                                              n, AX(r), BX(r), CX(r), DX(r), g_cur_func);
     switch (n) {
@@ -1531,6 +1812,15 @@ static void run_int(int n, regs_t* r) {
     }
 }
 
+void dos32_real_int(int n, dos32_rmregs* q) {
+    regs_t r = { 0 };
+    r.eax = q->eax; r.ebx = q->ebx; r.ecx = q->ecx; r.edx = q->edx; r.esi = q->esi; r.edi = q->edi; r.ebp = q->ebp;
+    r.flags = q->flags; r.ds = q->ds; r.es = q->es; r.rm = 1;
+    run_int(n, &r);
+    q->eax = r.eax; q->ebx = r.ebx; q->ecx = r.ecx; q->edx = r.edx; q->esi = r.esi; q->edi = r.edi; q->ebp = r.ebp;
+    q->flags = (uint16_t)r.flags; q->ds = r.ds; q->es = r.es;
+}
+
 void recomp_int(int n) {
     /* An int the program hooked itself (some games call their own handlers
      * with int) runs the guest handler. */
@@ -1557,28 +1847,66 @@ void recomp_int(int n) {
 
 /* ---- ports -------------------------------------------------------------- */
 static uint32_t port_reads[0x400];
+/* Counter 0 now: it counts down to the next tick from when the program set it. */
+static uint16_t pit_count(void) {
+    double c = (pit_next - gtime()) * 1193182.0, div = pit_div ? pit_div : 65536;   /* 0: half written */
+    if (c < 0) c += div * (1 + (uint32_t)(-c / div));      /* the tick is due and not yet delivered */
+    return (uint16_t)c;
+}
+
+/* The game port. An axis is timed on the program's clock: in its timer's handler that is when the
+ * tick was due, not when the host came to it (several overdue ticks run at once), so a program that
+ * samples the port on its ticks (Micro Machines 2, every 0.33 ms) reads the same on a busy host.
+ * The host's pad thread writes the sticks while the program reads them, as on the real port: float,
+ * for no axis to be read half written. */
+static struct { volatile int used, on[2], buttons[2]; volatile float x[4]; } joy;   /* x: the four one-shots, seconds */
+void dos32_joystick(int n, int connected, double x, double y, int buttons) {
+    double a[2] = { x, y };
+    n &= 1;
+    for (int i = 0; i < 2; i++) {
+        double v = a[i] < -1 ? -1 : a[i] > 1 ? 1 : a[i];
+        joy.x[n * 2 + i] = (float)(24.2e-6 + 0.011e-6 * 50000.0 * (1.0 + v));
+    }
+    joy.buttons[n] = buttons & 3; joy.on[n] = connected;
+    joy.used = 1;
+}
+static uint8_t joy_read(void) {
+    if (!joy.used) return 0xF0;
+    double t = in_irq && in_tick ? tick_due - joy_fired - joy_lost : gtime() - joy_fired;
+    uint8_t v = 0;
+    for (int i = 0; i < 4; i++) if (!joy.on[i >> 1] || t < joy.x[i]) v |= (uint8_t)(1 << i);
+    for (int i = 0; i < 2; i++) v |= (uint8_t)((joy.on[i] ? ~joy.buttons[i] & 3 : 3) << (4 + 2 * i));
+    return v;
+}
+
 static uint8_t in8(uint32_t port) {
     port_reads[port & 0x3FF]++;
     switch (port) {
     case 0x20: case 0xA0: return pic_read_isr[port >> 7 & 1] ? pic_isr[port >> 7 & 1] : 0;
     case 0x21: return pic_mask[0];
     case 0xA1: return pic_mask[1];
-    case 0x40: {
-        uint32_t c = (uint32_t)(pit_div - (uint32_t)(gtime() * 1193182.0) % pit_div);
-        if (pit_latch) { pit_latch = 0; return (uint8_t)c; }
-        pit_latch = 1; return (uint8_t)(c >> 8); }
-    case 0x60: return port60;
+    case 0x40:                 /* counter 0, low byte then high, from the latch or as it runs */
+        if (C->pit_read) {
+            int second = pit_latch;
+            pit_latch ^= 1;
+            return C->pit_read(gtime(), pit_div ? pit_div : 65536, second);
+        }
+        if (!pit_latch) pit_latch = 0x10000 | pit_count();
+        if (pit_latch & 0x10000) { pit_latch ^= 0x30000; return (uint8_t)pit_latch; }
+        { uint8_t v = (uint8_t)(pit_latch >> 8); pit_latch = 0; return v; }
+    case 0x60: kbc_full = 0; return port60;
     case 0x61: return 0x20;
-    case 0x64: return scq_r != scq_w ? 0x1D : 0x1C;
-    case 0x201: return 0xF0;
+    case 0x64: return kbc_full ? 0x1D : 0x1C;
+    case 0x201: return joy_read();
     case 0x3C7: return 3;
     case 0x3C8: return (uint8_t)dac_w;
     case 0x3C9: { uint8_t v = dac[dac_r][dac_rc]; if (++dac_rc == 3) { dac_rc = 0; dac_r = (dac_r + 1) & 255; } return v; }
     case 0x3C5: return seq[seq_idx & 7];
     case 0x3CF: return gc[gc_idx & 15];
-    case 0x3D5: return crtc[crtc_idx & 31];
+    case 0x3D5: return crtc_idx < sizeof crtc ? crtc[crtc_idx] : 0xFF;
     case 0x3DA: case 0x3BA: {
         int v = retrace();
+        attr_data = 0;
         if (++spin > 200) { spin = 0; dos32_poll(); SwitchToThread(); }
         return v ? 0x09 : 0x00; }
     }
@@ -1592,13 +1920,17 @@ static uint8_t in8(uint32_t port) {
 
 static void out8(uint32_t port, uint8_t v) {
     switch (port) {
+    case 0x201:                                          /* any value: the one-shots start */
+        joy_fired = gtime(), joy_lost = 0;
+        if (in_tick && joy_fired > pit_next) joy_fired = pit_next;   /* a late tick: not after the next one */
+        return;
     case 0x20: case 0xA0:
         if ((v & 0x1A) == 0x0A) pic_read_isr[port >> 7 & 1] = v & 1;   /* OCW3: what a read gives */
         return;
     case 0x21: pic_mask[0] = v; return;
     case 0xA1: pic_mask[1] = v; return;
     case 0x43: pit_mode_byte = v; pit_lohi = 0;
-        if ((v & 0x30) == 0) pit_latch = 0;
+        if (!(v & 0xC0)) pit_latch = (C->pit_read || (v & 0x30)) ? 0 : 0x10000 | pit_count();
         return;
     case 0x40:
         if (!pit_lohi) { pit_div = (pit_div & 0xFF00) | v; pit_lohi = 1; }
@@ -1609,6 +1941,13 @@ static void out8(uint32_t port, uint8_t v) {
             LOG("dos32: PIT %.1f Hz\n", 1193182.0 / pit_div);
         }
         return;
+    case 0x60:                         /* a command to the keyboard; only a reset is answered: ACK, self-test passed */
+        if (v == 0xFF) {
+            EnterCriticalSection(&input_lock);
+            scq[scq_w++ & 255] = 0xFA; scq[scq_w++ & 255] = 0xAA;
+            LeaveCriticalSection(&input_lock);
+        }
+        return;
     case 0x61: case 0x64: case 0x80: return;
     case 0x3C6: return;
     case 0x3C7: dac_r = v; dac_rc = 0; return;
@@ -1616,20 +1955,36 @@ static void out8(uint32_t port, uint8_t v) {
     case 0x3C9: dac[dac_w][dac_c] = v & 63; if (++dac_c == 3) { dac_c = 0; dac_w = (dac_w + 1) & 255; } return;
     case 0x3C4: seq_idx = v; return;
     case 0x3C5:
-        if ((seq_idx & 7) == 2 && MODEX) { modex_flush(); seq[2] = v; modex_show(lowest(v & 15)); return; }
+        if ((seq_idx & 7) == 2 && MODEX && !LATCHED12) { modex_flush(); seq[2] = v; modex_show(lowest(v & 15)); return; }
         if ((seq_idx & 7) == 4 && vmode == 0x13 && ((seq[4] ^ v) & 8)) {
             if (!(v & 8)) { memset(vram, 0, 0x40000); xw = 0; memset(LIN(0xA0000), 0, 0x10000); }
             LOG("dos32: VGA %s\n", v & 8 ? "chained" : "unchained (mode X)");
         }
         seq[seq_idx & 7] = v;
+        if ((seq_idx & 7) == 4) crtc_geometry();
         return;
     case 0x3CE: gc_idx = v; return;
     case 0x3CF:
-        if ((gc_idx & 15) == 4 && MODEX && (v & 3) != xw) { gc[4] = v; modex_show(v & 3); return; }
+        if ((gc_idx & 15) == 4 && MODEX && !LATCHED12 && (v & 3) != xw) { gc[4] = v; modex_show(v & 3); return; }
         gc[gc_idx & 15] = v; return;
     case 0x3D4: crtc_idx = v; return;
-    case 0x3D5: crtc[crtc_idx & 31] = v; return;
-    case 0x3C0: case 0x3C2: case 0x3B4: case 0x3B5: return;
+    case 0x3D5:
+        if (crtc_idx >= sizeof crtc) return;   /* no extended SVGA registers */
+        crtc[crtc_idx] = v;
+        if (crtc_idx < 0x13 && crtc_idx != 0x0C && crtc_idx != 0x0D) crtc_geometry();
+        return;
+    case 0x3C0:
+        if (!attr_data) attr_idx = v & 31; else if (attr_idx == 0x13) {
+            attr_pan = v & 15;
+            attr_data = 0;                /* first: the hook may look at the screen */
+            if (retrace()) pan_late = PAN_WAIT;
+            if (pic_due) picture();
+            return;
+        } else if (attr_idx == 0x10) attr_mode = v;
+        attr_data ^= 1;
+        return;
+    case 0x3C2: misc_out = v; crtc_geometry(); return;
+    case 0x3B4: case 0x3B5: return;
     }
     if (dos32_port_out && dos32_port_out(port, v)) return;
     if ((port >= 0x220 && port <= 0x22F) || (port >= 0x330 && port <= 0x331) || (port >= 0x388 && port <= 0x38B))
@@ -1794,6 +2149,9 @@ static void put_str(uint32_t at, const char* s) { while (*s) R8(at++) = (uint8_t
     X(seq_idx) X(seq) X(crtc_idx) X(crtc) X(gc_idx) X(gc) X(cwd) X(dta) X(mouse)
 #define STATE_SIZE_OF(v) + sizeof(v)
 static const uint32_t state_size = 0 STATE_VARS(STATE_SIZE_OF);
+static uint32_t snapshot_size(void) {
+    return state_size + (C->planar_vga ? sizeof vga_latch : 0);
+}
 #define STATE_PAGE 4096u
 static char* run_frame;          /* dos32_run's frame: host stack depth is measured from it */
 
@@ -1824,10 +2182,11 @@ static int pages_in(FILE* f, uint8_t* p, uint32_t bytes) {
 int dos32_state_save(const char* path, uint32_t where) {
     FILE* f = fopen(path, "wb");
     if (!f) return -1;
-    uint32_t head[5] = { 0x53323344u /* "D32S" */, 1, state_size, where, STACK_DEPTH() };
+    uint32_t head[5] = { 0x53323344u /* "D32S" */, 1, snapshot_size(), where, STACK_DEPTH() };
     int ok = fwrite(head, sizeof head, 1, f) == 1;
 #define STATE_OUT(v) ok = ok && fwrite(&(v), sizeof(v), 1, f) == 1;
     STATE_VARS(STATE_OUT)
+    if (C->planar_vga) { STATE_OUT(vga_latch) }
     EnterCriticalSection(&video_lock);
     ok = ok && pages_out(f, M, HEAP_HI) && pages_out(f, LIN(LFB_VA), VRAM_SIZE) && pages_out(f, vram, VRAM_SIZE);
     LeaveCriticalSection(&video_lock);
@@ -1840,7 +2199,7 @@ int dos32_state_load(const char* path, uint32_t where) {
     FILE* f = fopen(path, "rb");
     if (!f) return -1;
     uint32_t head[5], esp_now = g_esp, esp_then, depth = STACK_DEPTH();
-    if (fread(head, sizeof head, 1, f) != 1 || head[0] != 0x53323344u || head[1] != 1 || head[2] != state_size) {
+    if (fread(head, sizeof head, 1, f) != 1 || head[0] != 0x53323344u || head[1] != 1 || head[2] != snapshot_size()) {
         fclose(f); return -1;
     }
     /* Saved at a different place in the program (or the host's own call
@@ -1855,9 +2214,11 @@ int dos32_state_load(const char* path, uint32_t where) {
     int ok = 1;
 #define STATE_IN(v) ok = ok && fread(&(v), sizeof(v), 1, f) == 1;
     STATE_VARS(STATE_IN)
+    if (C->planar_vga) { STATE_IN(vga_latch) }
     ok = ok && pages_in(f, M, HEAP_HI) && pages_in(f, LIN(LFB_VA), VRAM_SIZE) && pages_in(f, vram, VRAM_SIZE);
     scq_r = scq_w = 0; kb_r = kb_w = 0;
     mouse.pending = 0; mouse.rdx = mouse.rdy = 0;
+    crtc_geometry();                 /* the retrace rate is not in the state */
     LeaveCriticalSection(&video_lock);
     LeaveCriticalSection(&input_lock);
     fclose(f);
@@ -1890,14 +2251,19 @@ static void reset_machine(void) {
     free(vram);
     vram = NULL;
     g_if = 1; in_irq = 0;
-    scq_r = scq_w = 0; kb_r = kb_w = 0; port60 = 0;
-    spin = 0; exit_code = 0;
+    scq_r = scq_w = 0; kb_r = kb_w = 0; port60 = 0; kbc_full = 0;
+    spin = 0; exit_code = 0; frame_hz = 70.0; misc_out = 0x63; attr_pan = 0; attr_mode = 0x41; attr_data = 0; pan_late = pic_due = 0;
     memset(port_reads, 0, sizeof port_reads);
     LeaveCriticalSection(&video_lock);
     LeaveCriticalSection(&input_lock);
 }
 
 int dos32_run(const dos32_config* cfg) {
+    uint32_t first = cfg->conv_segment ? cfg->conv_segment * 16u : CONV_LO;
+    if (first < 0x1000 || first >= CONV_HI) {
+        fprintf(stderr, "dos32: invalid conventional memory segment %04X\n", cfg->conv_segment);
+        return 255;
+    }
     char frame;
     run_frame = &frame;
     C = cfg;
@@ -1913,6 +2279,7 @@ int dos32_run(const dos32_config* cfg) {
 #define STATE_KEEP(v) memcpy(p, &(v), sizeof(v)); p += sizeof(v);
         STATE_VARS(STATE_KEEP)
     } else reset_machine();
+    conv.lo = first;
 
     /* 4 GB of address space, so every 32-bit guest address is ours; only what
      * is used is committed. */
@@ -1923,16 +2290,14 @@ int dos32_run(const dos32_config* cfg) {
 #elif defined(_WIN32)
     M = VirtualAlloc(NULL, 0x100000000ull, MEM_RESERVE, PAGE_NOACCESS);
     if (!M || !VirtualAlloc(M, COMMIT_SIZE, MEM_COMMIT, PAGE_READWRITE) ||
-        !VirtualAlloc(M + LFB_VA, VRAM_SIZE, MEM_COMMIT, PAGE_READWRITE) ||
-        !VirtualAlloc(M + HOSTVEC_VA, 0x10000, MEM_COMMIT, PAGE_READWRITE)) {
+        !VirtualAlloc(M + LFB_VA, VRAM_SIZE, MEM_COMMIT, PAGE_READWRITE)) {
         fprintf(stderr, "dos32: cannot reserve guest memory (%lu)\n", GetLastError());
         return 255;
     }
 #else
     M = mmap(NULL, 0x100000000ull, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (M == MAP_FAILED || mprotect(M, COMMIT_SIZE, PROT_READ | PROT_WRITE) ||
-        mprotect(M + LFB_VA, VRAM_SIZE, PROT_READ | PROT_WRITE) ||
-        mprotect(M + HOSTVEC_VA, 0x10000, PROT_READ | PROT_WRITE)) {
+        mprotect(M + LFB_VA, VRAM_SIZE, PROT_READ | PROT_WRITE)) {
         fprintf(stderr, "dos32: cannot reserve guest memory (%s)\n", strerror(errno));
         return 255;
     }
@@ -1955,13 +2320,14 @@ int dos32_run(const dos32_config* cfg) {
     sel_set(SEL_PSP, 0x100, 0xFF);
     sel_set(SEL_ENV, 0, 0x7F);
     sel_set(SEL_BIOS, 0x400, 0xFFFF);
-    for (int i = 0; i < 256; i++) { pmvec[i].sel = SEL_CODE; pmvec[i].off = HOSTVEC_VA + i * 16; }
+    for (int i = 0; i < 256; i++) { pmvec[i].sel = SEL_CODE; pmvec[i].off = DOS32_HOSTVEC_VA + i; }
 
     /* Low memory (see the top of this file). */
     uint32_t e = 0;
     put_str(e, "PATH=C:\\"); e += 9;
     put_str(e, "DOS4G=QUIET"); e += 12;
     put_str(e, "COMSPEC=C:\\COMMAND.COM"); e += 23;   /* system() runs it: dos32_on_exec */
+    if (cfg->env) { put_str(e, cfg->env); e += (uint32_t)strlen(cfg->env) + 1; }
     R8(e++) = 0;
     R16(e) = 1; e += 2;
     put_str(e, cfg->progname); e += (uint32_t)strlen(cfg->progname) + 1;
@@ -1981,11 +2347,16 @@ int dos32_run(const dos32_config* cfg) {
     }
     R16(0x463) = 0x3D4;     /* BIOS: CRTC base */
     R8(0x449) = 3;          /* BIOS: video mode */
+    R16(0x44A) = 80;        /* text columns, page size and last row */
+    R16(0x44C) = 4096;
+    R8(0x484) = 24;
+    R16(0x485) = 16;
 
     for (int i = 0; i < NFILES; i++) fh[i] = i <= 4 ? i : -1;
     snprintf(cwd, sizeof cwd, "%s", cfg->cwd);
     mouse_ranges();
     if (!again) last_real = now_s();
+    pit_latch = 0;
     pit_next = bios_next = gtime() + 65536 / 1193182.0;
     recomp_yield_hook = yield_hook;
 
@@ -2011,11 +2382,14 @@ int dos32_run(const dos32_config* cfg) {
     return exit_code;
 }
 
-/* For a host's debug command: the VGA state in one line. */
+/* For a host's debug command: the VGA's state, and what holds interrupts back. */
 void dos32_vga_dump(void) {
     int dn = 0, pn[4] = { 0 };
     for (int i = 0; i < 256; i++) dn += dac[i][0] | dac[i][1] | dac[i][2] ? 1 : 0;
     for (int p = 0; p < 4; p++) for (int i = 0; i < 0x10000; i++) pn[p] += PLANE(p)[i] != 0;
     printf("[vga] mode %02X start %04X seq2 %X seq4 %X gc5 %X xw %d dac %d planes %d %d %d %d\n", vmode,
            crtc[0x0C] << 8 | crtc[0x0D], seq[2], seq[4], gc[5], xw, dn, pn[0], pn[1], pn[2], pn[3]);
+    printf("[irq] if %d, in an irq %d, PIC mask %02X %02X, IRQ 0 %s, IRQ 1 %s, mouse %d,%d handler %08X\n", g_if, in_irq,
+           pic_mask[0], pic_mask[1], vec_hooked(8) ? "hooked" : "-", vec_hooked(9) ? "hooked" : "-", mouse.x, mouse.y,
+           mouse.handler);
 }

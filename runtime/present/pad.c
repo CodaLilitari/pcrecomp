@@ -8,11 +8,12 @@
  * mouse, which keys alone can't play.
  *
  * XInput is loaded at run time (xinput1_4, else 9_1_0), so a machine without
- * it simply has no pad. The first controller connected of the four is the
- * one (Hover!'s: one plugged in second, or back after a disconnect, is not
- * index 0), and an empty index is asked once a second only, as XInput
- * enumerates devices to answer it. Unplugged, or with the window not in
- * front, the pad reads as released, so nothing stays held.
+ * it simply has no pad. Pads are numbered as they connect, whatever XInput's
+ * index (Hover!'s: one plugged in second, or back after a disconnect, is not
+ * index 0): one that leaves frees its number for the next to come. An empty
+ * index is asked once a second only, as XInput enumerates devices to answer
+ * it. Unplugged, or with the window not in front, the pad reads as released,
+ * so nothing stays held.
  */
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -34,10 +35,10 @@ typedef struct { WORD wButtons; BYTE bLeftTrigger, bRightTrigger; SHORT sThumbLX
 typedef struct { DWORD dwPacketNumber; XPAD Gamepad; } XSTATE;
 typedef DWORD (WINAPI *get_state_fn)(DWORD, XSTATE*);
 
-int present_pad_read(present_pad* p) {
+static int scan_n(int n, present_pad* p) {
     static get_state_fn get;
-    static int tried, user = -1;
-    static DWORD next_scan;
+    static int tried, users[PRESENT_PADS] = { -1, -1, -1, -1 };   /* pad n is XInput's users[n] */
+    static DWORD next_scan[PRESENT_PADS];
     XSTATE st;
     memset(p, 0, sizeof *p);
     if (!tried) {
@@ -46,18 +47,22 @@ int present_pad_read(present_pad* p) {
         if (x) get = (get_state_fn)GetProcAddress(x, "XInputGetState");
         tried = 1;
     }
-    if (!get || !present_window() || GetForegroundWindow() != (HWND)present_window()) return 0;
-    if (user >= 0 && get((DWORD)user, &st) != ERROR_SUCCESS) {
-        fprintf(stderr, "[pad] controller %d disconnected\n", user + 1);
-        user = -1;
+    if (n < 0 || n >= PRESENT_PADS || !get || !present_window() || GetForegroundWindow() != (HWND)present_window()) return 0;
+    if (users[n] >= 0 && get((DWORD)users[n], &st) != ERROR_SUCCESS) {
+        fprintf(stderr, "[pad] controller %d disconnected\n", users[n] + 1);
+        users[n] = -1;
     }
-    if (user < 0) {
-        if ((int)(GetTickCount() - next_scan) < 0) return 0;
-        next_scan = GetTickCount() + 1000;
-        for (int u = 0; u < 4 && user < 0; u++)
-            if (get((DWORD)u, &st) == ERROR_SUCCESS) user = u;
-        if (user < 0) return 0;
-        fprintf(stderr, "[pad] controller %d connected\n", user + 1);
+    if (users[n] < 0) {
+        if ((int)(GetTickCount() - next_scan[n]) < 0) return 0;
+        next_scan[n] = GetTickCount() + 1000;
+        for (int u = 0; u < 4 && users[n] < 0; u++) {
+            int taken = 0;
+            for (int k = 0; k < PRESENT_PADS; k++) taken |= users[k] == u;
+            if (!taken && get((DWORD)u, &st) == ERROR_SUCCESS) users[n] = u;
+        }
+        if (users[n] < 0) return 0;
+        if (n) fprintf(stderr, "[pad] controller %d connected, pad %d\n", users[n] + 1, n + 1);
+        else fprintf(stderr, "[pad] controller %d connected\n", users[n] + 1);
     }
     const XPAD* g = &st.Gamepad;
     p->lx = g->sThumbLX / 32767.0f; p->ly = -g->sThumbLY / 32767.0f;
@@ -65,6 +70,22 @@ int present_pad_read(present_pad* p) {
     p->lt = g->bLeftTrigger / 255.0f; p->rt = g->bRightTrigger / 255.0f;
     p->buttons = g->wButtons;   /* the same bits as PRESENT_PAD_* */
     return 1;
+}
+
+/* The mapper's thread reads, and some titles' own does too (Galactic Battlegrounds). */
+static int read_n(int n, present_pad* p) {
+    static SRWLOCK lock = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&lock);
+    int has = scan_n(n, p);
+    ReleaseSRWLockExclusive(&lock);
+    return has;
+}
+
+int present_pad_read(present_pad* p) { return present_pad_read_n(0, p); }
+int present_pad_read_n(int n, present_pad* p) {
+    if (!present_menu_open) return read_n(n, p);
+    memset(p, 0, sizeof *p);
+    return 0;
 }
 
 /* ---- the pad as keys ------------------------------------------------------ */
@@ -86,12 +107,19 @@ int present_pad_pointer;            /* the stick that is the mouse pointer: 0 no
 static float s_pointer_speed = 1.0f;
 static char s_path[MAX_PATH];
 static int s_running;
+enum { VK_JOY = 0x100, NJOY = 16 };  /* JOY1..JOY16: past the keys */
+static unsigned s_joy;              /* the JOYn buttons down */
+void (*present_pad_joystick)(const present_pad* p, unsigned buttons);
+void (*present_pad_joysticks)(int n, const present_pad* p, unsigned buttons);
+int present_pad_sendinput;
+int (*present_pad_filter)(int vk);
+int present_pad_ms = 8;
 
 /* A key's name in controller.ini: a letter or digit, F1-F12, or one of these. */
 int present_pad_key_vk(const char* v) {
     static const struct { const char* n; int vk; } names[] = {
-        { "NONE", 0 }, { "MOUSE1", VK_LBUTTON }, { "MOUSE2", VK_RBUTTON }, { "MOUSE3", VK_MBUTTON }, { "SPACE", VK_SPACE }, { "CTRL", VK_CONTROL }, { "SHIFT", VK_SHIFT }, { "ALT", VK_MENU },
-        { "TAB", VK_TAB }, { "ENTER", VK_RETURN }, { "ESCAPE", VK_ESCAPE }, { "BACKSPACE", VK_BACK },
+        { "NONE", 0 }, { "MOUSE1", VK_LBUTTON }, { "MOUSE2", VK_RBUTTON }, { "MOUSE3", VK_MBUTTON }, { "SPACE", VK_SPACE }, { "CTRL", VK_CONTROL }, { "RCTRL", VK_RCONTROL }, { "SHIFT", VK_SHIFT }, { "ALT", VK_MENU },
+        { "TAB", VK_TAB }, { "ENTER", VK_RETURN }, { "ESCAPE", VK_ESCAPE }, { "BACKSPACE", VK_BACK }, { "PAUSE", VK_PAUSE },
         { "UPARROW", VK_UP }, { "DOWNARROW", VK_DOWN }, { "LEFTARROW", VK_LEFT }, { "RIGHTARROW", VK_RIGHT },
         { "INS", VK_INSERT }, { "DEL", VK_DELETE }, { "HOME", VK_HOME }, { "END", VK_END }, { "PGUP", VK_PRIOR },
         { "PGDN", VK_NEXT }, { "[", VK_OEM_4 }, { "]", VK_OEM_6 }, { "SEMICOLON", VK_OEM_1 }, { "'", VK_OEM_7 },
@@ -101,6 +129,7 @@ int present_pad_key_vk(const char* v) {
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
         if (!_stricmp(v, names[i].n)) return names[i].vk;
     if (v[0] && !v[1] && isalnum((unsigned char)v[0])) return toupper((unsigned char)v[0]);
+    if (!_strnicmp(v, "JOY", 3) && atoi(v + 3) >= 1 && atoi(v + 3) <= NJOY) return VK_JOY + atoi(v + 3) - 1;
     if ((v[0] == 'F' || v[0] == 'f') && atoi(v + 1) >= 1 && atoi(v + 1) <= 12) return VK_F1 + atoi(v + 1) - 1;
     return -1;
 }
@@ -167,15 +196,19 @@ void present_pad_load(const char* path, const char* defaults) {
 
 /* Several inputs can press one key (the stick and the d-pad are both the
  * arrows): it goes down with the first and up with the last (GTA's). */
-static int s_held[256];
+static int s_held[VK_JOY + NJOY];
 
 int present_pad_press(int vk, int down) {   /* 1 if the key changes */
-    if (vk <= 0 || vk > 255) return 0;
+    if (vk <= 0 || vk >= VK_JOY + NJOY) return 0;
     int c = (s_held[vk] += down ? 1 : -1);
     return (down && c == 1) || (!down && c == 0);
 }
 
 static void post(int vk, int down) {
+    if (vk >= VK_JOY) {             /* a joystick button: the title's hook has it */
+        if (down) s_joy |= 1u << (vk - VK_JOY); else s_joy &= ~(1u << (vk - VK_JOY));
+        return;
+    }
     if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON) {   /* the mouse's buttons */
         if (present_window())
             PostMessageA((HWND)present_window(), PRESENT_WM_PAD_BUTTON, vk == VK_LBUTTON ? 1 : vk == VK_RBUTTON ? 2 : 4, down);
@@ -184,8 +217,17 @@ static void post(int vk, int down) {
     UINT sc = MapVirtualKeyA((UINT)vk, MAPVK_VK_TO_VSC);
     LPARAM lp = 1 | ((LPARAM)sc << 16) | (down ? 0 : (LPARAM)3 << 30);
     if (vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT || vk == VK_INSERT || vk == VK_DELETE ||
-        vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT)
+        vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT || vk == VK_RCONTROL)
         lp |= 1 << 24;              /* extended: a game that reads the scan code needs it */
+    if (present_pad_sendinput) {    /* a DirectInput game never sees a posted key */
+        INPUT k = { INPUT_KEYBOARD };
+        k.ki.wVk = (WORD)vk;
+        k.ki.wScan = (WORD)sc;
+        k.ki.dwFlags = KEYEVENTF_SCANCODE | (lp >> 24 & 1 ? KEYEVENTF_EXTENDEDKEY : 0) | (down ? 0 : KEYEVENTF_KEYUP);
+        SendInput(1, &k, sizeof k);
+        return;
+    }
+    if (vk == VK_RCONTROL) vk = VK_CONTROL;     /* as Windows posts it: the extended bit tells the side */
     if (present_window()) PostMessageA((HWND)present_window(), down ? WM_KEYDOWN : WM_KEYUP, (WPARAM)vk, lp);
 }
 
@@ -195,36 +237,80 @@ static float axis(float v) {        /* past the deadzone, rescaled to 0..1 beyon
     return (v > 0 ? 1 : -1) * fminf(1.0f, (m - s_dead) / (1 - s_dead));
 }
 
-static DWORD WINAPI keys_thread(LPVOID unused) {
+/* present_pad_ms as slept: 0 would spin a core, and -1 is INFINITE to Sleep. */
+int present_pad_period(int ms) { return ms < 1 ? 1 : ms > 100 ? 100 : ms; }
+
+/* The pointer's step after a tick that took `took` ms, in ticks of the 8 ms
+ * its speed was tuned at. Sleep(8) takes 9 ms and Sleep(2) 3, or 15.6 each on
+ * a timer nobody has raised, so it goes by the time taken; one late tick is no
+ * leap. */
+float present_pad_step(double took, int ms) {
+    double most = ms > 8 ? ms / 8.0 : 1;
+    return (float)(took / 9 < most ? took / 9 : most);
+}
+
+/* Which of controller.ini's inputs a pad presses. */
+static void inputs(const present_pad* g, int in[IN_COUNT]) {
+    for (int i = 0; i < NBUTTONS; i++) in[i] = (g->buttons & k_buttons[i].bit) != 0;
+    in[IN_LT] = g->lt * 255 > s_trigger;
+    in[IN_RT] = g->rt * 255 > s_trigger;
+    float mx = axis(g->lx), my = axis(g->ly);   /* y down */
+    in[IN_STICK_UP] = my < -0.35f; in[IN_STICK_DOWN] = my > 0.35f;
+    in[IN_STICK_RIGHT] = mx > 0.35f; in[IN_STICK_LEFT] = mx < -0.35f;
+}
+
+unsigned present_pad_joy_buttons(const present_pad* g) {
+    int in[IN_COUNT];
+    unsigned b = 0;
+    inputs(g, in);
+    for (int i = 0; i < IN_COUNT; i++) if (in[i] && s_vk[i] >= VK_JOY) b |= 1u << (s_vk[i] - VK_JOY);
+    return b;
+}
+
+static DWORD WINAPI keys_thread(LPVOID desk) {
     int was[IN_COUNT] = { 0 };
-    (void)unused;
+    /* The caller's desktop: a new thread starts on the process's, and the
+     * window in front is looked for on the thread's (Road Rash's game runs on
+     * a private desktop, its presenter's window on the player's). */
+    SetThreadDesktop((HDESK)desk);
+    LARGE_INTEGER freq, last, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&last);
     for (;;) {
-        Sleep(8);
+        int ms = present_pad_period(present_pad_ms);
+        Sleep(ms);
+        QueryPerformanceCounter(&now);
+        float step = present_pad_step((now.QuadPart - last.QuadPart) * 1000.0 / freq.QuadPart, ms);
+        last = now;
         present_pad g;
         int in[IN_COUNT] = { 0 };
-        if (present_pad_read(&g) && present_pad_on) {
-            for (int i = 0; i < NBUTTONS; i++) in[i] = (g.buttons & k_buttons[i].bit) != 0;
-            in[IN_LT] = g.lt * 255 > s_trigger;
-            in[IN_RT] = g.rt * 255 > s_trigger;
+        if (read_n(0, &g) && present_pad_on) {   /* in the settings menu too: its keys work the menu */
+            inputs(&g, in);
             float mx = axis(g.lx), my = axis(g.ly);   /* y down */
-            if (present_pad_pointer != 1) {
-                in[IN_STICK_UP] = my < -0.35f; in[IN_STICK_DOWN] = my > 0.35f;
-                in[IN_STICK_RIGHT] = mx > 0.35f; in[IN_STICK_LEFT] = mx < -0.35f;
-            }
+            if (present_pad_pointer == 1) in[IN_STICK_UP] = in[IN_STICK_DOWN] = in[IN_STICK_RIGHT] = in[IN_STICK_LEFT] = 0;
             if (present_pad_pointer) {   /* the pointer: speed growing with the square of the push */
                 float px = present_pad_pointer == 1 ? mx : axis(g.rx), py = present_pad_pointer == 1 ? my : axis(g.ry);
                 float m = sqrtf(px * px + py * py);
                 if (m > 0 && present_window()) {
-                    float v = (0.5f + 4.5f * m * m) * s_pointer_speed / m;   /* pixels of a 320-wide picture a tick */
+                    float v = (0.5f + 4.5f * m * m) * s_pointer_speed / m * step;   /* pixels of a 320-wide picture */
                     PostMessageA((HWND)present_window(), PRESENT_WM_PAD_POINTER, (WPARAM)(INT_PTR)(int)(px * v * 1000),
                                  (LPARAM)(int)(py * v * 1000));
                 }
             }
         }
+        for (int i = 0; i < IN_COUNT; i++) if (in[i] && present_pad_filter && !present_pad_filter(s_vk[i])) in[i] = 0;
         for (int i = 0; i < IN_COUNT; i++)
             if (in[i] != was[i]) {
                 if (present_pad_press(s_vk[i], in[i])) post(s_vk[i], in[i]);
                 was[i] = in[i];
+            }
+        int menu = present_menu_open;
+        if (!present_pad_on || menu) memset(&g, 0, sizeof g);
+        if (present_pad_joystick) present_pad_joystick(&g, menu ? 0 : s_joy);
+        if (present_pad_joysticks)
+            for (int n = 0; n < PRESENT_PADS; n++) {
+                int has = present_pad_on && present_pad_read_n(n, &g);
+                present_pad_joysticks(n, has ? &g : NULL, has ? present_pad_joy_buttons(&g) : 0);
             }
     }
 }
@@ -237,7 +323,7 @@ void present_pad_keys(const char* defaults) {
     strcpy(sl ? sl + 1 : s_path, "controller.ini");
     present_pad_load(s_path, defaults);
     s_running = 1;
-    CloseHandle(CreateThread(NULL, 0, keys_thread, NULL, 0, NULL));
+    CloseHandle(CreateThread(NULL, 0, keys_thread, GetThreadDesktop(GetCurrentThreadId()), 0, NULL));
     fprintf(stderr, "[pad] Xbox controller as keys %s (%s)\n", present_pad_on ? "on" : "off", s_path);
 }
 

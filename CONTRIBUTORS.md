@@ -79,6 +79,28 @@ own types and are `IDirectInputDevice8A`, so Jurassic Park: Operation Genesis's
 pointer moves again. And lift/eh32 knows MSVC 6's `_EH_prolog` frames, found in
 C&C Renegade's `Game.exe`, where a catching frame had no landing pad.
 
+**What Star Trek: Legacy and C&C Renegade need of win32hle** (#275-#282): static
+TLS in every thread's TIB; guest C++ exceptions (`eh32.c`, native32's scheme on
+guest memory), caught by type through the guest's own frames and landed in the
+catching function; `hle_screen_flip`, so a host's own Direct3D renderer is paced
+as a flip instead of drawing 400 frames a second; `d3d8`, `d3d9` and `dinput8`
+as system modules for a game that loads them by name; `SetThreadName`'s
+exception let through; 24-bit DCs that draw and take text; `hle_audio_tap`,
+to hear what a headless run played; and a saves folder only the mod overlay
+has, listed. Found and proved with stl-recomp and
+[cncr-recomp](https://github.com/cpressland/cncr-recomp) on macOS and Linux.
+
+**A game controller, imported exception frames, and a faster disassembler**
+(#329-#333, #338): win32hle's DirectInput shows a game the host's controller as
+Windows shows an Xbox 360 one, in whatever data format the game declares, and can
+give a non-exclusive mouse its relative movement; `SetCursorPos` places the
+pointer by the picture shown, which a Direct3D game needs; XInput loads by name;
+lift/eh32 finds the frames installed through another DLL's `_EH_prolog` (209
+functions with a catch in MFC42.dll had no landing pad); and disasm32 decodes each
+address once, which takes D3DX 9 from 23 minutes to 3 (their measurement) and a
+fifth to a half off the time of our larger titles, with the same catalog byte for
+byte. Found and proved with Star Trek: Legacy.
+
 ### Haukur Rósinkranz ([@hauxir](https://github.com/hauxir))
 **win32hle in the browser** (#148): an Emscripten/WebAssembly host for the
 win32hle layer, so a lifted game runs in a web page. The guest image sits in
@@ -103,7 +125,8 @@ root, as it does on Windows. Each came with tests.
 ### neurocontrarian ([@neurocontrarian](https://github.com/neurocontrarian))
 **Operation Flashpoint on win32hle** (#168, #169, #170, #171, #172, #173,
 #174, #175): a run of fixes and speed-ups found by bringing Operation
-Flashpoint: Cold War Assault up as a native Linux build. `VirtualFree
+Flashpoint: Cold War Assault up as a native Linux build,
+[ofp-recomp](https://github.com/neurocontrarian/ofp-recomp). `VirtualFree
 (MEM_RELEASE)` fails as on Windows for an address inside a reservation (it
 was freeing the game's whole memory pool), and a handle closed during a wait
 counts as signalled. A based host can give the guest the 4 GB a
@@ -195,4 +218,80 @@ with `DPAID_INet`, the one address type its TCP/IP provider takes. 7th Level's
 G-Nome asks for it before it builds the address it connects with, and without
 an answer hosting and joining never got past the provider list; with it, copies
 of the game host, join and play a match, weapon fire and all. Found and proved
-with g-nome-recomp.
+with [g-nome-recomp](https://github.com/rages4calm/g-nome-recomp).
+
+**Shipping G-Nome** (#287): `PCRECOMP_MUTE` sets the session's mute flag and no
+longer the player's volume level, which Windows keeps per program (a muted test
+run left the game at 0%, and `=0` at 100%); `PRESENT_KEY_F10` leaves F10 to a
+game that uses it in play, with Ctrl+Shift+F10 the settings menu; and
+`PCRECOMP_DPLOG` off at `0`, logging to stderr, with who searched and connected
+for a "my friend can't find my game" report.
+
+### CodaLilitari ([@CodaLilitari](https://github.com/CodaLilitari))
+**Hellbender off Windows** (#283, #284, #285): win32hle's waveOut plays, on
+dsound.c's host streams, each buffer given back as it has been played, so a
+game that mixes its own sound (Hellbender, Fury3) is heard and paced off
+Windows, with `waveout_selftest.c`; MFC's MDI child gets its
+`MDICREATESTRUCT` and so its view, the desktop window has the screen's
+rectangle, and Enter presses a dialog's default button, with the calls
+Hellbender's start makes; and `build_selftests.sh` on Ubuntu 24.04's pkgconf,
+which answers depth 1 with nothing. Found and proved with Hellbender on Linux,
+from the title through 22 missions; their
+[OpenHellbender](https://github.com/CodaLilitari/OpenHellbender) grew out of ours.
+
+**Signed compares on MSVC 19.51** (#291): with Visual Studio 2026's 19.51 at
+`/O1` and `/O2`, a byte or word shifted up to bit 31 and cast to `int32_t` is
+taken for non-negative, so a lifted `cmp ax, 0; jl` never jumped. #127 had taken
+that cast out of the sign-flag tests; `CMP_L`, `CMP_LE`, `CMP_G` and `CMP_GE`
+still had it, and so did `cdq`. From 19.51 on the four compares flip both sign
+bits and compare unsigned, with no change for any other compiler, and `cdq` goes
+through `TEST_S`. `test_signed_cmp.py` checks every byte and word at three
+optimization levels. Traced from Star Wars: Galactic Battlegrounds, where a unit
+id of -1 got past the check for negative ids and the game crashed as a map
+loaded. Their port of it is
+[OpenGalacticBattlegrounds](https://github.com/CodaLilitari/OpenGalacticBattlegrounds).
+
+### Nicholas Gower ([@nicholasgower](https://github.com/nicholasgower))
+**Computed near `ret` in lift16** (#292): hand-written 16-bit asm jumps by
+pushing an offset and running `ret`; every near `ret` was lifted as a plain
+return, so the pushed continuation was lost and the C function returned early.
+`Lifter(computed_ret=True)`, off by default, pops the IP and, unless it is the
+lifted call's sentinel, dispatches to it in the function's code segment; `ret
+imm16` drops its argument bytes first. It is the 16-bit half of lift32's option
+of the same name, with a test that compiles and runs each case. Found in
+SimEarth (1990), where one routine pushes `0x9D` and returns to it later, while
+building [Lovelock](https://github.com/nicholasgower/Lovelock).
+
+### Soar Qin ([@soarqin](https://github.com/soarqin))
+**DOS programs one basic block at a time** (#365): the block discovery and lifting for COM, MZ and
+LE programs that manage their own return addresses, with the DOS interrupt hooks, the VGA latches and
+the Sound Blaster's 4-bit ADPCM beside them, out of the 52 DOS games of their
+[DOS Ports](https://github.com/soarqin/dos-recomp). On the way they corrected the flags
+that lift32 gave CMPS, SCAS, narrow shifts, full rotations and `fprem` in every title.
+
+---
+
+## Issue reports and testing
+
+### didslima ([@didslima](https://github.com/didslima))
+**Bink decoder errors in Yuri's Revenge** (#289): reported, from Linux, that a
+persistent decoder error left the game's movie loop spinning and the menu deaf,
+with an injected error at three points of the menu movie and millions of
+`BinkWait` calls counted. Then ran it all again on `main`, 11 runs over three
+builds: the loop is paced there, and the one-line change we had suggested would
+have cost half the remaining frames after a single passing error, so it was left
+out. Also worked out that on FFmpeg 7.1 a corrupt file's errors come back from
+`avcodec_send_packet`, and that such a file still ends as it should.
+
+### ostoich ([@ostoich](https://github.com/ostoich))
+**Caesar IV on Apple silicon** (#290): took pcrecomp, unmodified, to a native Mac
+port of Caesar IV (2006), [caesar4-mac](https://github.com/ostoich/caesar4-mac),
+with its first mission played through and saving and loading working, and told us
+about it. A second port followed, Pharaoh and Cleopatra (1999),
+[pharaoh-mac](https://github.com/ostoich/pharaoh-mac).
+Then turned what the port had cost into 18 findings, each with the file and
+the effect. Fixed from those descriptions so far: a `try` inside a catch block, thrown
+objects never destroyed, SSE state lost on a thread switch, `fistp` of values that do
+not fit, exception frames the lifter missed, throws from a C runtime in the exe, jump
+tables past 256 entries, the ring options in difftest, and missing SSE/MMX packs and
+min/max.

@@ -12,6 +12,9 @@
  *
  * With no audio device (SDL_AUDIODRIVER=dummy, a headless box) SDL's dummy
  * driver still runs the callback in real time, so the cursors still move.
+ * hle_audio_tap, when a host sets it, sees every block of the mix as it goes
+ * out (16-bit stereo at the device's rate), whatever the driver: a test can
+ * hear what a headless run played.
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -163,6 +166,8 @@ void hle_audio_stream_close(int id) {
     pthread_mutex_unlock(&g_mix);
 }
 
+void (*hle_audio_tap)(const int16_t *stereo, int frames, int rate);
+
 static void mix(void *ud, Uint8 *stream, int len) {
     (void)ud;
     int frames = len / 4;
@@ -211,6 +216,7 @@ static void mix(void *ud, Uint8 *stream, int len) {
         if (stops || starts) v *= (float)(stops ? frames - k / 2 : k / 2) / (float)frames;   /* no click */
         out[k] = (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);
     }
+    if (hle_audio_tap) hle_audio_tap(out, frames, OUT_RATE);
 }
 
 #ifdef __EMSCRIPTEN__

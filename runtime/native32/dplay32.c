@@ -25,7 +25,10 @@
  * Not here: host migration (the host leaving ends the session, as
  * DPSYS_SESSIONLOST), passwords, secure sessions, voice, chat messages,
  * group-in-group. A method no game has been seen to call logs itself and
- * returns DPERR_UNSUPPORTED. PCRECOMP_DPLOG=1 logs every call.
+ * returns DPERR_UNSUPPORTED. PCRECOMP_DPLOG=1 logs every call (to stderr, with
+ * the rest of native32's log), and the events a "my friend can't find my game"
+ * report needs: a search reaching the host, a connection reaching it, and
+ * where a joiner looked.
  */
 #define WIN32_LEAN_AND_MEAN
 #define _WINSOCK_DEPRECATED_NO_WARNINGS   /* inet_ntoa, in the log lines */
@@ -73,6 +76,7 @@ typedef DWORD DPID;
 #define DPENUMPLAYERS_LOCAL  0x8
 #define DPENUMPLAYERS_REMOTE 0x10
 #define DPENUMPLAYERS_GROUP  0x20
+#define DPENUMPLAYERS_SERVERPLAYER 0x100
 #define DPENUMSESSIONS_AVAILABLE 0x1
 #define DPENUMSESSIONS_ASYNC     0x10
 #define DPENUMSESSIONS_STOPASYNC 0x20
@@ -82,6 +86,7 @@ typedef DWORD DPID;
 #define DPSESSION_JOINDISABLED       0x20
 #define DPCONNECTION_DIRECTPLAY      0x1
 #define DPPLAYER_LOCAL       0x8
+#define DPPLAYER_SERVERPLAYER 0x100    /* CreatePlayer: the one that runs the session */
 
 typedef struct { DWORD dwSize, dwFlags; void* shortName; void* longName; } DPNAME;
 typedef struct {
@@ -104,6 +109,7 @@ typedef BOOL (WINAPI *enum_conn_cb)(const GUID*, void*, DWORD, const DPNAME*, DW
 typedef BOOL (WINAPI *enum_sp_cb)(GUID*, char*, DWORD, DWORD, void*);
 
 static const GUID kNull;
+static const GUID kIPX       = { 0x685BC400, 0x9D2C, 0x11cf, { 0xa9, 0xcd, 0x00, 0xaa, 0x00, 0x68, 0x86, 0xe3 } };
 static const GUID kTCPIP     = { 0x36E95EE0, 0x8577, 0x11cf, { 0x96, 0x0c, 0x00, 0x80, 0xc7, 0x53, 0x4e, 0x82 } };
 static const GUID kTotalSize = { 0x1318f560, 0x912c, 0x11d0, { 0x9d, 0xaa, 0x00, 0xa0, 0xc9, 0x0a, 0x43, 0xcb } };
 static const GUID kSP        = { 0x07d916c0, 0xe0af, 0x11cf, { 0x9c, 0x4e, 0x00, 0xa0, 0xc9, 0x05, 0x42, 0x5e } };
@@ -117,8 +123,10 @@ static const GUID kIID_DP4   = { 0x0ab1c530, 0x4745, 0x11d1, { 0xa7, 0xa1, 0x00,
 static const GUID kIID_DP1   = { 0x5454e9a0, 0xdb65, 0x11ce, { 0x92, 0x1c, 0x00, 0xaa, 0x00, 0x6c, 0x49, 0x72 } };
 
 static int g_log = -1;
-#define LOG(...) do { if (g_log < 0) g_log = getenv("PCRECOMP_DPLOG") != NULL; \
-                      if (g_log) printf("[dplay] " __VA_ARGS__); } while (0)
+/* PCRECOMP_DPLOG set, and not 0 (=0 used to turn it on too). */
+static int log_wanted(void) { const char* v = getenv("PCRECOMP_DPLOG"); return v && *v && strcmp(v, "0") != 0; }
+#define LOG(...) do { if (g_log < 0) g_log = log_wanted(); \
+                      if (g_log) fprintf(stderr, "[dplay] " __VA_ARGS__); } while (0)
 
 static int dp_port(void) {
     static int port;
@@ -154,7 +162,7 @@ static DWORD name_out(void* buf, const char* name) {
 #define MAXP 64
 typedef struct {
     DPID id; int group; char name[NAMELEN]; DPID parent; HANDLE event;
-    DPID members[MAXP]; int nmembers; uint8_t* data; DWORD dsize;
+    DPID members[MAXP]; int nmembers; uint8_t* data; DWORD dsize; int server;
 } Player;
 /* A queued message; a system message's pointer fields hold offset + 1 into
  * itself until Receive copies it out (sysmsg_fix). */
@@ -293,7 +301,11 @@ static void sysmsg_fix(uint8_t* buf, DWORD size) {
 
 enum { W_HELLO = 1, W_WELCOME, W_ADD, W_DEL, W_JOINGROUP, W_LEAVEGROUP, W_DATA, W_PDATA, W_PNAME, W_SDESC };
 typedef struct { DWORD len, type, from, to; } Hdr;
-typedef struct { DPID id; DWORD group; DPID parent; char name[NAMELEN]; } WPlayer;
+/* The name never fills its last two bytes (name_in), and a build before the
+ * server's player neither sets nor reads the last one, so it says which player
+ * that is: old and new builds still meet. In `group`, which an old build reads
+ * as yes or no, it would have made the player a group there. */
+typedef struct { DPID id; DWORD group; DPID parent; char name[NAMELEN - 1]; uint8_t server; } WPlayer;
 #define WIRE_MAX (1 << 20)
 
 /* One message, whole, and one sender at a time: the host's reader threads
@@ -326,8 +338,8 @@ static void add_player(const WPlayer* w, int tell_game) {
     if (find(w->id) || g_nplayers == MAXP) return;
     Player* p = &g_players[g_nplayers++];
     memset(p, 0, sizeof *p);
-    p->id = w->id, p->group = (int)w->group, p->parent = w->parent;
-    memcpy(p->name, w->name, sizeof p->name - 1);
+    p->id = w->id, p->group = (int)w->group, p->server = w->server == 1, p->parent = w->parent;
+    memcpy(p->name, w->name, sizeof w->name);
     if (!p->group) g_sd.dwCurrentPlayers++;
     if (tell_game) sys_create(p);
 }
@@ -442,6 +454,7 @@ static DWORD WINAPI reader(LPVOID arg) {
 static WPlayer wplayer(const Player* p) {
     WPlayer w = { p->id, (DWORD)p->group, p->parent };
     memcpy(w.name, p->name, sizeof w.name);
+    w.server = (uint8_t)p->server;
     return w;
 }
 
@@ -450,8 +463,11 @@ static WPlayer wplayer(const Player* p) {
 static DWORD WINAPI listener(LPVOID arg) {
     SOCKET ls = (SOCKET)(uintptr_t)arg;
     for (;;) {
-        SOCKET s = accept(ls, NULL, NULL);
+        struct sockaddr_in peer;
+        int pl = sizeof peer;
+        SOCKET s = accept(ls, (struct sockaddr*)&peer, &pl);
         if (s == INVALID_SOCKET) return 0;
+        LOG("a connection from %s\n", inet_ntoa(peer.sin_addr));
         BOOL yes = TRUE;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&yes, sizeof yes);
         Hdr h;
@@ -510,6 +526,17 @@ static DWORD WINAPI responder(LPVOID arg) {
         memcpy(a.name, g_session_name, NAMELEN);
         a.port = (DWORD)dp_port();
         LeaveCriticalSection(&g_lock);
+        {   /* once per address: a search that reaches the host, and whether it was answered */
+            static u_long seen[16];
+            static int n;
+            int k = 0;
+            while (k < n && seen[k] != from.sin_addr.s_addr) k++;
+            if (k == n) {
+                if (n < 16) seen[n++] = from.sin_addr.s_addr;
+                LOG("a player at %s is looking for games (%s)\n", inet_ntoa(from.sin_addr),
+                    mine ? "answered" : g_node == 1 ? "another game's: not answered" : "not hosting: not answered");
+            }
+        }
         if (mine) sendto(u, (const char*)&a, sizeof a, 0, (struct sockaddr*)&from, fl);
     }
 }
@@ -519,7 +546,21 @@ static void ask(SOCKET u, const Query* q, const char* host) {
     char port[8];
     hints.ai_family = AF_INET, hints.ai_socktype = SOCK_DGRAM;
     _snprintf(port, sizeof port, "%d", dp_port());
-    if (getaddrinfo(host, port, &hints, &ai) || !ai) return;
+    int found = !getaddrinfo(host, port, &hints, &ai) && ai;
+    {   /* once per address named (not the LAN broadcast or this machine): where a joiner looks */
+        static char said[8][64];
+        static int n;
+        int k = 0;
+        if (strcmp(host, "255.255.255.255") && strcmp(host, "127.0.0.1")) {
+            while (k < n && strcmp(said[k], host)) k++;
+            if (k == n) {
+                if (n < 8) lstrcpynA(said[n++], host, sizeof said[0]);
+                if (found) LOG("looking for games at %s, UDP port %s\n", host, port);
+                else LOG("cannot look for games at %s: no such address\n", host);
+            }
+        }
+    }
+    if (!found) return;
     sendto(u, (const char*)q, sizeof *q, 0, ai->ai_addr, (int)ai->ai_addrlen);
     freeaddrinfo(ai);
 }
@@ -687,7 +728,7 @@ static ULONG WINAPI o_addref(Obj* o) { return (ULONG)InterlockedIncrement(&o->re
 static ULONG WINAPI o_release(Obj* o) { return (ULONG)InterlockedDecrement(&o->refs); }   /* objects live for the run */
 
 /* Each unprovided method takes its own number of arguments: one stub per count. */
-static void __stdcall unsup_log(int nargs) { printf("[dplay] a method with %d arguments that is not provided\n", nargs); }
+static void __stdcall unsup_log(int nargs) { fprintf(stderr, "[dplay] a method with %d arguments that is not provided\n", nargs); }
 #define STUB(k) \
     static HRESULT __declspec(naked) unsup##k(void) { __asm push k __asm call unsup_log __asm mov eax, DPERR_UNSUPPORTED __asm ret ((k) * 4 + 4) }
 STUB(1) STUB(2) STUB(3) STUB(4) STUB(5) STUB(6)
@@ -829,11 +870,12 @@ static HRESULT WINAPI d_close(Obj* o) {
     if (u != INVALID_SOCKET) closesocket(u);
     return DP_OK;
 }
-static HRESULT create(Obj* o, DPID* id, const DPNAME* name, HANDLE ev, DPID parent, int group, const void* data, DWORD size) {
+static HRESULT create(Obj* o, DPID* id, const DPNAME* name, HANDLE ev, DPID parent, int group, int server, const void* data, DWORD size) {
     if (!id) return DPERR_INVALIDPARAMS;
     EnterCriticalSection(&g_lock);
     WPlayer w = { (DPID)(g_node << 16 | g_next++), (DWORD)group, parent };
-    if (name) name_in(w.name, name->shortName, o->wide);
+    if (name) { char n[NAMELEN]; name_in(n, name->shortName, o->wide); memcpy(w.name, n, sizeof w.name); }
+    w.server = (uint8_t)server;
     add_player(&w, 0);
     Player* p = find(w.id);
     if (p) { p->event = ev; if (data && size) set_data(p, data, size); }
@@ -844,11 +886,11 @@ static HRESULT create(Obj* o, DPID* id, const DPNAME* name, HANDLE ev, DPID pare
     broadcast(W_ADD, w.id, 0, b, sizeof w + (data ? size : 0), 0);
     free(b);
     *id = w.id;
-    LOG("Create%s \"%s\" -> %08lX\n", group ? "Group" : "Player", w.name, w.id);
+    LOG("Create%s \"%s\"%s -> %08lX\n", group ? "Group" : "Player", w.name, server ? ", the server's" : "", w.id);
     return DP_OK;
 }
-static HRESULT WINAPI d_create_group(Obj* o, DPID* id, const DPNAME* name, void* data, DWORD size, DWORD flags) { (void)flags; return create(o, id, name, NULL, 0, 1, data, size); }
-static HRESULT WINAPI d_create_player(Obj* o, DPID* id, const DPNAME* name, HANDLE ev, void* data, DWORD size, DWORD flags) { (void)flags; return create(o, id, name, ev, 0, 0, data, size); }
+static HRESULT WINAPI d_create_group(Obj* o, DPID* id, const DPNAME* name, void* data, DWORD size, DWORD flags) { (void)flags; return create(o, id, name, NULL, 0, 1, 0, data, size); }
+static HRESULT WINAPI d_create_player(Obj* o, DPID* id, const DPNAME* name, HANDLE ev, void* data, DWORD size, DWORD flags) { return create(o, id, name, ev, 0, 0, (flags & DPPLAYER_SERVERPLAYER) != 0, data, size); }
 static HRESULT WINAPI d_add_to_group(Obj* o, DPID group, DPID player) {
     (void)o;
     LOG("AddPlayerToGroup %08lX %08lX\n", group, player);
@@ -893,6 +935,7 @@ static HRESULT enum_players(DPID group, DWORD flags, enum_players_cb cb, void* c
         name_out(nb, list[i].name);
         DPNAME nm = { sizeof nm, 0, nb, nb };
         DWORD f = node_of(list[i].id) == g_node ? DPENUMPLAYERS_LOCAL : DPENUMPLAYERS_REMOTE;
+        if (list[i].server) f |= DPENUMPLAYERS_SERVERPLAYER;
         if (!cb(list[i].id, groups ? 0 : 1, &nm, f | (groups ? DPENUMPLAYERS_GROUP : 0), ctx)) break;
     }
     return DP_OK;
@@ -1087,7 +1130,7 @@ static HRESULT WINAPI d_receive(Obj* o, DPID* from, DPID* to, DWORD flags, void*
             if (!(flags & DPRECEIVE_PEEK)) {
                 if (prev) prev->next = m->next; else g_head = m->next;
                 if (g_tail == m) g_tail = prev;
-                if (g_log > 0 && m->from == 0) printf("[dplay] system message %08lX\n", *(DWORD*)m->data);
+                if (g_log > 0 && m->from == 0) fprintf(stderr, "[dplay] system message %08lX\n", *(DWORD*)m->data);
                 free(m);
             }
             hr = DP_OK;
@@ -1150,12 +1193,13 @@ static HRESULT WINAPI d_get_flags(Obj* o, DPID id, DWORD* flags) {
     if (!flags) return DPERR_INVALIDPARAMS;
     EnterCriticalSection(&g_lock);
     Player* p = find(id);
-    *flags = p && node_of(id) == g_node ? DPPLAYER_LOCAL : 0;
+    *flags = p ? (node_of(id) == g_node ? DPPLAYER_LOCAL : 0) | (p->server ? DPPLAYER_SERVERPLAYER : 0) : 0;
     LeaveCriticalSection(&g_lock);
     return p ? DP_OK : DPERR_INVALIDPLAYER;
 }
 
-/* EnumConnections: one, TCP/IP. The connection is a DirectPlay address
+int dplay32_ipx;
+/* EnumConnections: one, TCP/IP, or by IPX's name for a game that takes no other. The connection is a DirectPlay address
  * naming the service provider; InitializeConnection takes it back. */
 static HRESULT WINAPI d_enum_connections(Obj* o, const GUID* app, enum_conn_cb cb, void* ctx, DWORD flags) {
     uint8_t addr[64], nb[2 * NAMELEN];
@@ -1165,11 +1209,12 @@ static HRESULT WINAPI d_enum_connections(Obj* o, const GUID* app, enum_conn_cb c
     DWORD n = addr_make(addr, NULL, NULL, 0);
     int w = g_wide;
     g_wide = o->wide;
-    name_out(nb, "Internet TCP/IP Connection For DirectPlay");
+    name_out(nb, dplay32_ipx ? "Local network" : "Internet TCP/IP Connection For DirectPlay");
     g_wide = w;
     DPNAME nm = { sizeof nm, 0, nb, nb };
     LOG("EnumConnections\n");
-    cb(&kTCPIP, addr, n, &nm, DPCONNECTION_DIRECTPLAY, ctx);
+    if (dplay32_ipx) cb(&kIPX, addr, n, &nm, DPCONNECTION_DIRECTPLAY, ctx);
+    else cb(&kTCPIP, addr, n, &nm, DPCONNECTION_DIRECTPLAY, ctx);
     return DP_OK;
 }
 static HRESULT WINAPI d_initialize_connection(Obj* o, void* conn, DWORD flags) {
@@ -1247,12 +1292,12 @@ typedef BOOL (WINAPI *enum_players1_cb)(DPID, char*, char*, DWORD, void*);
 static HRESULT WINAPI v1_create_player(Obj* o, DPID* id, char* friendly, char* formal, HANDLE* ev) {
     DPNAME nm = { sizeof nm, 0, friendly, formal };
     (void)o;
-    return create(&g_dpa, id, &nm, ev ? *ev : NULL, 0, 0, NULL, 0);
+    return create(&g_dpa, id, &nm, ev ? *ev : NULL, 0, 0, 0, NULL, 0);
 }
 static HRESULT WINAPI v1_create_group(Obj* o, DPID* id, char* friendly, char* formal) {
     DPNAME nm = { sizeof nm, 0, friendly, formal };
     (void)o;
-    return create(&g_dpa, id, &nm, NULL, 0, 1, NULL, 0);
+    return create(&g_dpa, id, &nm, NULL, 0, 1, 0, NULL, 0);
 }
 static HRESULT WINAPI v1_enable_new_players(Obj* o, BOOL on) {
     (void)o;

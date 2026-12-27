@@ -8,6 +8,7 @@ sweep through the entire code section and splits by known function boundaries.
 import sys
 import os
 import re
+import struct
 import time
 import json
 
@@ -449,7 +450,8 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     second half of eh32.frame()) the pad is an MSVC exception frame's,
     RECOMP_EH_FRAME: the runtime also takes a guest handler's indirect call
     or jump to one of these addresses back into it (an __except block, a
-    catch's continuation reached by the guest's own frame handler).
+    catch's continuation reached by the guest's own frame handler). 'funclet'
+    is a catch block with a `try` inside: it runs on its function's ebp.
 
     `alias_entries`: addresses inside this body that are also entries (catalog
     aliases). Each gets a label and a case in the local dispatch, and the
@@ -469,7 +471,8 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     if eh and eh_off is not None:
         lines.append('    static const uint32_t _eh_at[] = { %s, 0 };'
                      % ', '.join('0x%08Xu' % a for a in eh))
-        lines.append('    RECOMP_EH_FRAME(%du, _eh_at);' % eh_off)
+        lines.append('    RECOMP_EH_FRAME(%s, _eh_at);'
+                     % ('g_esp - g_ebp' if eh_off == 'funclet' else eh_off if isinstance(eh_off, str) else '%du' % eh_off))
     elif eh:
         lines.append('    RECOMP_EH_ENTER();')
     if eh:
@@ -489,6 +492,7 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     # catalogued as another function. ponytail: one add per stack access;
     # SS_BASE is 0 on a flat stack.
     lifter._ss_fn = lift32.W9X
+    lifter._addr_regs = lifter.addr_regs(instructions)
 
     # An indirect jump inside a function (a switch/jump table) can compute a
     # target that lands on ANY instruction in it, so when one is present every
@@ -855,12 +859,13 @@ def true_extent(md, code, code_start, start, hard_end, entries, reached=None, be
     `seeds`: more addresses in this body that nothing in it branches to. An
     __except block is one: only _except_handler3 reaches it, through the
     scope table, and it must be in the body for the landing pad to reach it
-    (eh32.frame).
+    (eh32.frame). One can lie below `start`: a catch block's `try` continues
+    above the block's own entry in MSVC 2022's layout.
     """
     view = memoryview(code)
     seen = reached if reached is not None else set()
-    work, top, clean = [start] + [s for s in seeds if start < s < hard_end], start, False
     low = max(code_start, start - BACK_REACH)
+    work, top, clean = [start] + [s for s in seeds if low <= s < hard_end], start, False
     deferred = set()        # branches to entries: tail calls, unless inside our span
     while True:
         while work:

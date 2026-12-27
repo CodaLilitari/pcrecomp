@@ -1,9 +1,9 @@
 /* itail_selftest -- RECOMP_ITAIL and the exception frame of the body it leaves.
  *
  * A lifted jump into another function is a call followed by a return. clang
- * makes it a real jump (musttail), so that a loop split across functions does
- * not grow the host's stack; in a body with an exception frame it must come
- * back all the same, for RECOMP_EH_LEAVE to take the frame out of the list.
+ * makes it a real jump (musttail) so a loop split across functions uses
+ * constant stack space. A body with an exception frame must come back for
+ * RECOMP_EH_LEAVE to unlink the frame.
  *
  *   clang -I. itail_selftest.c && ./a.out      (gcc and cl too)
  */
@@ -63,16 +63,18 @@ recomp_func_t recomp_lookup_manual(uint32_t va) { (void)va; return NULL; }
 recomp_func_t recomp_lookup_import(uint32_t va) { (void)va; return NULL; }
 
 int main(void) {
-    static uint32_t stack[1024];
     int fails = 0;
-    g_esp = (uint32_t)(uintptr_t)(stack + 512);
+    g_esp = 0x8000u;     /* no stack reads, just the guest ret in target */
     for (int i = 0; i < 3; i++) framed();
     if (seen != 1) { printf("FAIL the target ran with %d frames in the list\n", seen); fails++; }
     if (depth || frames) { printf("FAIL %d frames are left behind\n", depth); fails++; }
-#ifdef __clang__
+    if (g_esp != 0x800cu) { printf("FAIL lost the target's stack adjustment\n"); fails++; }
+#if defined(__clang__)
+#if __has_attribute(musttail)
     hops = 3000000;                                      /* a frame each would be over 100 MB */
     ping();
     if (hops) { printf("FAIL %d hops left\n", hops); fails++; }
+#endif
 #endif
     printf("itail selftest: %s\n", fails ? "FAILED" : "ok");
     return fails != 0;
