@@ -140,7 +140,8 @@ def load_code(a):
         if not segs:
             raise SystemExit(f'{a.ne}: no code segment {a.seg}')
         return bytes(segs[0].data)
-    data = open(a.raw, 'rb').read()
+    with open(a.raw, 'rb') as f:
+        data = f.read()
     end = len(data) if a.length is None else a.offset + a.length
     return data[a.offset:end]
 
@@ -405,17 +406,20 @@ int main(int argc, char **argv)
             for (unsigned i = 0; i < DT_MEM; i++)
                 g_mem[i] = (unsigned char)((i*7+13) & 0xFF);
             TESTS[t](&cpu);
-            unsigned long crc = 0;
+            /* Match the reference's 32-bit wrap and little-endian words
+             * even where unsigned long is 64 bits. */
+            uint32_t crc = 0;
             for (unsigned i = 0; i < DT_MEM; i += 4) {
-                unsigned long w = *(uint32_t *)(g_mem + i);
-                crc = crc * 16777619ul ^ w;
+                uint32_t w = g_mem[i] | ((uint32_t)g_mem[i+1] << 8)
+                           | ((uint32_t)g_mem[i+2] << 16) | ((uint32_t)g_mem[i+3] << 24);
+                crc = crc * 16777619u ^ w;
             }
             printf("%u %u %04X %04X %04X %04X %04X %04X %04X %04X %u%u%u%u%u %08lX\n",
                    t, v, cpu.ax, cpu.cx, cpu.dx, cpu.bx, cpu.sp, cpu.bp,
                    cpu.si, cpu.di,
                    (cpu.flags>>0)&1, (cpu.flags>>6)&1, (cpu.flags>>7)&1,
                    (cpu.flags>>11)&1, (cpu.flags>>2)&1,
-                   crc);
+                   (unsigned long)crc);
         }
     }
     return 0;
