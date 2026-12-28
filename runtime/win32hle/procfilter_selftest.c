@@ -13,13 +13,14 @@
  *     they were;
  *   - with no filter, every lParam is the sender's.
  *
- * And a window's handle cut to its low 16 bits still reaches it, sent or
- * posted, and what it is given is the whole one (Windows NT).
+ * Exercise the low word of a window handle through message delivery,
+ * timer callbacks and the cleanup of queued messages on destruction.
  */
 #define RECOMP_GENERATED_CODE
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
+#include <unistd.h>
 #include "win32hle.h"
 #include "host.h"
 
@@ -28,6 +29,8 @@
 #define WS_VISIBLE 0x10000000u
 #define MSG_TEXT   0x04B2u                    /* a game's own "set the text" message */
 #define MSG_OTHER  0x0400u
+#define WM_TIMER   0x0113u
+#define MM_MCINOTIFY 0x03B9u
 #define HOST_TEXT  0x00123450u
 
 static int fails;
@@ -36,7 +39,7 @@ static void ok(const char *w, int c) { if (!c) { printf("FAIL %s\n", w); fails++
 #define GUEST_PROLOGUE(va) \
     uint32_t _cf = 0; uint32_t _flag_k = FK_NONE; uint32_t _flag_a = 0, _flag_b = 0; RECOMP_ENTER(va)
 
-static uint32_t VA_RegisterClassA, VA_CreateWindowExA, VA_SendMessageA, VA_PostMessageA, VA_PeekMessageA, VA_IsWindow;
+static uint32_t VA_RegisterClassA, VA_CreateWindowExA, VA_SendMessageA;
 static uint32_t g_args[12], g_nargs, g_fn, g_ret;
 static uint32_t g_seen_win, g_seen_msg, g_seen_l, g_hooked_l;
 
@@ -50,7 +53,7 @@ static void guest_call(void) {
 static void wndproc(void) {
     GUEST_PROLOGUE(WNDPROC_VA);
     uint32_t m = MEM32(esp + 8);
-    if (m == MSG_TEXT || m == MSG_OTHER) g_seen_win = MEM32(esp + 4), g_seen_msg = m, g_seen_l = MEM32(esp + 16);
+    if (m == MSG_TEXT || m == MSG_OTHER || m == WM_TIMER) g_seen_win = MEM32(esp + 4), g_seen_msg = m, g_seen_l = MEM32(esp + 16);
     eax = 0;
     esp += 4 + 16;
 }
@@ -113,16 +116,60 @@ int main(void) {
     hle_proc_hook = NULL;
     ok("filter gone: an empty text goes through again", send(win, MSG_TEXT, empty) == empty);
 
-    VA_PostMessageA = hle_resolve("PostMessageA");
-    VA_PeekMessageA = hle_resolve("PeekMessageA");
-    VA_IsWindow = hle_resolve("IsWindow");
+    /* A 32-bit guest can give MCI the low word of its callback window. */
+    uint32_t iswin = hle_resolve("IsWindow"), peek = hle_resolve("PeekMessageA");
     uint32_t cut = win & 0xFFFFu, msg = hle_va(hle_alloc(28));
-    ok("a cut handle: sent, and heard by the whole one", cut != win && send(cut, MSG_OTHER, 7) == 7 && g_seen_win == win);
-    call(VA_PostMessageA, 4, (uint32_t[]){ cut, MSG_OTHER, 0, 9 });
-    ok("a cut handle: posted, and read with the whole one",
-       call(VA_PeekMessageA, 5, (uint32_t[]){ msg, win, MSG_OTHER, MSG_OTHER, 1 }) == 1 && MEM32(msg) == win && MEM32(msg + 12) == 9);
-    ok("a cut handle of no window is none", !call(VA_IsWindow, 1, (uint32_t[]){ cut + 0x7F0u }) && !call(VA_IsWindow, 1, (uint32_t[]){ 1 }) &&
-       !call(VA_IsWindow, 1, (uint32_t[]){ 0 }) && !call(VA_IsWindow, 1, (uint32_t[]){ 0xFFFF }));
+    ok("a short handle names the window", cut && cut != win && call(iswin, 1, &cut));
+    ok("the procedure gets the full handle", send(cut, MSG_OTHER, 7) == 7 && g_seen_win == win);
+    hle_post_message(cut, MM_MCINOTIFY, 1, 9);
+    ok("a callback posted to the low word reaches a full-handle filter",
+       call(peek, 5, (uint32_t[]){ msg, win, MM_MCINOTIFY, MM_MCINOTIFY, 1 }) &&
+       MEM32(msg) == win && MEM32(msg + 8) == 1 && MEM32(msg + 12) == 9);
+    uint32_t post = hle_resolve("PostMessageA");
+    call(post, 4, (uint32_t[]){ cut, MSG_OTHER, 0, 9 });
+    ok("a guest post also expands the low word",
+       call(peek, 5, (uint32_t[]){ msg, win, MSG_OTHER, MSG_OTHER, 1 }) && MEM32(msg) == win && MEM32(msg + 12) == 9);
+    call(post, 4, (uint32_t[]){ win, MSG_OTHER, 0, 23 });
+    ok("a short filter reads a full handle",
+       call(peek, 5, (uint32_t[]){ msg, cut, MSG_OTHER, MSG_OTHER, 1 }) && MEM32(msg) == win);
+    MEM32(msg) = cut;
+    MEM32(msg + 4) = MSG_OTHER;
+    MEM32(msg + 12) = 25;
+    g_seen_win = 0;
+    call(hle_resolve("DispatchMessageA"), 1, &msg);
+    ok("dispatch expands a short handle", g_seen_win == win && g_seen_l == 25);
+    ok("special, unused and wrong high words are not windows",
+       !call(iswin, 1, (uint32_t[]){ 0 }) && !call(iswin, 1, (uint32_t[]){ 0xFFFF }) &&
+       !call(iswin, 1, (uint32_t[]){ 1 }) && !call(iswin, 1, (uint32_t[]){ cut + 0x7F0u }) &&
+       !call(iswin, 1, (uint32_t[]){ cut | 0x20000u }));
+    call(post, 4, (uint32_t[]){ 0, MSG_OTHER, 0, 31 });
+    ok("a thread message keeps its null handle",
+       call(peek, 5, (uint32_t[]){ msg, 0xFFFFFFFFu, MSG_OTHER, MSG_OTHER, 1 }) && !MEM32(msg));
+    uint32_t set = hle_resolve("SetTimer"), kill = hle_resolve("KillTimer");
+    ok("a window timer keeps the full handle",
+       call(set, 4, (uint32_t[]){ cut, 7, 60000, 0 }) == 7 && call(kill, 2, (uint32_t[]){ win, 7 }));
+    ok("a short handle cancels the same window timer",
+       call(set, 4, (uint32_t[]){ win, 8, 60000, 0 }) == 8 && call(kill, 2, (uint32_t[]){ cut, 8 }));
+    ok("register a timer callback", call(set, 4, (uint32_t[]){ cut, 9, 10, WNDPROC_VA }) == 9);
+    uint32_t due = 0;
+    for (int i = 0; i < 20 && !due; ++i) {
+        usleep(10000);
+        due = call(peek, 5, (uint32_t[]){ msg, win, WM_TIMER, WM_TIMER, 1 });
+    }
+    ok("a timer posts the full handle", due && MEM32(msg) == win &&
+       MEM32(msg + 8) == 9 && MEM32(msg + 12) == WNDPROC_VA);
+    if (due) {
+        MEM32(msg) = cut;  /* the guest stores just the low word before dispatch */
+        g_seen_win = 0;
+        call(hle_resolve("DispatchMessageA"), 1, &msg);
+        ok("a timer callback receives the full window handle", g_seen_win == win && g_seen_msg == WM_TIMER);
+    }
+    call(kill, 2, (uint32_t[]){ win, 9 });
+    call(post, 4, (uint32_t[]){ win, MSG_OTHER, 0, 41 });
+    call(hle_resolve("DestroyWindow"), 1, &cut);
+    ok("destroying by the low word drops queued messages",
+       !call(peek, 5, (uint32_t[]){ msg, 0, MSG_OTHER, MSG_OTHER, 1 }));
+    ok("the short handle expires with the window", !call(iswin, 1, &cut));
 
     if (fails == 0) printf("procfilter_selftest: all checks passed\n");
     return fails != 0;

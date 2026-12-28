@@ -184,6 +184,13 @@ static win_t *W(uint32_t h) {
     return i < MAX_WIN && g_win[i].used && g_win[i].hwnd == h ? &g_win[i] : NULL;
 }
 
+/* Store and compare a live window by its full handle. Keep thread
+ * messages, special filters and unused handles unchanged. */
+static uint32_t message_hwnd(uint32_t h) {
+    win_t *x = h && h < 0xFFFFu ? W(h) : NULL;
+    return x ? x->hwnd : h;
+}
+
 /* ---- calling window procedures ----
  * hle_proc_hook sees every message a window procedure is given (a test
  * driver watching for a button's click). */
@@ -545,6 +552,7 @@ static void u_RemovePropA(void) {                        /* what it was */
 static void destroy(uint32_t h) {
     win_t *x = W(h);
     if (!x || x->destroying) return;
+    h = x->hwnd;
     x->destroying = 1;
     uncover(x);
     for (int i = 0; i < MAX_WIN; i++)                    /* owned windows and children first */
@@ -590,6 +598,7 @@ static int matches(const msg_t *m, uint32_t hwnd, uint32_t lo, uint32_t hi) {
 }
 
 static int next_message(msg_t *out, uint32_t hwnd, uint32_t lo, uint32_t hi, int remove) {
+    hwnd = message_hwnd(hwnd);
     deliver_sent();
     /* drop the dead (messages to destroyed windows) */
     while (g_qn && g_q[0].message == 0xFFFFFFFFu) memmove(g_q, g_q + 1, sizeof g_q[0] * (size_t)--g_qn);
@@ -800,7 +809,7 @@ static void u_TranslateMessage(void) {
 /* A message to its window, or a timer's to its TIMERPROC. */
 static uint32_t dispatch(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
     if (m == WM_TIMER && l) {
-        uint32_t a[4] = { h, WM_TIMER, w, hle_ticks_ms() };
+        uint32_t a[4] = { message_hwnd(h), WM_TIMER, w, hle_ticks_ms() };
         return hle_call_guest(l, 4, a);
     }
     win_t *x = W(h);
@@ -2475,7 +2484,7 @@ static void u_GetDesktopWindow(void) { RET(HWND_DESKTOP_HLE, 0); }
 
 /* timers */
 static void u_SetTimer(void) {                           /* (h, id, elapse, proc) */
-    uint32_t h = A32(0), id = A32(1);
+    uint32_t h = message_hwnd(A32(0)), id = A32(1);
     for (int i = 0; i < MAX_TIMERS; i++)
         if (g_timer[i].used && g_timer[i].hwnd == h && h && g_timer[i].id == id) {
             g_timer[i].elapse = A32(2) ? A32(2) : 1, g_timer[i].due = hle_ticks_ms() + g_timer[i].elapse, g_timer[i].proc = A32(3);
@@ -2490,8 +2499,9 @@ static void u_SetTimer(void) {                           /* (h, id, elapse, proc
     RET(0, 4);
 }
 static void u_KillTimer(void) {
+    uint32_t h = message_hwnd(A32(0));
     for (int i = 0; i < MAX_TIMERS; i++)
-        if (g_timer[i].used && g_timer[i].hwnd == A32(0) && g_timer[i].id == A32(1)) { g_timer[i].used = 0; RET(1, 2); }
+        if (g_timer[i].used && g_timer[i].hwnd == h && g_timer[i].id == A32(1)) { g_timer[i].used = 0; RET(1, 2); }
     RET(0, 2);
 }
 
