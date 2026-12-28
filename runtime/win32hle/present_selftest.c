@@ -27,7 +27,7 @@ static int fails;
 static void ok(const char *w, int c) { if (!c) { printf("FAIL %s\n", w); fails++; } }
 
 int main(void) {
-    setenv("SDL_VIDEODRIVER", "dummy", 1);     /* headless: no screen required */
+    SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);     /* headless: no screen required */
 
     ok("present opens", hle_present_open("win32hle test", 8, 8) == 0);
 

@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "win32hle.h"
+#include "selftest_dir.h"
 
 const recomp_dispatch_entry_t recomp_dispatch_table[] = { { 0, 0 } };
 const uint32_t recomp_dispatch_count = 0;
@@ -25,10 +26,11 @@ static uint32_t vcall(uint32_t obj, int slot, int n, const uint32_t *args) {
 static void wide(uint16_t *w, const char *s) { while ((*w++ = (uint8_t)*s++)) {} }
 
 int main(void) {
+    if (!test_enter()) { perror("test directory"); return 2; }
     win32hle_register(win32hle_kernel32);
     win32hle_register(win32hle_ole32);
     win32hle_register(win32hle_storage);
-    hle_set_drive('Z', "/");
+    hle_set_drive('Z', ".");
     mach_enter();
 
     struct {
@@ -37,7 +39,7 @@ int main(void) {
         char hello[18];
         uint32_t stg, s2, stm, n;
     } *g = hle_alloc(sizeof *g);
-    wide(g->file, "Z:\\tmp\\win32hle_storage.sav");
+    wide(g->file, "Z:\\win32hle_storage.sav");
     wide(g->sub, "Scenario"), wide(g->small, "Header"), wide(g->big, "Data");
     for (int i = 0; i < (int)sizeof g->bigdata; i++) g->bigdata[i] = (uint8_t)(i * 7);
     strcpy(g->hello, "Tiberian Sun save");
@@ -103,7 +105,7 @@ int main(void) {
         for (int i = 0; i < 4; i++) e[68 + i] = e[72 + i] = e[76 + i] = 0xFF;
         *(uint32_t *)(e + 116) = 2, *(uint32_t *)(e + 120) = 5000;
         memcpy(f + 1536, g->bigdata, 5000);
-        FILE *fp = fopen("/tmp/win32hle_storage.sav", "wb");
+        FILE *fp = fopen("win32hle_storage.sav", "wb");
         ok("write the part-sector file", fp && fwrite(f, 1, sizeof f, fp) == sizeof f);
         if (fp) fclose(fp);
         ok("StgOpenStorage (part sector)", call("StgOpenStorage", 6, o) == 0 && g->stg);
@@ -117,6 +119,9 @@ int main(void) {
     }
 
     mach_leave();
+    hle_set_drive('Z', NULL);
+    ok("fixture removed", remove("win32hle_storage.sav") == 0);
+    ok("test directory removed", test_leave());
     if (fails == 0) printf("storage_selftest: all checks passed\n");
     return fails != 0;
 }

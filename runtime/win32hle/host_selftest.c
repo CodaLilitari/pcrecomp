@@ -19,6 +19,7 @@
 #include "pe_format.h"
 #include "pe_loader.h"
 #include "win32hle.h"
+#include "selftest_dir.h"
 #include "host.h"
 
 void hle_gdi_set_target(uint32_t *pixels, int w, int h);
@@ -127,7 +128,7 @@ const recomp_dispatch_entry_t recomp_dispatch_table[] = {
 const uint32_t recomp_dispatch_count = 2;
 
 static void put32(uint8_t *s, uint32_t rva, uint32_t v) { memcpy(s + (rva - SEC_RVA), &v, 4); }
-static void build_pe(const char *path) {
+static int build_pe(const char *path) {
     uint8_t *img = (uint8_t *)calloc(1, FILE_SZ);
     pe_dos_header *dos = (pe_dos_header *)img; dos->e_magic = 0x5A4D; dos->e_lfanew = 0x40;
     pe_nt_headers32 *nt = (pe_nt_headers32 *)(img + 0x40);
@@ -156,7 +157,11 @@ static void build_pe(const char *path) {
     sec[RVA_NAME0 - SEC_RVA] = 0; sec[RVA_NAME0 - SEC_RVA + 1] = 0;
     strcpy((char *)sec + (RVA_NAME0 - SEC_RVA) + 2, "GetModuleHandleA");
     strcpy((char *)sec + (RVA_DLLNAME - SEC_RVA), "KERNEL32.dll");
-    FILE *f = fopen(path, "wb"); fwrite(img, 1, FILE_SZ, f); fclose(f); free(img);
+    FILE *f = fopen(path, "wb");
+    int wrote = f && fwrite(img, 1, FILE_SZ, f) == FILE_SZ;
+    if (f && fclose(f)) wrote = 0;
+    free(img);
+    return wrote;
 }
 
 /* Two guest threads handing the machine to each other keep their own SSE
@@ -181,6 +186,7 @@ static void *switcher(void *arg) {
 }
 
 int main(void) {
+    if (!test_enter()) { perror("test directory"); return 2; }
     recomp_host_init();
 
     /* the "image data" the app draws with: a window class, a 4x4 DIB, a header */
@@ -204,8 +210,8 @@ int main(void) {
     VA_StretchDIBits    = hle_resolve("StretchDIBits");
     ok("user32/gdi32 shims resolve", VA_CreateWindowExA && VA_GetMessageA && VA_DispatchMessageA && VA_StretchDIBits);
 
-    const char *path = "/tmp/win32hle_host_pe.bin";
-    build_pe(path);
+    const char *path = "win32hle_host_pe.bin";
+    if (!build_pe(path)) { remove(path); test_leave(); return 2; }
     ok("host boot (map + bind) ok", recomp_host_boot(path) == 0);
     ok("entry VA is the image's",   recomp_host_entry() == ENTRY_VA);
 
@@ -228,6 +234,8 @@ int main(void) {
     pthread_join(a, NULL), pthread_join(b, NULL);
     ok("two threads keep their own xmm, mxcsr and st_i64", !g_mixed);
 
+    ok("fixture removed", remove(path) == 0);
+    ok("test directory removed", test_leave());
     if (fails == 0) printf("host_selftest: all checks passed\n");
     return fails != 0;
 }

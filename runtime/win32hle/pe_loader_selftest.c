@@ -13,6 +13,7 @@
 #include "pe_format.h"
 #include "pe_loader.h"
 #include "win32hle.h"
+#include "selftest_dir.h"
 
 /* No guest is run here, but host_lite's recomp_lookup references the dispatch
  * table the lifted program would define; an empty one satisfies the link. */
@@ -42,7 +43,7 @@ static void put32(uint8_t *sec, uint32_t rva, uint32_t v) { memcpy(sec + (rva - 
 static void put16(uint8_t *sec, uint32_t rva, uint16_t v) { memcpy(sec + (rva - SEC_RVA), &v, 2); }
 static void puts_(uint8_t *sec, uint32_t rva, const char *s) { strcpy((char *)sec + (rva - SEC_RVA), s); }
 
-static void build_pe(const char *path) {
+static int build_pe(const char *path) {
     uint8_t *img = (uint8_t *)calloc(1, FILE_SZ);
 
     pe_dos_header *dos = (pe_dos_header *)img;
@@ -102,15 +103,17 @@ static void build_pe(const char *path) {
     put16(sec, RVA_RELOC + 8, (uint16_t)((PE_REL_HIGHLOW << 12) | 0x004));
 
     FILE *f = fopen(path, "wb");
-    fwrite(img, 1, FILE_SZ, f);
-    fclose(f);
+    int wrote = f && fwrite(img, 1, FILE_SZ, f) == FILE_SZ;
+    if (f && fclose(f)) wrote = 0;
     free(img);
+    return wrote;
 }
 
 int main(void) {
+    if (!test_enter()) { perror("test directory"); return 2; }
     win32hle_register(win32hle_kernel32);           /* so hle_resolve answers */
-    const char *path = "/tmp/win32hle_mini_pe.bin";
-    build_pe(path);
+    const char *path = "win32hle_mini_pe.bin";
+    if (!build_pe(path)) { remove(path); test_leave(); return 2; }
 
     pe_image img;
     ok("recomp_pe_map succeeds", recomp_pe_map(path, &img) == 0);
@@ -131,6 +134,8 @@ int main(void) {
     uint32_t after = MEM32(img.base + RVA_RELTGT);
     ok("base reloc applied the delta", before == 0x00401000u && after == 0x00501000u);
 
+    ok("fixture removed", remove(path) == 0);
+    ok("test directory removed", test_leave());
     if (fails == 0) printf("pe_loader_selftest: all checks passed\n");
     return fails != 0;
 }

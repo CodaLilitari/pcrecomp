@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <sys/statvfs.h>
 #include "win32hle.h"
+#include "selftest_dir.h"
 const recomp_dispatch_entry_t recomp_dispatch_table[] = {{0, 0}};
 const uint32_t recomp_dispatch_count = 0;
 static int failures;
@@ -16,8 +17,8 @@ static uint32_t call(const char *name, int n, const uint32_t *args) {
     return hle_call_guest(va, n, args);
 }
 int main(void) {
-    char tmp[] = "/tmp/pcrecomp-disk-integration-XXXXXX";
-    if (!mkdtemp(tmp)) return 1;
+    if (!test_enter()) { perror("test directory"); return 2; }
+    const char *tmp = ".";
     hle_set_drive('Q', tmp); win32hle_register(win32hle_kernel32_ext); mach_enter();
     struct { char path[80]; unsigned char outputs[32]; } *g = hle_alloc(sizeof *g);
     if (!g) return 1;
@@ -43,7 +44,8 @@ int main(void) {
     check("UNC unsupported", !call("GetDiskFreeSpaceExA", 4, args) && hle_get_last_error() == 120);
     args[0] = 0; args[1] = UINT32_MAX;
     check("wrapping output", !call("GetDiskFreeSpaceExA", 4, args) && hle_get_last_error() == 87);
-    mach_leave(); hle_set_drive('Q', NULL); rmdir(tmp);
+    mach_leave(); hle_set_drive('Q', NULL);
+    check("test directory removed", test_leave());
     if (!failures) puts("synthetic registered disk shim: pass");
     return failures ? 1 : 0;
 }
