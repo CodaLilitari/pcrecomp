@@ -1,5 +1,7 @@
 # pcrecomp
 
+> **CodaLilitari integration branch** · [Included contributions, branch roles and test commands](docs/INTEGRATION.md)
+
 ```
     ____  ______   ____  ________________  __  ___ ____
    / __ \/ ____/  / __ \/ ____/ ____/ __ \/  |/  // __ \
