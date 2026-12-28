@@ -381,6 +381,12 @@ as an alias without an owner or with ambiguous return cleanup. With
 `--strict`, any of these results for the new generation makes the command
 exit 1. A new `DIFF` always fails. The old generation is informational.
 
+Use `--exact-memory` when a changed word might be an integer or pointer.
+By default the verifier allows small float rounding differences in words
+whose four bytes all changed. Exact comparison checks tracked memory byte
+for byte, including at secondary entries. Combine it with `--strict` to
+require complete coverage as well.
+
 ### "My scripted test run is flaky"
 
 Keys sent at wall-clock seconds land early or late as the machine's load

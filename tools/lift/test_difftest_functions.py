@@ -64,6 +64,22 @@ class FunctionTests(unittest.TestCase):
         out = self.check_run(0, '401005')
         self.assertRegex(out, r'ok\s+sub_00401005\s+2/2 cases match')
 
+    def test_exact_memory_at_secondary_entry(self):
+        # Both runs change all four bytes at this scratch address for seed 7.
+        # Store 1.0f in the reference, the adjacent float in the shared lift.
+        code = SHARED.replace('c744', 'c70520080010 0000803f c744')
+        image = bytearray(self.pe.read_bytes())
+        data = bytes.fromhex(code)
+        image[0x1000:0x1000 + len(data)] = data
+        self.pe.write_bytes(image)
+        self.owner.write_text(lift(BASE + 0x1000, code.replace('0000803f', '0100803f'),
+                                   alias_entries=[0x401005], eh_resume=[0x401005], eh_off=4))
+        self.assertRegex(self.check_run(0, '--strict', '401005'), r'ok\s+sub_00401005\s+2/2')
+        out = self.check_run(1, '--exact-memory', '401005', '401100')
+        self.assertIn('DIFF sub_00401005 0/2', out)
+        self.assertIn('[10000820]', out)
+        self.assertRegex(out, r'PART\s+sub_00401100\s+1/2 cases match.*0 differ, 1 skipped')
+
     def save_old(self):
         old = self.root / 'old'
         old.mkdir()
