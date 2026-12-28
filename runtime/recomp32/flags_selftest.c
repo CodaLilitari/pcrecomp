@@ -13,7 +13,9 @@
 #ifndef RECOMP_TLS
 #define RECOMP_TLS
 #endif
+#if UINTPTR_MAX == UINT32_MAX
 #define RECOMP_FLAT_MEMORY
+#endif
 #define RECOMP_YIELD_EVERY 1      /* the host is let in at every tail jump */
 #define RECOMP_GENERATED_CODE     /* the register names, as in lifted C */
 #include "recomp_types.h"
@@ -85,7 +87,14 @@ recomp_func_t recomp_lookup_import(uint32_t va) { import_va = va; return bridge;
 int main(void) {
     static uint32_t stack[256];
     int fails = 0;
+#ifdef RECOMP_FLAT_MEMORY
     g_esp = (uint32_t)(uintptr_t)&stack[250];
+#else
+    /* A 64-bit host may place stack above 4 GiB. Use byte offsets into it. */
+    g_mem_base = (ptrdiff_t)(uintptr_t)stack;
+    g_esp = 250 * sizeof stack[0];
+#endif
+    const uint32_t initial_esp = g_esp;
 
     for (uint32_t i = 0; i < 4; i++) {        /* both ways, so a default cannot pass; then with a yield */
         uint32_t v = i & 1;
@@ -112,6 +121,7 @@ int main(void) {
     caller_nz();
     if (took_je != 0) { printf("FAIL call: je after the caller's cmp 0, 1 went %d\n", took_je); fails++; }
 
+    if (g_esp != initial_esp) { printf("FAIL unbalanced guest stack\n"); fails++; }
     printf("flags selftest: %s\n", fails ? "FAILED" : "ok");
     return fails != 0;
 }
