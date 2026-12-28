@@ -624,177 +624,170 @@ static void k_GetDriveTypeA(void) {
     RET(hle_host_path(path, host, sizeof host) && host[0] ? 3u : 1u, 1);
 }
 
-/* ---- .ini profile: GetPrivateProfile* and WritePrivateProfileStringA ----
- * As Windows reads and writes them: sections and keys matched without regard
- * to case or the spaces around them, the first section of a name the one
- * read and written, values trimmed. A write changes the key in place (or
- * adds it at its section's end, or the section at the file's end), deletes
- * it for a NULL value and the section for a NULL key, keeping the file's own
- * line endings (CRLF for a new one). Games that change their settings get
- * them back the next run, and the file does not grow. */
-static FILE *ini_open(const char *file, const char *mode) {
-    char path[1024];
-    if (!file) return NULL;
-    if (mode[0] == 'r') hle_host_path(file, path, sizeof path);
-    else { hle_host_path_for_write(file, path, sizeof path, mode[0] == 'a' || strchr(mode, '+') != NULL); hle_path_changed(); }
-    return fopen(path, mode);
+/* ---- .ini profiles ----
+ * Hellbender writes its settings on every exit. Appending a fresh [section]
+ * for each write made the file grow and left the first value unchanged.
+ * Readers and writer agree on the first key in the first matching section.
+ * Keep the original bytes outside the edit, including comments and CRLF. */
+typedef struct {
+    const char *section, *next, *insert;   /* section bounds and end of its last nonblank line */
+    const char *line, *after;             /* whole key line, including its newline */
+    const char *value, *end;              /* just the value, without surrounding space */
+} ini_pos;
+
+static const char *ini_skip(const char *b, const char *e) {
+    while (b < e && (*b == ' ' || *b == '\t')) ++b;
+    return b;
 }
-/* [b, e) with the spaces at both ends taken off */
-static void ini_trim(const char **b, const char **e) {
-    while (*b < *e && (**b == ' ' || **b == '\t')) (*b)++;
-    while (*e > *b && ((*e)[-1] == ' ' || (*e)[-1] == '\t' || (*e)[-1] == '\r' || (*e)[-1] == '\n')) (*e)--;
+static const char *ini_trim(const char *b, const char *e) {
+    while (e > b && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) --e;
+    return e;
 }
 static int ini_same(const char *b, const char *e, const char *name) {
-    size_t n = strlen(name);
-    while (n && (*name == ' ' || *name == '\t')) name++, n--;
-    while (n && (name[n - 1] == ' ' || name[n - 1] == '\t')) n--;
-    return (size_t)(e - b) == n && !strncasecmp(b, name, n);
+    b = ini_skip(b, e);
+    e = ini_trim(b, e);
+    const char *end = name + strlen(name);
+    name = ini_skip(name, end);
+    return e - b == ini_trim(name, end) - name && !strncasecmp(b, name, (size_t)(e - b));
 }
-/* The line [b, e) as a section header: its name in [*nb, *ne). */
-static int ini_header(const char *b, const char *e, const char **nb, const char **ne) {
-    ini_trim(&b, &e);
-    if (b >= e || *b != '[') return 0;
-    const char *c = memchr(b, ']', (size_t)(e - b));
-    if (!c) return 0;
-    *nb = b + 1, *ne = c;
-    ini_trim(nb, ne);
-    return 1;
-}
-/* The line [b, e) as key=value: the key in [*kb, *ke), the value after '='. */
-static int ini_keyline(const char *b, const char *e, const char **kb, const char **ke, const char **vb, const char **ve) {
-    const char *q = memchr(b, '=', (size_t)(e - b));
-    if (!q) return 0;
-    *kb = b, *ke = q, *vb = q + 1, *ve = e;
-    ini_trim(kb, ke), ini_trim(vb, ve);
-    return *kb < *ke;
-}
-/* A whole file, NUL-ended; n its length. NULL if it cannot be read. */
-static char *ini_slurp(FILE *f, size_t *n) {
-    if (!f) return NULL;
-    size_t cap = 4096, len = 0, r;
-    char *t = (char *)malloc(cap + 1);
-    while (t && (r = fread(t + len, 1, cap - len, f)) > 0) {
-        len += r;
-        if (len == cap) { cap *= 2; char *u = (char *)realloc(t, cap + 1); if (!u) { free(t); t = NULL; } else t = u; }
-    }
-    if (t) t[len] = 0, *n = len;
-    return t;
-}
-/* The first value of key in the first section named sec: 1 and out, or 0. */
-static int ini_get(const char *file, const char *sec, const char *key, char *out, size_t outn) {
-    size_t n = 0;
-    FILE *f = ini_open(file, "r");
-    char *t = ini_slurp(f, &n);
-    if (f) fclose(f);
-    if (!t || !sec || !key) { free(t); return 0; }
-    int in = 0, seen = 0, got = 0;
-    for (const char *b = t, *e; *b && !got; b = e) {
-        e = strchr(b, '\n');
-        e = e ? e + 1 : b + strlen(b);
-        const char *nb, *ne, *kb, *ke, *vb, *ve;
-        if (ini_header(b, e, &nb, &ne)) {
-            if (in) break;                               /* the first section of that name only */
-            in = !seen && ini_same(nb, ne, sec), seen |= in;
-        } else if (in && ini_keyline(b, e, &kb, &ke, &vb, &ve) && ini_same(kb, ke, key)) {
-            size_t m = (size_t)(ve - vb);
-            if (m >= 2 && ((*vb == '"' && ve[-1] == '"') || (*vb == '\'' && ve[-1] == '\''))) vb++, ve--, m -= 2;   /* quoted */
-            if (m >= outn) m = outn ? outn - 1 : 0;
-            if (outn) memcpy(out, vb, m), out[m] = 0;
-            got = 1;
+static ini_pos ini_find(const char *text, const char *sec, const char *key) {
+    ini_pos p = {0};
+    const char *b = text;
+    while (*b) {
+        const char *line = b;
+        const char *nl = strchr(b, '\n');
+        b = nl ? nl + 1 : b + strlen(b);
+        const char *s = ini_skip(line, b), *e = ini_trim(s, b);
+        if (s == e) continue;
+        if (*s == '[') {
+            const char *stop = memchr(s, ']', (size_t)(e - s));
+            if (!stop) continue;
+            if (p.section) { p.next = line; break; }
+            if (ini_same(s + 1, stop, sec)) p.section = line, p.insert = b;
+        } else if (p.section) {
+            p.insert = b;
+            if (!key || *s == ';') continue;
+            const char *eq = memchr(s, '=', (size_t)(e - s));
+            if (eq && ini_same(s, eq, key)) {
+                p.line = line, p.after = b;
+                p.value = ini_skip(eq + 1, e), p.end = e;
+                break;
+            }
         }
     }
+    if (!p.next) p.next = b;
+    return p;
+}
+
+/* Only a missing file can start out empty. Never replace a file after a
+ * partial read or treat a binary or UTF-16 profile as a short ANSI one. */
+static char *ini_load(const char *file, int create) {
+    char path[1024];
+    hle_host_path(file, path, sizeof path);
+    FILE *f = fopen(path, "rb");
+    if (!f) return create && errno == ENOENT ? calloc(1, 1) : NULL;
+    long n = fseek(f, 0, SEEK_END) ? -1 : ftell(f);
+    char *t = n >= 0 ? malloc((size_t)n + 1) : NULL;
+    if (t) {
+        rewind(f);
+        if (fread(t, 1, (size_t)n, f) != (size_t)n || ferror(f) || memchr(t, 0, (size_t)n)) {
+            free(t);
+            errno = EIO;
+            t = NULL;
+        } else t[n] = 0;
+    }
+    fclose(f);
+    return t;
+}
+static uint32_t ini_get(const char *file, const char *sec, const char *key,
+                        const char *def, char *out, size_t size) {
+    if (!out || !size) return 0;
+    char *t = file && sec && key ? ini_load(file, 0) : NULL;
+    ini_pos p = {0};
+    if (t) p = ini_find(t, sec, key);
+    const char *v = p.value ? p.value : def;
+    size_t n = p.value ? (size_t)(p.end - v) : strlen(def);
+    if (p.value && n >= 2 && (*v == '"' || *v == '\'') && v[n - 1] == *v) ++v, n -= 2;
+    if (n >= size) n = size - 1;
+    memmove(out, v, n);
+    out[n] = 0;
     free(t);
-    return got;
+    return (uint32_t)n;
 }
 static void k_GetPrivateProfileStringA(void) {           /* (sec,key,def,buf,size,file) */
-    const char *sec = ASTR(0), *key = ASTR(1), *def = ASTR(2);
-    char *buf = ASTR(3); uint32_t size = A32(4); const char *file = ASTR(5);
-    static char out[4096];
-    const char *val = ini_get(file, sec, key, out, sizeof out) ? out : def ? def : "";
-    if (buf && size) { strncpy(buf, val, size - 1); buf[size - 1] = 0; }
-    RET(buf ? (uint32_t)strlen(buf) : 0u, 6);
+    const char *def = ASTR(2);
+    RET(ini_get(ASTR(5), ASTR(0), ASTR(1), def ? def : "", ASTR(3), A32(4)), 6);
 }
 static void k_GetPrivateProfileIntA(void) {              /* (sec,key,def,file) */
     char buf[64];
-    const char *sec = ASTR(0), *key = ASTR(1), *file = ASTR(3);
-    RET(ini_get(file, sec, key, buf, sizeof buf) ? (uint32_t)atoi(buf) : A32(2), 4);
+    RET(ini_get(ASTR(3), ASTR(0), ASTR(1), "", buf, sizeof buf) ? (uint32_t)atoi(buf) : A32(2), 4);
 }
-/* WritePrivateProfileStringA: the key set in place, added, or deleted. */
-#ifndef HLE_REPLACE_FILE                     /* put a file in another's place (win/posix.h: Windows' rename does not) */
-#define HLE_REPLACE_FILE(from, to) rename((from), (to))
+
+#ifndef HLE_REPLACE_FILE
+#define HLE_REPLACE_FILE rename   /* win/posix.h supplies the Windows equivalent */
 #endif
+static int ini_update(const char *file, const char *sec, const char *key, const char *val, const char *t) {
+    ini_pos p = ini_find(t, sec, key);
+    const char *from, *to;
+    if (!key) {
+        if (!p.section) return 1;
+        from = p.section, to = p.next;
+    } else if (!val) {
+        if (!p.line) return 1;
+        from = p.line, to = p.after;
+    } else if (p.value) {
+        from = p.value, to = p.end;
+        if ((size_t)(to - from) == strlen(val) && !memcmp(from, val, strlen(val))) return 1;
+    } else from = to = p.section ? p.insert : t + strlen(t);
+
+    /* Read through the overlay first. Build the replacement beside its
+     * destination so a failed write leaves the visible file untouched. */
+    char path[1024], tmp[1040];
+    hle_host_path_for_write(file, path, sizeof path, 0);
+    if (!*path) { errno = ENOENT; return 0; }
+#ifndef _WIN32
+    struct stat st;
+    int exists = lstat(path, &st) == 0;
+    if (exists && !S_ISREG(st.st_mode)) { errno = EACCES; return 0; }
+    if (exists && access(path, W_OK)) return 0;
+#endif
+    snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
+    int fd = mkstemp(tmp);
+    if (fd < 0) return 0;
+#ifndef _WIN32
+    if (exists && fchmod(fd, st.st_mode & 0777)) { close(fd); remove(tmp); return 0; }
+#endif
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); remove(tmp); return 0; }
+    size_t len = (size_t)(from - t);
+    int ok = fwrite(t, 1, len, f) == len;
+    if (key && val) {
+        if (p.value) ok &= fputs(val, f) >= 0;
+        else {
+            const char *nl = !*t || strstr(t, "\r\n") ? "\r\n" : "\n";
+            if (len && from[-1] != '\n') ok &= fputs(nl, f) >= 0;
+            if (!p.section) ok &= fprintf(f, "[%s]%s", sec, nl) >= 0;
+            ok &= fprintf(f, "%s=%s%s", key, val, nl) >= 0;
+        }
+    }
+    ok &= fputs(to, f) >= 0;
+    if (fclose(f) || !ok || HLE_REPLACE_FILE(tmp, path)) {
+        int err = errno;
+        remove(tmp);
+        errno = err;
+        return 0;
+    }
+    hle_path_changed();
+    return 1;
+}
 static void k_WritePrivateProfileStringA(void) {         /* (sec,key,val,file) */
     const char *sec = ASTR(0), *key = ASTR(1), *val = ASTR(2), *file = ASTR(3);
-    if (!file || !sec) RET(1, 4);                        /* a NULL section only flushes Windows' cache */
-    char path[1024];
-    hle_host_path_for_write(file, path, sizeof path, 1);
-    hle_path_changed();
-    size_t n = 0;
-    FILE *f = fopen(path, "rb");
-    char *t = ini_slurp(f, &n);
-    if (f) fclose(f);
-    if (!t) { t = (char *)calloc(1, 1); n = 0; if (!t) RET(0, 4); }
-    const char *eol = !n || strstr(t, "\r\n") ? "\r\n" : "\n";
-    /* the first section of that name: where it starts, where it ends, its
-     * key's line, and the end of its last line that is not blank */
-    const char *sb = NULL, *se = NULL, *kl = NULL, *kle = NULL, *last = NULL;
-    for (const char *b = t, *e; *b; b = e) {
-        e = strchr(b, '\n');
-        e = e ? e + 1 : b + strlen(b);
-        const char *nb, *ne, *kb, *ke, *vb, *ve;
-        if (ini_header(b, e, &nb, &ne)) {
-            if (sb) { se = b; break; }
-            if (ini_same(nb, ne, sec)) sb = b, last = e;
-        } else if (sb) {
-            const char *x = b, *y = e;
-            ini_trim(&x, &y);
-            if (x < y) last = e;
-            if (!kl && key && ini_keyline(b, e, &kb, &ke, &vb, &ve) && ini_same(kb, ke, key)) kl = b, kle = e;
-        }
-    }
-    if (sb && !se) se = t + n;
-    size_t cap = n + strlen(sec) + (key ? strlen(key) : 0) + (val ? strlen(val) : 0) + 16;
-    char *o = (char *)malloc(cap), *w = o;
-    if (!o) { free(t); RET(0, 4); }
-#define PUT(p, m) (memcpy(w, (p), (m)), w += (m))
-#define PUTS(s) PUT((s), strlen(s))
-    if (!key) {                                          /* the whole section goes */
-        if (sb) PUT(t, (size_t)(sb - t)), PUT(se, (size_t)(t + n - se));
-        else PUT(t, n);
-    } else if (kl) {                                     /* the key's line: replaced, or gone for a NULL value */
-        PUT(t, (size_t)(kl - t));
-        if (val) {
-            PUTS(key), PUTS("="), PUTS(val);
-            PUTS(kle[-1] == '\n' ? (kle - 1 > kl && kle[-2] == '\r' ? "\r\n" : "\n") : "");
-        }
-        PUT(kle, (size_t)(t + n - kle));
-    } else if (!val) {
-        PUT(t, n);                                       /* nothing to delete */
-    } else if (sb) {                                     /* added after the section's last line */
-        PUT(t, (size_t)(last - t));
-        if (last > t && last[-1] != '\n') PUTS(eol);
-        PUTS(key), PUTS("="), PUTS(val), PUTS(eol);
-        PUT(last, (size_t)(t + n - last));
-    } else {                                             /* a new section at the end */
-        PUT(t, n);
-        if (n && t[n - 1] != '\n') PUTS(eol);
-        PUTS("["), PUTS(sec), PUTS("]"), PUTS(eol);
-        PUTS(key), PUTS("="), PUTS(val), PUTS(eol);
-    }
-#undef PUT
-#undef PUTS
-    int ok = 1;
-    if ((size_t)(w - o) != n || memcmp(o, t, n)) {       /* only when it changed */
-        char tmp[1040];
-        snprintf(tmp, sizeof tmp, "%s.tmp", path);
-        FILE *g = fopen(tmp, "wb");
-        ok = g && fwrite(o, 1, (size_t)(w - o), g) == (size_t)(w - o);
-        if (g) ok &= fclose(g) == 0;
-        ok = ok && HLE_REPLACE_FILE(tmp, path) == 0;
-        if (!ok) remove(tmp);
-    }
-    free(o), free(t);
-    RET(ok ? 1u : 0u, 4);
+    if (!sec || !file) RET(0, 4);                       /* no profile cache to flush */
+    char *t = ini_load(file, 1);
+    int ok = t && ini_update(file, sec, key, val, t);
+    if (!ok) hle_set_last_error(errno_to_win(errno));
+    free(t);
+    RET(ok, 4);
 }
 
 /* ---- the Win16 _l* file family (an HFILE is our file HANDLE) ---- */
