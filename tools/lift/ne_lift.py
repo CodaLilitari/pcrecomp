@@ -73,9 +73,9 @@ def _unreachable_name():
 
 def apply_huge_fixups(ne: NEHeader):
     """Patch ADDITIVE KERNEL.113/114 (__AHSHIFT/__AHINCR) OFFSET16 fixups into
-    the code bytes. The lifter resolves a relocated immediate only for `mov` and
-    `push`, where the file holds the 0xFFFF chain placeholder; an additive fixup
-    instead adds the value to whatever the instruction holds, and MSVC's
+    the code bytes. For a non-additive fixup, the immediate can hold a link
+    or the 0xFFFF terminator. The lifter handles those in `mov`, `push` and
+    selector comparisons. An additive fixup adds to the existing word. MSVC's
     hand-written huge-pointer code uses it as `add ax, __AHINCR` (written
     05 00 00). Left alone that stayed `add ax, 0`, so a huge copy never stepped
     its selector and Bermuda Syndrome's 640x480 scenes stopped at 64 KB."""
