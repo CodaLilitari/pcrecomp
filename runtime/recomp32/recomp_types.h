@@ -91,6 +91,29 @@ extern RECOMP_HOSTDATA uint16_t g_fpu_cw;
 #endif
 RECOMP_WEAK uint32_t g_flag_k, g_flag_a, g_flag_b, g_flag_cf;
 #define RECOMP_FLAGS_OUT() (g_flag_k = _flag_k, g_flag_a = _flag_a, g_flag_b = _flag_b, g_flag_cf = _cf)
+/* tools/lift/flags_plan.py, run over a gen, puts RECOMP_FLAGS_DROP where nobody
+ * reads the flags handed over, and RECOMP_CF round a plain read of the carry.
+ * Both are nothing, unless RECOMP_FLAGS_CHECK is defined: a dropped hand-over
+ * then leaves marks in place of the flags, and a read of one is reported. The
+ * _CHECKED macros carry their own semicolon, so a normal build has no trace. */
+#ifdef RECOMP_FLAGS_CHECK
+#define FK_DROPPED 0xBDu
+#define RECOMP_CF_DROPPED 0xBDBDBDBDu
+extern RECOMP_HOSTDATA uint32_t g_cur_func;
+static inline void recomp_flags_dropped(int read) {
+    static int n;
+    if (read && n++ < 20) fprintf(stderr, "FLAGS: dropped flags read in sub_%08X\n", g_cur_func);
+}
+#define RECOMP_FLAGS_DROP() (g_flag_k = FK_DROPPED, g_flag_cf = RECOMP_CF_DROPPED)
+#define RECOMP_KIND_CHECKED(kind) recomp_flags_dropped(((kind) & 0xFFu) == FK_DROPPED);
+#define RECOMP_CF_CHECKED(cf) recomp_flags_dropped((cf) == RECOMP_CF_DROPPED);
+static inline uint32_t RECOMP_CF(uint32_t cf) { RECOMP_CF_CHECKED(cf) return cf; }
+#else
+#define RECOMP_FLAGS_DROP() ((void)0)
+#define RECOMP_KIND_CHECKED(kind)
+#define RECOMP_CF_CHECKED(cf)
+#define RECOMP_CF(cf) (cf)
+#endif
 #define RECOMP_FLAGS_IN()  (_flag_k = g_flag_k, _flag_a = g_flag_a, _flag_b = g_flag_b, _cf = g_flag_cf)
 
 /* Segment registers (flat mode Win32 - effectively unused) */
@@ -141,7 +164,12 @@ extern const uint32_t recomp_dispatch_count;
  * ring's stores, which any guest memory write may alias, were what made the
  * float code slow. */
 #define RECOMP_X87_LOCALS double _xs[8]; int64_t _xsi[8]; int _xk = 0;
+#if defined(_MSC_VER) && !defined(__clang__)   /* cl has no statement expressions */
+static __forceinline void recomp_x87_flush(const double* xs, const int64_t* xsi, int xk);
+#define RECOMP_X87_FLUSH() (recomp_x87_flush(_xs, _xsi, _xk), _xk = 0)
+#else
 #define RECOMP_X87_FLUSH() ({ for (int _xj = 0; _xj < _xk; _xj++) fp_push_ring(_xs[_xj], _xsi[_xj]); _xk = 0; })
+#endif
 #define RECOMP_X87_CLEAR() (_xk = 0)       /* a caught throw: the stack is the ring's */
 #else
 #define RECOMP_X87_LOCALS
@@ -287,6 +315,20 @@ void     recomp_set_if(uint32_t on);   /* popf */
 void     recomp_hlt(void);
 void     recomp_set_seg(int sreg, uint32_t selector);
 
+/* A register in an address that may be a table's: `mov cl, [eax + 0x1001E910]`,
+ * or `[eax + esi]` with the table in either. Once it has read or written through
+ * a register plus a constant, MSVC (19.44, /O1 and /O2) takes the register for a
+ * pointer, so not 0, and drops the code behind a later `test eax, eax; jz`: Bink
+ * lost the branch for code 0 and its films ran off the end of their buffers.
+ * Split in two and put together again the register is the same number, the
+ * instruction is the same one, and nothing is assumed (of two registers the lifter
+ * marks one: two marks in one address MSVC does compute). A g_mem_base added at run
+ * time (neither flat nor fixed when built) is no constant: nothing to do there. */
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(RECOMP_FLAT_MEMORY) || defined(RECOMP_MEM_BASE))
+#define RECOMP_INDEX(r) (((uint32_t)(r) >> 1) * 2u + ((uint32_t)(r) & 1u))
+#else
+#define RECOMP_INDEX(r) (r)
+#endif
 #define MEM8(addr)   (*(volatile uint8_t  *)ADDR(addr))
 #define MEM16(addr)  (*(volatile uint16_t *)ADDR(addr))
 #define MEM32(addr)  (*(volatile uint32_t *)ADDR(addr))
@@ -317,12 +359,15 @@ static inline void MEMSET16(void* dst, uint16_t val, uint32_t count) {
 #ifdef RECOMP_DOS32_VGA
 /* runtime/dos32's Mode X: a VGA-to-VGA copy in write mode 1 goes through the
  * latches, all four planes at once. 1 = handled. Projects opt in. */
+uint8_t recomp_vga_read8(uint32_t va);
+void recomp_vga_write8(uint32_t va, uint8_t value);
 int recomp_vga_movs(uint32_t edi, uint32_t esi, uint32_t n, uint32_t esz, int df);
 #endif
 static inline void recomp_rep_movs(uint32_t edi, uint32_t esi, uint32_t n, uint32_t esz, int df) {
     uint32_t b = n * esz;
 #ifdef RECOMP_DOS32_VGA
-    if (edi - 0xA0000u < 0x10000u && recomp_vga_movs(edi, esi, n, esz, df)) return;
+    if ((edi - 0xA0000u < 0x10000u || esi - 0xA0000u < 0x10000u) &&
+        recomp_vga_movs(edi, esi, n, esz, df)) return;
 #endif
     if (df > 0 ? edi - esi >= b : esi - edi >= b) {
         if (df > 0) memmove((void*)ADDR(edi), (void*)ADDR(esi), b);
@@ -543,6 +588,7 @@ static inline int recomp_cond(uint32_t kind, uint32_t a, uint32_t b, int cc) {
     uint32_t r, sh = FK_SHIFT(kind);
     int zf, sf, cf, of, pf;
 
+    RECOMP_KIND_CHECKED(kind)
     kind = FK_KIND(kind);
     if (kind == FK_EFLAGS) {
         cf = (int)(a & 1u);
@@ -635,6 +681,7 @@ static inline int recomp_cond_cf(uint32_t kind, uint32_t a, uint32_t b, int cc,
     if ((FK_KIND(kind) == FK_INC || FK_KIND(kind) == FK_DEC) &&
         (cc == CC_B || cc == CC_AE || cc == CC_A || cc == CC_BE)) {
         int zf = recomp_cond(kind, a, b, CC_E);
+        RECOMP_CF_CHECKED(cf)
         switch (cc) {
         case CC_B:  return cf != 0;
         case CC_AE: return cf == 0;
@@ -652,7 +699,7 @@ static inline uint32_t recomp_carry(uint32_t kind, uint32_t a, uint32_t b, uint3
     switch (FK_KIND(kind)) {
     case FK_ADD: return a + b < a;
     case FK_CMP: return a < b;
-    default:     return cf;
+    default:     RECOMP_CF_CHECKED(cf) return cf;
     }
 }
 
@@ -704,6 +751,7 @@ static inline uint32_t recomp_eflags(uint32_t kind, uint32_t a, uint32_t b,
     uint32_t r, e, sh = FK_SHIFT(kind);
     uint32_t cf = cf_in & 1u, of = 0, af = 0;
 
+    RECOMP_KIND_CHECKED(kind)
     kind = FK_KIND(kind);
 
     if (kind == FK_EFLAGS) {
@@ -726,6 +774,7 @@ static inline uint32_t recomp_eflags(uint32_t kind, uint32_t a, uint32_t b,
     case FK_ADD: case FK_INC:
         r  = a + b;
         if (kind == FK_ADD) cf = (r < a);
+        RECOMP_CF_CHECKED(kind == FK_ADD ? 0 : cf_in)
         of = (~(a ^ b) & (a ^ r)) >> 31;
         af = ((a ^ b ^ r) >> (sh + 4)) & 1u;
         break;
@@ -748,6 +797,7 @@ static inline uint32_t recomp_eflags(uint32_t kind, uint32_t a, uint32_t b,
     default:                              /* FK_CMP, FK_DEC */
         r  = a - b;
         if (kind == FK_CMP) cf = (a < b);
+        RECOMP_CF_CHECKED(kind == FK_CMP ? 0 : cf_in)
         of = ((a ^ b) & (a ^ r)) >> 31;
         af = ((a ^ b ^ r) >> (sh + 4)) & 1u;
         break;
@@ -1124,17 +1174,27 @@ extern RECOMP_HOSTDATA double  g_stbuf[X87_RING], *g_stp;
 extern RECOMP_HOSTDATA int64_t g_sti64buf[X87_RING], *g_sti64p;
 void recomp_x87_recentre(void);
 #define g_st_i64 g_sti64p
+#if defined(_MSC_VER) && !defined(__clang__)
+#define RECOMP_X87_RARE(c) (c)
+#else
+#define RECOMP_X87_RARE(c) __builtin_expect((c), 0)
+#endif
 static inline void fp_push_ring(double val, int64_t shadow) {
-    if (__builtin_expect(g_stp == g_stbuf, 0)) recomp_x87_recentre();
+    if (RECOMP_X87_RARE(g_stp == g_stbuf)) recomp_x87_recentre();
     --g_stp, --g_sti64p;
     g_stp[0] = val, g_sti64p[0] = shadow;
 }
 static inline double fp_pop_ring(void) {
     double v = g_stp[0];
     ++g_stp, ++g_sti64p;
-    if (__builtin_expect(g_stp >= g_stbuf + X87_RING - 8, 0)) recomp_x87_recentre();
+    if (RECOMP_X87_RARE(g_stp >= g_stbuf + X87_RING - 8)) recomp_x87_recentre();
     return v;
 }
+#if defined(_MSC_VER) && !defined(__clang__)
+static __forceinline void recomp_x87_flush(const double* xs, const int64_t* xsi, int xk) {
+    for (int i = 0; i < xk; i++) fp_push_ring(xs[i], xsi[i]);
+}
+#endif
 #else
 RECOMP_SHARED_DATA int64_t g_st_i64[8] = {0};
 #endif
@@ -1471,6 +1531,17 @@ void recomp_abi_violation(uint32_t caller, uint32_t mask);
     RECOMP_REGS_IN_K(k); \
     g_cur_func = _caller; \
 } while(0)
+/* The same to a callee that reads no flags of its caller's, so none are handed
+ * over (tools/lift/flags_plan.py). k is 0 for what was a plain RECOMP_CALL. */
+#define RECOMP_CALL_F(func, k) do { \
+    uint32_t _caller = g_cur_func; \
+    PUSH32(esp, RECOMP_RETADDR); \
+    RECOMP_FLAGS_DROP(); \
+    RECOMP_REGS_OUT(); \
+    func(); \
+    RECOMP_REGS_IN_K(k); \
+    g_cur_func = _caller; \
+} while(0)
 
 /* An indirect call or jump to an address that is no function entry may be a
  * guest exception handler continuing inside a body further up the host stack
@@ -1544,13 +1615,15 @@ static __attribute__((noinline, cold, unused)) void recomp_itail_miss(uint32_t v
 /* It counts as a back-edge too (RECOMP_BACKEDGE): a loop whose body the catalog cut into several
  * entries goes round by tail calls alone, and never let the host in (Jagged Alliance's main menu:
  * no timer, no keyboard, no mouse). The registers are in the globals already; the flags go out after
- * the hook, which may run another guest thread, for the entry jumped to may read them. */
+ * the hook, which may run another guest thread, for the entry jumped to may read them. The target is
+ * resolved again for the same reason: every import resolves to one bridge, which calls the last one
+ * looked up, by then the other thread's. */
 #define RECOMP_ITAIL(target_va) do { \
     uint32_t _va = (uint32_t)(target_va); \
     RECOMP_ICALL_TRACE(_va); \
     recomp_func_t _fn = RECOMP_RESOLVE_SITE(_va); \
     if (_fn) { RECOMP_REGS_OUT(); \
-        if (++g_backedges >= RECOMP_YIELD_EVERY && recomp_yield_hook) { g_backedges = 0; recomp_yield_hook(); } \
+        if (++g_backedges >= RECOMP_YIELD_EVERY && recomp_yield_hook) { g_backedges = 0; recomp_yield_hook(); _fn = recomp_resolve(_va); } \
         RECOMP_FLAGS_OUT(); RECOMP_TAIL_CALL(_fn); } \
     else if (_va == RECOMP_RETADDR) { /* setjmp and friends return by jumping \
         to the saved return address; that is a return, not a missing target. */ } \

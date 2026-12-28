@@ -13,6 +13,265 @@ versions follow [SemVer](https://semver.org/).
 - generate64 no longer catalogues the padding after a call that never returns.
   Found on Star Wars: Bounty Hunter (2024); `docs/DISASM64.md` has the numbers.
 
+### gpu3d: twice the size, scaled down (`g_gpu3d.ss`)
+- 2: the 3D is drawn twice as large each way and averaged, on top of the samples: cut-out edges, thin lines and
+  textures in the distance stop crawling. 0 (the default) or 1: nothing changes. The self-test has its cases.
+
+### gpu3d: `g_d3d6.stretch`, Hor+ for a game that squeezes a wider view into its screen
+- A title asked for each draw with where it lies across: its x's about the view's middle times the answer. A game whose
+  projection is made wider keeps culling and clipping by it, and its 3D goes out to the sides while its panel stays as it
+  was. NULL (the default): nothing changes. Extreme-G 2's wider view uses it.
+
+### gpu3d: Direct3D 7
+- `d3d7_attach` (`d3d6.h`, `d3d7.c`): Direct3D 7 for a game on Windows' own DirectDraw, as `d3d6_attach` is Direct3D 6:
+  one hardware device, `DrawPrimitive` in every form, vertex buffers, and transform, lighting, fog and generated texture
+  coordinates on the CPU, cut at the near plane. Test Drive 6. What it leaves out (state blocks, vertex blending, user
+  clip planes, stencil) is logged once each.
+- Vertices already on the screen are cut at a viewport smaller than the target too, as Direct3D does unless told not
+  to. Test Drive 6 draws its map through one, and the road ran on over the whole picture.
+
+### native32: DirectInput 7
+- `DirectInputCreateEx`'s `IDirectInput7` is wrapped as the older ones are (`EnumDevices`, `CreateDevice` and its own
+  `CreateDeviceEx`), so the pad and a harness's keys reach a game that asks for it. Test Drive 6.
+
+### native32: the private registry's keys, listed and deleted
+- `native32_registry` answers `RegEnumKeyExA` and `RegDeleteKeyA` for its private subtrees. Test Drive 6 deletes its own
+  settings from the leaves up, which went to Windows with a private handle and never ended. `reg32_selftest.c`.
+- A private subtree the game deleted whole is still named in the file, so it is private in the next run too.
+
+### gpu3d: the texture addressing states that set both ways
+- `D3DRENDERSTATE_TEXTUREADDRESS` and `D3DTSS_ADDRESS` set across and down at once in Direct3D. `d3d6` kept them and read
+  only the ones for each way, so a game that uses them always repeated its textures. They set both now.
+
+### gpu3d: one-level mip chains of any size
+- On a desktop with a display driver, DirectDraw refuses a mip chain (`DDSCAPS_MIPMAP`) whose size is no power of two.
+  `d3d6` asks again without the chain when it has one level. In a window, most of Extreme-G 2 came out white, its texts
+  too; under `--headless` there is no driver and nothing was refused, so no headless run showed it.
+
+### gpu3d: a texture's addressing across and down are apart
+- `D3DRENDERSTATE_TEXTUREADDRESSV` and `D3DTSS_ADDRESSV` were not read: down was addressed as across. `gpu3d_state`'s new
+  `clampv` and `clampv2` hold it (0, as before: the same as across). Extreme-G 2 clamps one way and repeats the other.
+
+### gpu3d: `g_d3d6.texture_caps`
+- Bits a title adds to the texture caps `GetCaps` reports. The RGB device's caps, which stand in for a hardware device's,
+  are without `D3DPTEXTURECAPS_ALPHA`: Extreme-G 2 took clamping for missing as well and asked for 264-wide textures.
+
+### native32: SuspendThread and ResumeThread between guest threads
+- A guest thread suspended by another is stopped at the machine lock, where it holds nothing, instead of wherever it is:
+  inside a native call it could hold the process heap's lock, and the caller's next allocation waited for it forever.
+  Miles 4 suspends the game's thread around each mix; Extreme-G 2 hung as it loaded its sounds.
+
+### isextract: no false MD5 warnings on InstallShield 5.0
+- A cabinet of version `0x01000004` keeps no MD5s; the start of the next file's record was read as one, and every file
+  of Extreme-G 2's disc "mismatched".
+
+### native32: GetDeviceState comes back too
+- `native32_input_reacquire` covers `GetDeviceState` as it did `GetDeviceData`: S.C.A.R.S. acquires its keyboard once,
+  and had none for good when its window was not in front at that moment.
+
+### gpu3d: an indexed draw takes only the vertices it uses
+- S.C.A.R.S. names its whole buffer, 1024 or 4096 vertices, at each of a frame's 700 polygons: all were copied and
+  sent, and nothing was batched. Now the range its indices span.
+
+### gpu3d: FindDevice finds the hardware device
+- Windows' own `FindDevice` finds no hardware (there is no HAL any more). A search by `bHardware` or by the HAL's
+  GUID now finds the device `EnumDevices` already lists, with descriptions of the caller's size. S.C.A.R.S. asks
+  Direct3D 5 for its device this way and closed without one. A DirectX 3 caller's result is no longer written past its end.
+
+### Lifter: a register in an address may be 0
+- A register added to a table's address, or to a register that may hold one, is lifted as `RECOMP_INDEX(reg)`:
+  `[eax + 0x1001E910]`, or `[eax + esi]` after `mov esi, 0x1001E910`. In a flat-memory build MSVC (19.44, `/O1` and
+  `/O2`) took such a register for a pointer, so not 0, and dropped the code behind a later `test reg, reg; jz`. Found on
+  Test Drive 6's Bink films, which ran off their buffers when built with cl and played when built with clang-cl. It
+  costs nothing, and clang-cl and gcc builds do not change. A title built with cl needs a new lift. `test_table_index.py`.
+- A title with a `recomp_types.h` of its own needs `#define RECOMP_INDEX(r) (r)` in it.
+
+### runtime/dos32/mss.c: a title's own dos32_on_poll stays
+- Installing the Miles driver replaced the host's `dos32_on_poll`; it is now called after the library's, as `sb.c` does.
+  A title that runs its script from there (a virtual clock) works with Miles too. Once only, however often the
+  program installs its driver.
+
+### runtime/dos32/mss.c: a sample started at rate 0 waits
+- It was refused a voice and reported done at once, so the program let it go. It now stands still until the program sets
+  a rate, as with Miles. A game can start its engine loops this way, a step before the craft has a speed. New `mss_selftest.c`.
+
+### tools/le/watcom_sym.py: a Watcom program's own symbols
+- Reads the debug section a Watcom linker leaves at the end of an MZ, LE, NE or PE file: every function and variable by
+  name, with its object file. Some retail games shipped with it. Function starts for a lift, addresses by name for a host.
+
+### dplay32: the server's player
+- `CreatePlayer`'s `DPPLAYER_SERVERPLAYER` is kept, told to the other machines, and given back by `EnumPlayers`
+  and `GetPlayerFlags`. Test Drive 5 finds the host by it: without, the host waited for a host to start the race.
+- It goes in a byte that older builds neither set nor read, so old and new builds still join each other.
+  `dplay32_selftest.c` reads the table off the wire as an older build does.
+
+### gpu3d: draws in a row with one state are one draw
+- `gpu3d_triangles` calls with an equal `gpu3d_state` wait and go to Direct3D 11 together, in their order; anything
+  else asked of gpu3d sends them first. Overboard!'s menu, 1,630 draws a picture, went from 20 pictures a second to 42
+  on WARP.
+
+### gpu3d: the windowed flip chain says video memory
+- With `windowed`, the flip chain, and a depth buffer the game asked for in video memory, are made in system memory and
+  now say video memory in `GetSurfaceDesc`: Test Drive 5 checks both, and made no hardware device.
+
+### gpu3d: IDirectDraw4's EnumDisplayModes
+- With `force16`, `IDirectDraw4` lists each mode as 16-bit too, as `IDirectDraw`'s and `2`'s do: Test Drive 5 asks there
+  for 640x480 in 16 bits.
+
+### dplay32: a game that takes only IPX
+- `dplay32_ipx = 1`: `EnumConnections` offers the LAN by IPX's name. Test Drive 5 passes over every
+  other connection, and its Net Play had none to choose.
+
+### present: the pad's keys, held back
+- `present_pad_filter`: a host says which of `controller.ini`'s keys the pad may press now. Test Drive 5
+  gives player 2 the pad as a joystick, and its keys drove player 1.
+
+### native32: the CD's volume
+- `native32_cdaudio` also answers `auxGetNumDevs`, `auxGetDevCapsA`, `auxSetVolume` and `auxGetVolume` with one
+  auxiliary device, the CD, whose volume scales the music: a game's music slider, and its fades, work again (Windows has
+  listed no such device since Vista). Each play's end logs its peak and volume. `mcicd32`'s self-test.
+- A title that uses the `aux*` calls now plays its CD music at the volume the game sets, where it was always full:
+  Driver's Education '98 asks for a quarter.
+
+### gpu3d: GetAvailableVidMem
+- `d3d6`, windowed, answers 64 MB where the driver says none, as its `GetCaps` already did: a game that fits its textures
+  to it (Overboard!, Recoil) had room for few, or none.
+- `g_d3d6.vidmem_max`, off by default: never more than that. Test Drive 5 reads it as a signed number, and a card of
+  today is below 0.
+
+### recomp16, dos32: DOS programs one basic block at a time
+- Contributed by @soarqin (#365), from the 52 DOS games of their [DOS Ports](https://github.com/soarqin/dos-recomp).
+  For programs that switch stacks, chain vectors or patch their own code: `blocks16.py` and
+  `blocks32.py` follow the blocks from the entry points, `step16.py` and `step32.py` lift one
+  block per dispatch with the guest's own return addresses. `analyze.py` loads COM and MZ images,
+  LINK overlays and relocated far pointers; `le_parse.py` finds a DOS/4G image in a bound file.
+  How to use it: PIPELINE.md and DOS32.md.
+- dos32: hooks for the program's interrupts and the PIT (`cfg.interrupt`, `cfg.pit_read`), mode 12h
+  through the VGA's latches (`cfg.planar_vga`), the first free conventional segment
+  (`cfg.conv_segment`), VBE scan line lengths, int 33h `31h`. `sb.c` plays Creative's 4-bit ADPCM.
+  The CRTC registers past the standard ones read 0xFF, so a probe for an SVGA chip finds none.
+- For every title: lift32 gives CMPS and SCAS flags at the element's width, PF of narrow shifts from the
+  low byte, CF after a full rotation, the quotient bits of `fprem`, and for DOS programs the x87's TOP
+  in the status word. lift16 reads the far pointer of `les` and `lds` as one operand, which no longer
+  wraps at the end of a segment.
+
+### dos32: waiting for a key takes time on the virtual clock
+- Under `dos32_virtual_clock`, int 21h 07h/08h and int 16h 00h/10h stood still at their moment, so a key a test run
+  was to press later never came (H.U.R.L.'s title screen). `dos32_selftest.c`.
+
+### native32: a game that acquires its keyboard once
+- New `native32_input_reacquire(1)`, off by default: DirectInput's `Acquire` answers yes when the game's window is not in
+  front, and a buffered read of a device not acquired tries again. Overboard! dropped its keyboard for the whole run
+  when another window was in front at its start.
+
+### native32: input that a game sometimes never saw
+- The synthetic DirectInput devices were known by address, and a released one stayed on the list: when Windows gave its
+  address to the next device, a keyboard read as the mouse and heard no key for the whole run (Overboard!, 2 runs in 16).
+
+### gpu3d: IDirectDraw2's EnumDisplayModes
+- With `force16`, `IDirectDraw2` lists each mode as 16-bit too, as `IDirectDraw` did: Overboard! asks there, needs
+  640x480 in 16 bits and stopped at a display with none.
+
+### gpu3d: DirectX 3 games (d3d6)
+- `d3d6` answers `IDirect3D`, a device asked of the back buffer, execute buffers and `IDirect3DTexture`s by handle, for
+  a DirectX 3 game on the real DirectDraw (Overboard!, 1997). Its textures are made in system memory, and a full-screen
+  primary with no back buffer, a film player's, is shown at each `Unlock`, in the mode it set. New `d3d6_selftest.c`:
+  all of it with no game. docs/GPU3D.md.
+
+### present: RCTRL in controller.ini
+- The pad can press the right Ctrl key, which some games tell from the left (Overboard!'s boost). A window message has
+  `VK_CONTROL` with the extended bit, as Windows sends it.
+
+### native32: the private registry lists its values
+- `RegEnumValueA` on a key of `native32_registry`: a game that finds its settings by listing them
+  (Overboard!, Psygnosis) was told there were none. `reg32_selftest.c`.
+
+### templates: a new project keeps its lifted C out of git
+- `.gitignore.template` names `src/recomp/gen/`, where the CMake template and the docs lift to.
+- `CMakeLists.txt.template`: the `codegen` target works, and the first configure no longer needs the lifted C it makes.
+- `lift/generate.py` finds its functions from the command line again (`struct` was never imported).
+
+### docs: a shorter README, every port on one page, and the community up front
+- The README is about a third of its length: a few of our ports, the ports other people have built, a quick start,
+  and where everything else is.
+- New `docs/GAMES.md`: every public port, ours and other people's, with where it stands from its own README.
+- New `docs/TOOLS.md`: every tool, the how-tos, the 64-bit path, running off Windows, the requirements and starting a
+  new project, moved from the README. The part about running off Windows is brought up to date.
+- `CONTRIBUTORS.md`: links to people's own ports.
+
+### docs: the rest of the folder checked against the code
+- Every other page in `docs/`, and the READMEs in `tools/` and `runtime/`, read against the tree: tools and hosts that
+  were missing, limits that have since been lifted, self-test counts, statuses and links.
+- `docs/PUBLISHING.md` states the rule for our repos: they never include the software, fetch it or link to a copy of it.
+- `docs/CONSOLIDATION.md` says first that its queue is finished. `docs/PIPELINE.md` starts 64-bit from `disasm64` and
+  Win16 from `ne_link`, and its tool list is now the one in `docs/TOOLS.md`.
+
+### dos32: the palette for a host that draws more
+- `dos32_palette`: the colours `dos32_frame` draws with now. For a host that shows more of a program's own picture
+  than the program does (Extreme Pinball composes a whole table and shows a third of it).
+
+### dos32: the Sound Blaster on the virtual clock
+- Under `dos32_virtual_clock`, `sb.c` plays the card on the program's thread as guest time passes, so
+  a block's interrupt comes at the same point of every run: Extreme Pinball's games are the same to the last
+  ball's position, at some twenty times their speed. New `dos32_time`. `sb_selftest.c`.
+
+### native32: RECOMP_X87_RING and RECOMP_X87_LOCAL
+- A native32 title can build with them (`native32.c` had no ring, so it did not link).
+  `X87_ST`, `X87_PUSH`, `X87_POP` and `x87_depth` in `native32.h` are the lifted
+  stack in either form. The depth stays true when the ring moves back to its middle, so a callback
+  that returns a float is still seen to. `native32_selftest.c` passes both ways.
+
+### recomp32: the x87 ring and locals build with cl
+- `RECOMP_X87_LOCAL` used a statement expression and the ring `__builtin_expect`, so
+  only clang took them. A title built with MSVC can have both now.
+
+### dos32: a repeated FM note sounds again
+- A key-off and key-on that reach the OPL3 between two of its frames, as a driver
+  repeating a note writes them, were one held note to the chip and died away; a key-on
+  and key-off were nothing. The two now get a frame between them (`opl3.cpp`, for `sb.c` and `mss_xmidi.c`).
+  `opl3_selftest.cpp`. (#367)
+
+### dos32: a Sound Blaster 16
+- `sb16_init` puts one on the bus: DSP 4.05, 16-bit DMA through the second 8237
+  (channels 5-7), the `Bxh` commands, rates in frames (`41h`), the mixer's
+  interrupt and DMA registers (80h-82h) and the 16-bit acknowledge (base+0Fh).
+  `sb_init` is still a Pro. New `sb_selftest.c`. For The Need for Speed's `SB16`.
+
+### recomp32: a tail jump to an import calls that import
+- `RECOMP_ITAIL` resolved its target, then let another guest thread run, then
+  jumped. All imports resolve to one bridge, which calls the last one looked
+  up, so an import thunk (`jmp [timeGetTime]`) could call the other thread's
+  import instead and pop its arguments. X-Wing vs. TIE Fighter's film decoder
+  lost its stack that way and the intro crashed. Since #305, for any title with
+  threads. `flags_selftest.c`.
+
+### dos32: mode X's split screen
+- `dos32_frame` honours the CRTC's Line Compare: past that scan line the picture goes on from
+  address 0, without the pel panning if the program asks for that (attribute register 10h, bit 5).
+  Extreme Pinball scrolls its table above a still dot display that way (#363).
+
+### dos32: real-mode code beside the program
+- `dos32_on_real_int` gets the interrupts a program simulates in real mode (DPMI
+  `0300h`) and the device interrupts it has no handler for; `dos32_real_int` is
+  DOS and the BIOS for that code. Extreme Pinball's sound system is a 16-bit
+  resident program, lifted with lift16 and run beside the game this way (#362).
+
+### gpu3d, d3d6: MODULATE2X and 4X on the first texture stage
+- They were drawn as `MODULATE`, at half or a quarter of the brightness:
+  Dino Crisis lights its rooms with 2X. `gpu3d_state.gain`; `gpu3d_selftest`
+  has two more checks (#364).
+
+### dos32: conventional memory starts at 32 KB
+- DPMI `0100h` gave blocks from 4 KB up, where DOS itself is. The Need for
+  Speed takes such a block for a broken one and stops ("INVALID DOS SEGMENT") (#353).
+
+### dos32: a CD's files, read by sector
+- MSCDEX's directory entry (int 2Fh `150Fh`) and the CD device's read (request
+  `80h`), with read ahead and seek: The Need for Speed streams its tracks and
+  films that way. No disc image is needed: each file asked for gets sectors of
+  its own, a read runs on from one into the next, and one that guest memory
+  cannot hold is refused. Covered by `dos32_selftest.c` (#352).
+
 ### Win16 host: CivNet plays
 - Window handles, WinG DCs and surfaces, and memory selectors are recycled;
   long sessions ran out of each.
@@ -25,6 +284,20 @@ versions follow [SemVer](https://semver.org/).
 - `ne_codemap`: MSC's sparse switch on 32-bit values.
 
 ### Added
+- lift32: `tools/lift/flags_plan.py`, an optional pass over generated C: a call or a return stops writing
+  the flags out where nobody can read them. A lifted Borland compiler runs 7-8% faster; other programs may
+  gain nothing. `--trust-abi`, which most of that needs, is an assumption about the program: check it with a
+  run built with `RECOMP_FLAGS_CHECK`. Without the pass nothing changes. (idea by @ostoich, #290)
+- dos32 mss: `mss_set_sample_file`, AIL_set_sample_file: a WAV or VOC image on a handle the program already
+  has. (Destruction Derby, #354)
+- dos32: `dos32_cd_volume`, the CD volume a program sets (MSCDEX IOCTL output 3), for the host to play at.
+  (Earthworm Jim fades its music, and has a key that turns it off, #360)
+- dos32: a program that writes the pel panning after the retrace has begun gets its picture taken after that write,
+  not before: scrolling by the pixel no longer jumps back and forth by up to 4. (Earthworm Jim, #359)
+- dos32: `dos32_code_at`, the host's function for a call to an address with no lifted code, for a program that
+  compiles its sprites at run time. (Earthworm Jim, #358)
+- dos32: `cfg.cd_label`, the CD's volume label, found by a search for one on D: (`int 21h` 4Eh, CX=8). Without it
+  such a search finds the first file, as before. (Earthworm Jim checks its disc's, #357)
 - lift16: `DIV0_RETRY_FN`, for a game whose INT 0 handler counts on the divide running again, as on a 286
   and later (Red Baron's halves the dividend until the quotient fits). Off by default, and the output is
   then byte for byte the same. (#348)

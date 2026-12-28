@@ -304,6 +304,12 @@ void native32_on_present_take(int (*cb)(void* surface, int version, const void* 
  * native32_headless, where real devices cannot be acquired; dx/dy/dz add up
  * until the next GetDeviceState; b is the button (0 left), dik a DIK_ code. */
 void native32_input_synthetic(int on);
+/* Off by default. For a game that acquires its devices once, at start, and drops
+ * the keyboard for good when its window is not in front just then (a click
+ * elsewhere, a launcher): that Acquire answers yes, and a read (GetDeviceData,
+ * GetDeviceState) of a device not acquired tries again; until it is, GetDeviceState
+ * says nothing is held. */
+void native32_input_reacquire(int on);
 void native32_input_mouse(int dx, int dy, int dz);
 void native32_input_button(int b, int down);
 void native32_input_key(int dik, int down);
@@ -422,5 +428,23 @@ void native32_nt_section_file(const wchar_t* name, const wchar_t* file);
  * buffer and returns the status; unanswered apis are logged and succeed. */
 typedef uint32_t (*native32_csr_api_fn)(uint32_t data, uint32_t capture);
 void native32_csr_api(uint32_t number, native32_csr_api_fn fn);
+
+/* The lifted x87 stack, as either build has it: eight registers in g_st, or
+ * with RECOMP_X87_RING a pointer into a long buffer (recomp_types.h
+ * fp_push_ring). There the depth is how far the pointer is from the middle,
+ * plus what g_fp_top (unused by the ring) kept when the pointer last went back. */
+#ifdef RECOMP_X87_RING
+#define X87_ST              g_stp
+#define x87_depth()         (g_fp_top + (int)(g_stbuf + X87_RING / 2 - g_stp))
+#define x87_depth_set(d)    (g_fp_top = (d), g_stp = g_stbuf + X87_RING / 2, g_sti64p = g_sti64buf + X87_RING / 2)
+#define X87_POP()           fp_pop_ring()
+#define X87_PUSH(v)         fp_push_ring((v), 0)
+#else
+#define X87_ST              g_st
+#define x87_depth()         g_fp_top
+#define x87_depth_set(d)    (g_fp_top = (d))
+#define X87_POP()           fp_pop_impl(g_st, &g_fp_top)
+#define X87_PUSH(v)         fp_push_impl(g_st, &g_fp_top, (v))
+#endif
 
 #endif

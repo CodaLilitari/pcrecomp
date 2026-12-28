@@ -38,6 +38,18 @@ uint32_t  g_cur_func;
 uint32_t  g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE];
 uint32_t  g_icall_trace_idx, g_icall_count;
 
+#ifdef RECOMP_X87_RING
+double   g_stbuf[X87_RING], *g_stp = g_stbuf + X87_RING / 2;
+int64_t  g_sti64buf[X87_RING], *g_sti64p = g_sti64buf + X87_RING / 2;
+void recomp_x87_recentre(void) {
+    double v[8];
+    int64_t w[8];
+    memcpy(v, g_stp, sizeof v), memcpy(w, g_sti64p, sizeof w);
+    x87_depth_set(x87_depth());          /* the pointer moves, the depth does not: cb_run compares it */
+    memcpy(g_stp, v, sizeof v), memcpy(g_sti64p, w, sizeof w);
+}
+#endif
+
 int native32_trace_native, native32_trace_callbacks;
 /* Calls into [lo, hi) run with the guest's SEH chain on the real fs:[0] (vb6rt.c). */
 uint32_t native32_fs_mirror_lo, native32_fs_mirror_hi;
@@ -63,7 +75,7 @@ static void regs_save(regs_t* r) {
     r->fs = g_fs_base; r->cur = g_cur_func;
     r->seg[0] = g_seg_cs; r->seg[1] = g_seg_ds; r->seg[2] = g_seg_es; r->seg[3] = g_seg_fs; r->seg[4] = g_seg_gs; r->seg[5] = g_seg_ss;
     r->gs = g_gs_base; r->es_b = g_es_base; r->cs_b = g_cs_base; r->ds_b = g_ds_base; r->ss_b = g_ss_base;
-    memcpy(r->st, g_st, sizeof g_st); r->fp_top = g_fp_top; r->fpu_cw = g_fpu_cw;
+    memcpy(r->st, X87_ST, sizeof r->st); r->fp_top = x87_depth(); r->fpu_cw = g_fpu_cw;
     memcpy(r->mm, g_mm, sizeof g_mm); memcpy(r->st_i64, g_st_i64, sizeof r->st_i64);
     memcpy(r->xmm, g_xmm, sizeof g_xmm); r->mxcsr = g_mxcsr;
 }
@@ -74,7 +86,7 @@ static void regs_load(const regs_t* r) {
     g_fs_base = r->fs; g_cur_func = r->cur;
     g_seg_cs = r->seg[0]; g_seg_ds = r->seg[1]; g_seg_es = r->seg[2]; g_seg_fs = r->seg[3]; g_seg_gs = r->seg[4]; g_seg_ss = r->seg[5];
     g_gs_base = r->gs; g_es_base = r->es_b; g_cs_base = r->cs_b; g_ds_base = r->ds_b; g_ss_base = r->ss_b;
-    memcpy(g_st, r->st, sizeof g_st); g_fp_top = r->fp_top; g_fpu_cw = r->fpu_cw;
+    x87_depth_set(r->fp_top); memcpy(X87_ST, r->st, sizeof r->st); g_fpu_cw = r->fpu_cw;
     memcpy(g_mm, r->mm, sizeof g_mm); memcpy(g_st_i64, r->st_i64, sizeof r->st_i64);
     memcpy(g_xmm, r->xmm, sizeof g_xmm); g_mxcsr = r->mxcsr;
 }
@@ -165,6 +177,10 @@ typedef struct { regs_t r; int depth; } mstate;
 enum { T_FREE, T_NATIVE, T_WAITING };
 static volatile LONG g_tid[MAX_GTHREADS], g_tstate[MAX_GTHREADS], g_tdoom[MAX_GTHREADS];
 static volatile LONG g_tcode[MAX_GTHREADS];
+/* A guest thread's suspend count (shim_SuspendThread), and the event its last ResumeThread sets.
+ * Both change with the machine lock held. */
+static volatile LONG g_tsusp[MAX_GTHREADS];
+static HANDLE g_tresume[MAX_GTHREADS];
 static DWORD g_tslot_fls = FLS_OUT_OF_INDEXES;  /* frees a slot when its thread ends */
 
 static int tslot(DWORD tid, int add) {
@@ -177,7 +193,7 @@ static int tslot(DWORD tid, int add) {
 
 static void tslot_exit(int k, int holding) {
     DWORD code = (DWORD)g_tcode[k];
-    g_tdoom[k] = 0;
+    g_tdoom[k] = 0, g_tsusp[k] = 0;
     InterlockedExchange(&g_tstate[k], T_FREE);
     InterlockedExchange(&g_tid[k], 0);
     if (g_tslot_fls != FLS_OUT_OF_INDEXES) FlsSetValue(g_tslot_fls, NULL);   /* freed already */
@@ -194,7 +210,7 @@ static __declspec(thread) int t_slot;          /* this thread's slot + 1; 0: not
 static void WINAPI tslot_free(void* v) {
     int k = (int)(intptr_t)v - 1;
     if (k < 0) return;
-    g_tdoom[k] = 0;
+    g_tdoom[k] = 0, g_tsusp[k] = 0;
     InterlockedExchange(&g_tstate[k], T_FREE);
     InterlockedExchange(&g_tid[k], 0);
 }
@@ -224,10 +240,15 @@ static void mach_lock(void) {
             if (t.QuadPart - t0.QuadPart > g_mach_turn * (2000 / MACH_TURN_US)) break;
         }
     }
-    if (!TryEnterCriticalSection(&g_mach)) {
-        InterlockedIncrement(&g_mach_waiting);
-        EnterCriticalSection(&g_mach);
-        InterlockedDecrement(&g_mach_waiting);
+    for (;;) {
+        if (!TryEnterCriticalSection(&g_mach)) {
+            InterlockedIncrement(&g_mach_waiting);
+            EnterCriticalSection(&g_mach);
+            InterlockedDecrement(&g_mach_waiting);
+        }
+        if (!t_slot || !g_tsusp[t_slot - 1]) return;
+        LeaveCriticalSection(&g_mach);         /* suspended by another guest thread: not a step until it is resumed */
+        WaitForSingleObject(g_tresume[t_slot - 1], INFINITE);
     }
 }
 
@@ -873,7 +894,7 @@ static void native_bridge(void) {
     DWORD last_error = GetLastError();
     mach_enter();
     if (in_place_call) g_esp += IN_PLACE_ROOM;
-    if (st_ret) fp_push_impl(g_st, &g_fp_top, r_st);
+    if (st_ret) X87_PUSH(r_st);
     g_cur_import = saved_import;
     g_eax = r_eax;
     g_edx = r_edx;
@@ -1177,7 +1198,7 @@ static void gen_bridge(void) {
         uint16_t sw0 = (uint16_t)c.sw[0], sw1 = (uint16_t)c.sw[1];
         if ((((sw0 >> 11) - (sw1 >> 11)) & 7) == 1 && (sw1 & 0x4100) != 0x4100) {
             __asm fstp r_st
-            fp_push_impl(g_st, &g_fp_top, r_st);
+            X87_PUSH(r_st);
         }
     }
     g_eax = c.out[0]; g_ecx = c.out[1]; g_edx = c.out[2]; g_ebx = c.out[3];
@@ -1236,6 +1257,7 @@ static void shim_TerminateThread(void) {
     if (k >= 0) {
         g_tcode[k] = (LONG)code;
         InterlockedExchange(&g_tdoom[k], 1);
+        if (g_tsusp[k]) g_tsusp[k] = 0, SetEvent(g_tresume[k]);     /* suspended: it goes on, to its end */
         if (InterlockedCompareExchange(&g_tstate[k], 0, 0) == T_WAITING) {
             /* It gets the lock when we give it up, and exits there. Give up
              * every claim: a TerminateThread inside a window procedure (the
@@ -1265,6 +1287,42 @@ static void shim_TerminateThread(void) {
         InterlockedExchange(&g_tstate[k], T_FREE);
         InterlockedExchange(&g_tid[k], 0);
     }
+}
+
+/* SuspendThread and ResumeThread of another guest thread. The caller holds the machine lock, so the
+ * other one is inside a native call or waiting for the lock. Stopped there for real it may hold a lock
+ * of the process, the heap's above all, and the caller's next native call waits for it forever: Miles 4
+ * stops the game's thread around each mix (Extreme-G 2 hung loading its sounds). All the guest asks is
+ * that it runs no code of its own, so it is stopped at the machine lock instead (mach_lock), where it
+ * holds nothing. For real: the calling thread itself, a thread that never ran lifted code (one made
+ * suspended), and any thread once a module runs its original code (native32_set_native). */
+static int suspend_slot(HANDLE h) {
+    DWORD tid = GetThreadId(h);
+    for (int i = 0; i < g_mod_n; i++) if (g_mods[i].native) return -1;
+    return tid && tid != GetCurrentThreadId() ? tslot(tid, 0) : -1;
+}
+static void shim_SuspendThread(void) {
+    HANDLE h = (HANDLE)(uintptr_t)MEM32(g_esp + 4);
+    int k = suspend_slot(h);
+    g_esp += 4 + 4;
+    if (k < 0) {
+        mach_leave();                          /* itself, perhaps: not with the lock held */
+        DWORD was = SuspendThread(h);
+        mach_enter();
+        g_eax = was;
+        return;
+    }
+    if (!g_tresume[k]) g_tresume[k] = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!g_tsusp[k]) ResetEvent(g_tresume[k]);
+    g_eax = (uint32_t)g_tsusp[k]++;
+}
+static void shim_ResumeThread(void) {
+    HANDLE h = (HANDLE)(uintptr_t)MEM32(g_esp + 4);
+    int k = suspend_slot(h);
+    g_esp += 4 + 4;
+    if (k < 0 || !g_tsusp[k]) { g_eax = ResumeThread(h); return; }
+    g_eax = (uint32_t)g_tsusp[k]--;
+    if (!g_tsusp[k]) SetEvent(g_tresume[k]);
 }
 
 /* RaiseException(0x406D1388): MSVC's SetThreadName, which only an attached
@@ -1413,6 +1471,7 @@ static void di_wrap(void*** obj, int w) {
 }
 
 static void di_wrap_devices(void*** di, int w);   /* dinput32.c */
+static void di_wrap_ex(void*** di, int w);
 static void dinput_create(const char* name, int nargs) {
     static FARPROC real[4];
     static const char* names[4] = { "DirectInputCreateA", "DirectInputCreateW", "DirectInputCreateEx",
@@ -1429,6 +1488,11 @@ static void dinput_create(const char* name, int nargs) {
     if (k < 2 && g_eax == 0 && a[2]) {
         di_wrap((void***)(uintptr_t)MEM32(a[2]), k);
         di_wrap_devices((void***)(uintptr_t)MEM32(a[2]), k);
+    }
+    if (k == 2 && g_eax == 0 && a[3]) {               /* IDirectInput7, A or W as the IID asked says */
+        int w = MEM32(a[2]) == 0x9A4CB685u;           /* IID_IDirectInput7W */
+        void*** di = (void***)(uintptr_t)MEM32(a[3]);
+        di_wrap(di, w), di_wrap_devices(di, w), di_wrap_ex(di, w);
     }
     g_esp += 4 + 4 * nargs;
 }
@@ -1705,6 +1769,8 @@ static native32_shim_t g_builtin[] = {
     { "RaiseException", shim_RaiseException },
     { "RtlUnwind", shim_RtlUnwind },
     { "TerminateThread", shim_TerminateThread },
+    { "SuspendThread", shim_SuspendThread },
+    { "ResumeThread", shim_ResumeThread },
     { "VirtualProtect", shim_VirtualProtect },
     { "VirtualAlloc", shim_VirtualAlloc },
     { "VirtualQuery", shim_VirtualQuery },
@@ -1927,8 +1993,8 @@ static uint64_t __cdecl cb_run(uint32_t va, uint32_t* sp, uint32_t ecx, uint32_t
     /* The other half of the st(0) transfer: a lifted function returning a
      * float leaves it on the LIFTED x87 stack, and the native caller is about
      * to fstp its own. */
-    int st_ret = g_fp_top == saved.fp_top + 1;
-    double cb_st = g_st[0];
+    int st_ret = x87_depth() == saved.fp_top + 1;
+    double cb_st = X87_ST[0];
     regs_load(&saved);
     mach_leave();
     if (st_ret) __asm fld cb_st

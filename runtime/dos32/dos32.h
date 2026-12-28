@@ -31,6 +31,28 @@ typedef struct { uint32_t vbase, size; const uint8_t* bytes; } dos32_module;
  * is now at p. */
 void dos32_module_at(int m, uint32_t p);
 
+/* The default interrupt handlers' addresses, one per vector: nothing is stored there. Below 64K as
+ * DOS/4GW's are: a program that saves a vector with int 21h 35h and puts it back while it keeps only
+ * DX expects EDX's high half to stay 0 (Jagged Alliance's keyboard, in its atexit list). */
+#define DOS32_HOSTVEC_VA   0x00000E00u
+
+/* For a flat dispatcher chaining to a saved protected-mode handler.
+ * Return its interrupt number, or -1 for any other address. */
+static inline int dos32_default_vector(uint32_t va) {
+    uint32_t n = va - DOS32_HOSTVEC_VA;
+    return n < 256 ? (int)n : -1;
+}
+
+/* An optional interrupt service runs for direct interrupts and DPMI real-mode
+ * calls alike. Return nonzero to supply the result, zero for the usual host. */
+typedef struct {
+    uint32_t eax, ebx, ecx, edx, esi, edi, ebp, flags;
+    uint16_t ds, es;
+    int rm;     /* real-mode pointers use segment:offset */
+} dos32_regs;
+
+int dos32_selector_limit(uint16_t selector, uint32_t* limit);
+
 typedef struct {
     const char* root;      /* host folder that is drive C: */
     const char* overlay;   /* optional: a folder laid over root for files opened
@@ -54,6 +76,14 @@ typedef struct {
                             * driver; 0: the screen maps onto the range */
     const char* env;       /* optional: one more environment string, "BLASTER=A220 I5 D1" (the
                             * whole environment must fit in 128 bytes) */
+    const char* cd_label;  /* optional: the disc's volume label, which int 21h 4Eh finds on D: when asked
+                            * for one (CX=8). NULL: such a search finds the first file, as before */
+    int (*interrupt)(int vector, dos32_regs* regs);
+    int planar_vga;       /* 1: use latched A000 byte helpers for mode 12h */
+    /* Optional replay source for port 40h. Sample on each read instead
+     * of latching the count. A counter 0 command restarts the byte pair. */
+    uint8_t (*pit_read)(double seconds, uint32_t divisor, int second_byte);
+    uint16_t conv_segment; /* first DPMI 0100h paragraph, 0 for the usual 0800h */
 } dos32_config;
 
 /* Map guest memory, load the image, and run the program to its exit on the
@@ -79,6 +109,9 @@ uint8_t* dos32_mem(uint32_t va);
  * program is still in a text mode. Safe from any thread (it may tear). */
 int dos32_frame(uint32_t* out, int maxw, int maxh, int* w, int* h);
 int dos32_video_mode(void);
+/* The 256 colours dos32_frame draws with now, 0x00RRGGBB: for a host that draws more of a
+ * program's own picture than the program shows. */
+void dos32_palette(uint32_t pal[256]);
 
 /* Input from the platform layer. scancode is a set-1 make code; extended
  * keys carry 0xE0 in bits 8-15. Mouse position is in screen pixels. */
@@ -119,6 +152,7 @@ void     dos32_heap_free(uint32_t va);
  * per read), never by the host's clock. For reproducible headless runs. */
 extern int dos32_virtual_clock;
 void dos32_advance(double seconds);
+double dos32_time(void);          /* guest time now, in seconds; reading it does not move it */
 
 /* Save states: the whole machine to a file and back (about 8 MB for a game
  * that grabbed 64 MB, as all-zero pages are left out). Call both on the guest
@@ -139,6 +173,9 @@ int dos32_state_load(const char* path, uint32_t where);
 void dos32_cd_tracks(int n, const uint32_t* sectors);
 extern void (*dos32_cd_play)(int track, uint32_t offset, uint32_t count);
 
+/* The CD's volume, 0 to 255 for the left and the right output, when the program sets it. NULL: let be. */
+extern void (*dos32_cd_volume)(int left, int right);
+
 /* Called on the guest thread where interrupts are delivered (interrupts on,
  * none in progress), as often as the timer's: for host work that calls back
  * into the program, as a sound driver's interrupt would. May be NULL. */
@@ -149,6 +186,28 @@ extern void (*dos32_on_poll)(void);
  * it can't yet (interrupts off, the line masked at the PIC, one in progress);
  * -1 if the program has no handler for it. */
 int dos32_irq(int n);
+
+/* A call or jump to an address with no lifted code: the host may name a function for it (NULL:
+ * there is none). For code the program writes itself (compiled sprites): the function gets the
+ * registers in g_*, with the return address on the guest stack, and runs the bytes as it can. */
+extern void (*(*dos32_code_at)(uint32_t va))(void);
+
+/* Real-mode code beside the program: a loader or a sound driver that stays resident and is called
+ * through an interrupt (Extreme Pinball's, lifted with lift16). The host runs it on a 16-bit CPU of
+ * its own over the same low memory (dos32_mem(0)); these are the two ways across.
+ * dos32_rmregs is DPMI's real-mode call structure. */
+#pragma pack(push, 1)
+typedef struct {
+    uint32_t edi, esi, ebp, reserved, ebx, edx, ecx, eax;
+    uint16_t flags, es, ds, fs, gs, ip, cs, sp, ss;
+} dos32_rmregs;
+#pragma pack(pop)
+/* int n from real mode: DOS and the BIOS answer it here (segment:offset pointers). */
+void dos32_real_int(int n, dos32_rmregs* r);
+/* The program simulates real-mode int n (int 31h 0300h; r is its structure, in guest memory), or
+ * a device's interrupt came that it has no handler for (r NULL, n its vector). 1 if real-mode code
+ * took it; 0 leaves it to DOS and the BIOS. May be NULL. */
+extern int (*dos32_on_real_int)(int n, dos32_rmregs* r);
 
 /* Ports an emulated device takes (sb.c): called for every port dos32 does not
  * answer itself; 1 if the port was the device's. May be NULL. */

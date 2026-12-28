@@ -46,6 +46,8 @@ static volatile LONG g_mouse_dx, g_mouse_dy, g_mouse_dz;
 static volatile uint8_t g_mouse_btn[8], g_keys256[256];
 
 void native32_input_synthetic(int on) { g_di_synth = on; }
+static int g_di_keep;
+void native32_input_reacquire(int on) { g_di_keep = on; }
 /* A device the guest waits on (SetEventNotification) is told input arrived. */
 static void di_signal(int kind) {
     for (int i = 0; i < 16; i++) if (g_di_devs[i].kind == kind && g_di_devs[i].ev) SetEvent(g_di_devs[i].ev);
@@ -130,6 +132,7 @@ static int di_kind(void* dev) {
 
 static HRESULT WINAPI di_acquire(void* self) {
     HRESULT hr = g_di_acquire(self);
+    if (g_di_keep && hr == E_ACCESSDENIED) hr = 0;      /* not in front: di_data tries again */
     return di_synth() && di_kind(self) ? 0 : hr;
 }
 static HRESULT WINAPI di_unacquire(void* self) {
@@ -146,7 +149,14 @@ static HRESULT WINAPI di_coop(void* self, HWND w, DWORD flags) {
 }
 static HRESULT WINAPI di_state(void* self, DWORD cb, void* out) {
     int kind = di_synth() ? di_kind(self) : 0;
-    if (!kind || !out) return g_di_state(self, cb, out);
+    if (!kind || !out) {
+        HRESULT hr = g_di_state(self, cb, out);
+        if (g_di_keep && out && (hr == DIERR_NOTACQUIRED || hr == DIERR_INPUTLOST)) {
+            hr = g_di_acquire(self) >= 0 ? g_di_state(self, cb, out) : hr;
+            if (hr == DIERR_NOTACQUIRED || hr == DIERR_INPUTLOST) memset(out, 0, cb), hr = 0;   /* not in front: nothing is held */
+        }
+        return hr;
+    }
     memset(out, 0, cb);
     if (kind == 2) {
         memcpy(out, (const void*)g_keys256, cb < 256 ? cb : 256);
@@ -165,7 +175,15 @@ static HRESULT WINAPI di_event(void* self, HANDLE ev) {
 }
 static HRESULT WINAPI di_data(void* self, DWORD cb, void* rg, DWORD* n, DWORD flags) {
     int kind = di_synth() ? di_kind(self) : 0, i;
-    if (!kind) return g_di_data(self, cb, rg, n, flags);
+    if (!kind) {
+        DWORD want = n ? *n : 0;
+        HRESULT hr = g_di_data(self, cb, rg, n, flags);
+        if (g_di_keep && (hr == DIERR_NOTACQUIRED || hr == DIERR_INPUTLOST) && g_di_acquire(self) >= 0) {
+            if (n) *n = want;
+            hr = g_di_data(self, cb, rg, n, flags);
+        }
+        return hr;
+    }
     if (!n) return E_POINTER;
     for (i = 0; i < 16 && g_di_devs[i].dev != self; i++) ;
     LONG last = g_di_seq[kind], cur = g_di_devs[i].seq;
@@ -344,13 +362,18 @@ static void* di_joy_device(int w) {
     return &g_joy_dev;
 }
 
-static HRESULT di_create_dev(int w, void* self, const GUID* g, void** out, void* outer) {
+/* CreateDevice, or with a riid IDirectInput7's CreateDeviceEx. */
+typedef HRESULT (WINAPI *di_create_ex_t)(void*, const GUID*, const GUID*, void**, void*);
+static di_create_ex_t g_di_create_ex[2];
+static HRESULT di_create_dev(int w, void* self, const GUID* g, const GUID* riid, void** out, void* outer) {
     static const GUID mouse = { 0x6f1d2b60, 0xd5a0, 0x11cf, { 0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
     static const GUID kbd = { 0x6f1d2b61, 0xd5a0, 0x11cf, { 0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
     if (di_joy_on() && out && !memcmp(g, &g_joy_guid, sizeof *g)) { *out = di_joy_device(w); return 0; }
-    HRESULT hr = g_di_create_dev[w](self, g, out, outer);
+    HRESULT hr = riid ? g_di_create_ex[w](self, g, riid, out, outer) : g_di_create_dev[w](self, g, out, outer);
     int kind = !memcmp(g, &mouse, sizeof mouse) ? 1 : !memcmp(g, &kbd, sizeof kbd) ? 2 : 0;
     if (hr < 0 || !out || !*out || !kind) return hr;
+    for (int i = 0; i < 16; i++)     /* a released device's entry, its address used again: it is that one no more */
+        if (g_di_devs[i].dev == *out) memset(&g_di_devs[i], 0, sizeof g_di_devs[i]);
     for (int i = 0; i < 16; i++)
         if (!g_di_devs[i].dev) { g_di_devs[i].dev = *out; g_di_devs[i].kind = kind; g_di_devs[i].seq = g_di_seq[kind]; break; }
     void** vt = *(void***)*out;
@@ -362,9 +385,14 @@ static HRESULT di_create_dev(int w, void* self, const GUID* g, void** out, void*
     dd_patch(&vt[13], (void*)di_coop, (void**)&g_di_coop);
     return hr;
 }
-static HRESULT WINAPI di_create_dev_a(void* s, const GUID* g, void** o, void* u) { return di_create_dev(0, s, g, o, u); }
-static HRESULT WINAPI di_create_dev_w(void* s, const GUID* g, void** o, void* u) { return di_create_dev(1, s, g, o, u); }
+static HRESULT WINAPI di_create_dev_a(void* s, const GUID* g, void** o, void* u) { return di_create_dev(0, s, g, NULL, o, u); }
+static HRESULT WINAPI di_create_dev_w(void* s, const GUID* g, void** o, void* u) { return di_create_dev(1, s, g, NULL, o, u); }
+static HRESULT WINAPI di_create_ex_a(void* s, const GUID* g, const GUID* r, void** o, void* u) { return di_create_dev(0, s, g, r, o, u); }
+static HRESULT WINAPI di_create_ex_w(void* s, const GUID* g, const GUID* r, void** o, void* u) { return di_create_dev(1, s, g, r, o, u); }
 
+static void di_wrap_ex(void*** di, int w) {
+    dd_patch(&(*di)[9], w ? (void*)di_create_ex_w : (void*)di_create_ex_a, (void**)&g_di_create_ex[w]);
+}
 static void di_wrap_devices(void*** di, int w) {
     dd_patch(&(*di)[3], w ? (void*)di_create_dev_w : (void*)di_create_dev_a, (void**)&g_di_create_dev[w]);
 }

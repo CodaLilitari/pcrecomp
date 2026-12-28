@@ -38,10 +38,27 @@ static DWORD WINAPI busy_thread(LPVOID u) {
     return 0;
 }
 
+/* A native32 shim called the way a guest thread calls it: arguments above a return address. */
+static uint32_t shim2(const char* name, HANDLE h, uint32_t a) {
+    static __declspec(thread) uint32_t stk[8];
+    mach_enter();
+    uint32_t esp = g_esp, r;
+    stk[1] = (uint32_t)(uintptr_t)h, stk[2] = a, g_esp = (uint32_t)(uintptr_t)stk;
+    native32_shim(name)();
+    r = g_eax, g_esp = esp;
+    mach_leave();
+    return r;
+}
+static DWORD WINAPI resume_thread(LPVOID h) { return shim2("ResumeThread", h, 0); }
+/* A thread that ends on its own, 100 ms after its last lifted code. */
+static DWORD WINAPI brief_thread(LPVOID u) { mach_enter(); busy_in++; mach_leave(); Sleep(100); return (DWORD)(uintptr_t)u; }
+
 static int __stdcall add3(int a, int b, int c) { return a + b * 10 + c * 100; }
 static int __cdecl sub2(int a, int b) { return a - b; }
 static int __fastcall this_plus(int self, int unused, int x) { (void)unused; return self + x; }
 static double __cdecl half(int a) { return a / 2.0; }
+static void lifted_float(void) { X87_PUSH(2.5); g_esp += 4; }        /* a lifted callback returning a float */
+static double __cdecl twice(double (__cdecl* f)(void)) { return f() * 2; }
 /* What Direct3D does at CreateDevice without FPU_PRESERVE: 24-bit precision */
 static int __stdcall to_single(int unused) {
     unsigned short cw = 0x007F;
@@ -102,11 +119,11 @@ int main(void) {
     CHECK(after == esp0);
 
     g_esp = esp0;
-    int top = g_fp_top;
+    int top = x87_depth();
     uint32_t h[] = {7};
     call(half, 1, h, &after);
-    CHECK(g_fp_top == top + 1);          /* one value pushed on the lifted x87 */
-    CHECK(g_st[0] == 3.5);
+    CHECK(x87_depth() == top + 1);          /* one value pushed on the lifted x87 */
+    CHECK(X87_ST[0] == 3.5);
 
     g_esp = esp0;                        /* the host's control word survives a callee's */
     unsigned short cw0, cw1;
@@ -201,6 +218,23 @@ int main(void) {
         native32_redirect("GetForegroundWindow", (void*)add3);
         native32_bind(0x21000000u, shims, 1);
         CHECK(native32_shim_va("GetForegroundWindow") == 0);
+
+        /* A float out of a lifted callback, for a program that never pops it:
+         * the x87 ring moves back to its middle in the course of this. */
+        shims[0].name = "LiftedFloat", shims[0].fn = lifted_float;
+        native32_bind(0x21000000u, shims, 1);
+        uint32_t f[] = { native32_shim_va("LiftedFloat") };
+        int n = 0;
+        mach_enter();
+        x87_depth_set(0);
+        do g_esp = esp0, X87_ST[0] = 0, call(twice, 1, f, &after);
+        while (X87_ST[0] == 5 && x87_depth() == ++n && n < 5000);
+        CHECK(n == 5000 && X87_ST[0] == 5);
+        for (; n > -5000; n--) (void)X87_POP();
+        CHECK(x87_depth() == n);
+        x87_depth_set(0);
+        g_esp = esp0;
+        mach_leave();
     }
 
     /* A DLL every one of whose imports the host shims is never loaded:
@@ -367,8 +401,46 @@ int main(void) {
             all += t1.QuadPart - t0.QuadPart;
             Sleep(1);
         }
-        busy_stop = 1;
-        WaitForSingleObject(t, INFINITE);
+        /* Suspended by another guest thread, it takes no step until its last resume, and holds nothing. */
+        static uint32_t stk[64];
+        mach_enter();
+        uint32_t esp = g_esp;
+        for (int k = 0; k < 4; k++) {
+            stk[1] = (uint32_t)(uintptr_t)t, g_esp = (uint32_t)(uintptr_t)stk;
+            native32_shim(k < 2 ? "SuspendThread" : "ResumeThread")();
+            CHECK(g_eax == (uint32_t)(k < 2 ? k : 4 - k) && g_esp == (uint32_t)(uintptr_t)(stk + 2));
+            int was = busy_in;
+            g_esp = esp;
+            mach_leave();
+            Sleep(50);
+            CHECK(k < 3 ? busy_in == was : busy_in > was);
+            mach_enter();
+        }
+        mach_leave();
+        /* Resumed by a third thread. */
+        DWORD code = 99;
+        CHECK(shim2("SuspendThread", t, 0) == 0);
+        int was = busy_in;
+        HANDLE r = CreateThread(NULL, 0, resume_thread, t, 0, NULL);
+        CHECK(WaitForSingleObject(r, 5000) == 0 && GetExitCodeThread(r, &code) && code == 1);
+        Sleep(50);
+        CHECK(busy_in > was);
+        /* Ended while suspended: by TerminateThread, and on its own. Its slot suspends no later thread. */
+        HANDLE e = CreateThread(NULL, 0, busy_thread, NULL, 0, NULL);
+        Sleep(50);
+        CHECK(shim2("SuspendThread", e, 0) == 0 && shim2("TerminateThread", e, 7) == 1);
+        CHECK(WaitForSingleObject(e, 5000) == 0 && GetExitCodeThread(e, &code) && code == 7);
+        shim2("ResumeThread", e, 0);
+        for (int i = 0; i < 3; i++) {
+            if (!i) busy_stop = 1, WaitForSingleObject(t, INFINITE);
+            was = busy_in;
+            e = CreateThread(NULL, 0, brief_thread, (LPVOID)5, 0, NULL);
+            while (busy_in == was && WaitForSingleObject(e, 0)) Sleep(1);
+            CHECK(busy_in == was + 1);
+            CHECK(shim2("SuspendThread", e, 0) == 0);
+            CHECK(WaitForSingleObject(e, 5000) == 0 && GetExitCodeThread(e, &code) && code == 5);
+            shim2("ResumeThread", e, 0);
+        }
         printf("mean wait for the machine lock: %.2f ms\n", all * 5.0 / f.QuadPart);
         CHECK(all * 5 / f.QuadPart < 3);
         mach_reacquire(held);

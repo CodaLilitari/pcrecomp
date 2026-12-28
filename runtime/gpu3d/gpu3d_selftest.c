@@ -70,6 +70,7 @@ static void rect(float x0, float y0, float x1, float y1, uint32_t c0, uint32_t c
 }
 
 int main(int argc, char** argv) {
+    if (argc > 1 && !strcmp(argv[1], "ss")) g_gpu3d.ss = 2;   /* all of it again, twice the size */
     if (!gpu3d_open(NULL, W, H)) { printf("FAIL no Direct3D 11\n"); return 1; }
     printf("adapter: %s\n", gpu3d_adapter());
     g_gpu3d.msaa = 1;
@@ -209,6 +210,42 @@ int main(int argc, char** argv) {
         gpu3d_texture_free(&lm_t);
     }
 
+    {   /* stage 0's MODULATE2X: a dark vertex color doubled, held at white */
+        gpu3d_state s6 = base();
+        s6.gain = 2;
+        gpu3d_begin(NULL, -1);
+        rect(0, 0, 640, 480, 0xFF204060u, 0xFF204060u, 0, &s6);
+        rect(0, 0, 100, 100, 0xFFC0C0C0u, 0xFFC0C0C0u, 0, &s6);
+        gpu3d_present(NULL, -1);
+        expect("MODULATE2X: doubled", 300, 300, 0x4080C0, 2);
+        expect("MODULATE2X: held at white", 50, 50, 0xFFFFFF, 1);
+    }
+
+    {   /* draws of one state go together: in their order, and before anything that changes what they show */
+        static const uint16_t red[4] = { 0xF800, 0xF800, 0xF800, 0xF800 };
+        gpu3d_tex* t = NULL;
+        gpu3d_image ri = { red, 2, 2, 4, 16, 0xF800, 0x07E0, 0x001F, 0, NULL, 0, 0, 0 };
+        gpu3d_state s7 = base();
+        gpu3d_begin(NULL, -1);
+        rect(100, 100, 300, 200, 0xFFFF0000u, 0xFFFF0000u, 0, &s7);
+        rect(200, 100, 400, 200, 0xFF00FF00u, 0xFF00FF00u, 0, &s7);
+        gpu3d_texture(&t, 1, &ri);
+        s7.tex = t;
+        rect(100, 300, 200, 400, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, &s7);
+        ri.bits = tex2;                              /* green, before the picture is out */
+        gpu3d_texture(&t, 2, &ri);
+        rect(300, 300, 400, 400, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, &s7);
+        gpu3d_texture_free(&t);
+        s7.tex = NULL;
+        for (int i = 0; i < 3000; i++) rect(500, 100, 600, 200, i < 2999 ? 0xFFFF0000u : 0xFF0000FFu, i < 2999 ? 0xFFFF0000u : 0xFF0000FFu, 0, &s7);
+        gpu3d_present(NULL, -1);
+        expect("batch: the first", 150, 150, 0xFF0000, 1);
+        expect("batch: the later draw is on top", 250, 150, 0x00FF00, 1);
+        expect("batch: a texture as it was when drawn", 150, 350, 0xFF0000, 1);
+        expect("batch: and as it is after", 350, 350, 0x00FF00, 1);
+        expect("batch: more than one holds", 550, 150, 0x0000FF, 1);
+    }
+
     {   /* the 2D from frame to frame: only its rows that changed go up */
         for (int f = 0; f < 4; f++) {
             /* the white square at y 10, moved to y 300, left there, gone */
@@ -230,6 +267,32 @@ int main(int argc, char** argv) {
         expect("2D rows: holes again after it", 15, 305, 0xFF0000, 1);
     }
 
+    {   /* addressing across and down apart: the 2x2 texture three times each way */
+        static const struct { int u, v; uint32_t right, down; } m[] = {      /* the color 1.25 across, and 1.25 down */
+            { 0, 0, 0xFF0000, 0xFF0000 }, { 1, 0, 0x00FF00, 0x0000FF }, { 1, 1, 0x00FF00, 0xFF0000 }, { 0, 2, 0xFF0000, 0x0000FF },
+            { 2, 1, 0x00FF00, 0xFF0000 },
+        };
+        ti.bits = tex4;
+        gpu3d_tex* four = NULL;
+        gpu3d_texture(&four, 1, &ti);
+        for (int i = 0; i < 5; i++) {
+            gpu3d_state s = base();
+            s.tex = four, s.clamp = m[i].u, s.clampv = m[i].v;
+            gpu3d_vertex v[4] = { { 100, 100, .5f, 1, ~0u, 0, 0, 0 }, { 220, 100, .5f, 1, ~0u, 0, 3, 0 },
+                                  { 220, 220, .5f, 1, ~0u, 0, 3, 3 }, { 100, 220, .5f, 1, ~0u, 0, 0, 3 } };
+            uint16_t ix[6] = { 0, 1, 2, 0, 2, 3 };
+            gpu3d_begin(NULL, -1);
+            gpu3d_triangles(v, 4, ix, 6, &s);
+            gpu3d_present(NULL, -1);
+            char what[60];
+            snprintf(what, sizeof what, "addressing %d across, %d down: right", m[i].u, m[i].v);
+            expect(what, 150, 110, m[i].right, 1);
+            snprintf(what, sizeof what, "addressing %d across, %d down: below", m[i].u, m[i].v);
+            expect(what, 110, 150, m[i].down, 1);
+        }
+        gpu3d_texture_free(&four);
+    }
+
     for (int ms = 1; ms <= 4; ms += 3) {   /* the depth, read back in the game's coordinates, the 3D wider than them */
         const float* z = NULL;
         g_gpu3d.msaa = ms;
@@ -246,6 +309,18 @@ int main(int argc, char** argv) {
         check(ms > 1 ? "depth read back, multisampled" : "depth read back",
               z && z[150 * 640 + 101] == 0.25f && z[150 * 640 + 198] == 0.25f && z[150 * 640 + 98] == 1 &&
               z[150 * 640 + 201] == 1 && z[98 * 640 + 150] == 1);
+    }
+
+    for (int ms = 1; ms <= 4; ms += 3) {   /* a pixel half covered: averaged with ss, with one sample too */
+        g_gpu3d.msaa = ms, g_gpu3d.ss = 2;
+        gpu3d_view(640, 480, 1.5f), gpu3d_view(640, 480, 1.0f);
+        gpu3d_state s = base();
+        gpu3d_begin(NULL, -1);
+        rect(100, 100, 150, 200, 0xFFFF0000, 0xFFFF0000, 0, &s);
+        gpu3d_present(NULL, -1);
+        expect("ss: inside", 120, 150, 0xFF0000, 0);
+        expect("ss: its edge", 150, 150, 0x800000, 2);
+        expect("ss: outside", 152, 150, 0, 0);
     }
 
     {   /* the mouse: a client point to the game's */
