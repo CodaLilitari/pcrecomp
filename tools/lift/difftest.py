@@ -27,12 +27,16 @@ Whole functions of a game, the original bytes against the project's gen:
     python tools/lift/difftest.py --self-check
     python tools/lift/difftest.py --pe GAME.EXE --gen GEN 0x00486794 [...]
     python tools/lift/difftest.py --pe GAME.EXE --gen NEW --old OLD --changed
-        [--cases 100] [--seed N] [-D RECOMP_LOCAL_REGS ...]
+        [--cases 100] [--seed N] [--strict] [-D RECOMP_LOCAL_REGS ...]
+
+Function mode reports skipped inputs separately. Use --strict to require a
+supported new body for every requested address and a comparison on every
+input. Differences in the new gen always fail. The old gen is informational.
 
 Every callee and import is a stub: a call or jump out of the function stops
 both machines, and the state is compared there. The method is Exhume's
 tools/fuzzasm.py (github.com/abedegno/exhume, MIT, abedegno), reimplemented.
-Exits 1 when the (new) gen differs from the CPU anywhere.
+A secondary entry runs its generated wrapper and the body it selects.
 The x87 condition bits start clear on entry. TOP follows the stack depth.
 Inputs that pop the empty x87 stack count as a fault.
 
@@ -1201,9 +1205,9 @@ def diff(case, lifted, real):
 # own functions: the original bytes in Unicorn, the lifted body from the
 # project's gen in a small C harness, from the same seeded registers and memory.
 # The method is Exhume's tools/fuzzasm.py (github.com/abedegno/exhume, MIT,
-# (c) abedegno): seeded random inputs with edge values first, a fault on both
-# sides counts as agreement, memory below the final stack pointer is not
-# compared. No code of theirs is copied here.
+# (c) abedegno): seeded random inputs with edge values first. If Unicorn
+# faults or hangs, the harness skips that input. Memory below the final
+# stack pointer is not compared. No code of theirs is copied here.
 #
 # A call or jump out of the function stops both sides there: every callee and
 # import is a stub, so a difference is this function's own. The state compared
@@ -1235,15 +1239,49 @@ def pe_image(path):
     return base, bytes(img)
 
 
-def gen_bodies(gen):
-    """{va: C source} of every lifted body in a gen directory."""
+def gen_bodies(gen, aliases=None):
+    """{va: C source}. With an alias map, include generate.alias_stub entries
+    too and record their owner VAs without copying the bodies."""
     import glob, re
     out = {}
     for f in sorted(glob.glob(os.path.join(gen, 'recomp_*.c'))):
-        for m in re.finditer(r'^void sub_([0-9A-F]{8})\(void\) \{\n.*?^\}\n',
-                             open(f).read(), re.M | re.S):
+        with open(f) as src:
+            text = src.read()
+        for m in re.finditer(r'^void sub_([0-9A-F]{8})\(void\) \{\n.*?^\}(?:\n|\Z)', text, re.M | re.S):
             out[int(m.group(1), 16)] = m.group(0)
+        if aliases is not None:
+            for m in re.finditer(r'^void sub_([0-9A-F]{8})\(void\) \{ g_alias_entry = 0x\1u; '
+                                 r'sub_([0-9A-F]{8})\(\); \}$', text, re.M):
+                va = int(m.group(1), 16)
+                aliases[va] = int(m.group(2), 16)
+                out[va] = m.group(0)
     return out
+
+
+def fn_source(va, bodies, aliases):
+    """The entry and its code, and (for a shared epilogue) bytes popped by ret."""
+    import re
+    owner = aliases.get(va, va)
+    if owner not in bodies or owner in aliases:
+        raise ValueError(f'no body for owner sub_{owner:08X}')
+    body = bodies[owner]
+    if va not in body_insns(body):
+        raise ValueError(f'no instruction for entry in sub_{owner:08X}')
+    if va != owner:
+        if 'g_alias_entry' not in body or f'case 0x{va:08X}u: goto L_{va:08X};' not in body:
+            raise ValueError(f'no dispatch in sub_{owner:08X}')
+        body += '\n' + bodies[va]
+    elif 'g_alias_entry' not in body:
+        return body, None
+    # A shared body can unwind an existing frame. Read the actual guest return
+    # address from the lifted stack instead of assuming the caller's FN_RET.
+    rets = re.findall(r'/\* 0x[0-9A-F]{8}: ret\s*(0x[0-9a-fA-F]+|\d+)?\s*\*/', body)
+    pops = {4 + int(n or '0', 0) for n in rets}
+    if len(pops) != 1:
+        if va == owner:
+            return body, None    # ordinary entry keeps the harness's usual caller
+        raise ValueError(f'no unique ret cleanup in sub_{owner:08X}')
+    return body, pops.pop()
 
 
 def norm_body(b):
@@ -1416,6 +1454,10 @@ ptrdiff_t g_mem_base;
 uint32_t g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE], g_icall_trace_idx, g_icall_count;
 void recomp_dump_trace(const char *why) { (void)why; }
 void recomp_not_lifted(uint32_t va) { void dt_stop(uint32_t); dt_stop(va); }
+/* The single body can register a landing pad. No guest handler runs here:
+ * the first call out of the body already stops the comparison. */
+void recomp_eh_push(recomp_ehframe_t *f) { f->prev = NULL; }
+void recomp_eh_pop(recomp_ehframe_t *f) { (void)f; }
 %(decls)s
 %(body)s
 void dt_stop(uint32_t va);
@@ -1424,7 +1466,7 @@ static void dt_icall(void) { dt_stop(dt_target); }
 recomp_func_t recomp_lookup_manual(uint32_t va) { (void)va; return 0; }
 recomp_func_t recomp_lookup(uint32_t va) { dt_target = va; return dt_icall; }
 recomp_func_t recomp_lookup_import(uint32_t va) { dt_target = va; return dt_icall; }
-void dt_run(void) { %(name)s(); }
+void dt_run(void) { %(name)s(); %(finish)s }
 uint32_t dt_eflags(void) { return recomp_eflags(g_flag_k, g_flag_a, g_flag_b, g_flag_cf, 1); }
 '''
 
@@ -1518,20 +1560,23 @@ int main(int argc, char **argv) {
 '''
 
 
-def build_harness(body, name, workdir, defines, funcs_h, base, imglen):
+def build_harness(body, name, workdir, defines, funcs_h, base, imglen, ret_pop=None):
     """Compile one lifted body into a harness executable, stubbing every
     function it calls. Undefined symbols the gen's header did not declare get
     a stub too, found from the linker's complaint."""
     import re
     rt = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'runtime', 'recomp32'))
-    callees = sorted(set(re.findall(r'\bsub_[0-9A-F]{8}\b', body)) - {name})
+    # The call from an alias to its owner must reach the lifted body.
+    defined = set(re.findall(r'^void (sub_[0-9A-F]{8})\(void\) \{', body, re.M))
+    callees = sorted(set(re.findall(r'\bsub_[0-9A-F]{8}\b', body)) - defined - {name})
+    finish = f'dt_stop(MEM32(g_esp - {ret_pop}u));' if ret_pop else ''
     extra, err = [], ''
     body_c, main_c = os.path.join(workdir, 'fn.c'), os.path.join(workdir, 'main.c')
     exe = os.path.join(workdir, 'fn.exe')
     with open(body_c, 'w') as f:
         f.write(FN_BODY_C % {'funcs_h': '#include "%s"' % funcs_h.replace('\\', '/') if funcs_h else '',
                              'teb': FN_TEB, 'x87': X87_C, 'decls': ''.join('void %s(void);\n' % c for c in callees),
-                             'body': body, 'name': name})
+                             'body': body, 'name': name, 'finish': finish})
     for _ in range(4):
         stubs = ''.join('void %s(void) { dt_stop(0x%su); }\n' % (c, c[4:]) for c in callees)
         stubs += ''.join('void %s(void) { dt_stop(0xFFFFFFFFu); }\n' % e for e in extra)
@@ -1603,9 +1648,9 @@ def near(a, b, rel):
 
 
 def fn_diff(lifted, real):
-    """What two runs of one function disagree on. A fault on both sides, or a
-    case Unicorn could not finish, is agreement."""
-    if real['stop'] in ('fault', 'hang') or lifted['stop'] == 'skip':
+    """What two runs of one function disagree on. Only a reference fault or
+    hang permits the harness to skip a case."""
+    if real['stop'] in ('fault', 'hang'):
         return [] if lifted['stop'] in (real['stop'], 'skip') else [('stop', lifted['stop'], real['stop'])]
     st = lambda s: s if isinstance(s, str) else ('ret' if s == FN_RET else f'{s:08X}')
     if lifted['stop'] != real['stop']:
@@ -1637,16 +1682,23 @@ def fn_diff(lifted, real):
     return out
 
 
-def test_function(base, img, va, body, cases, workdir, defines, funcs_h, show=3):
-    """(cases that differ, cases run) for one lifted body; prints each difference."""
+def test_function(base, img, va, body, cases, workdir, defines, funcs_h, show=3, ret_pop=None):
+    """Return (differences, cases compared), excluding skipped inputs."""
     name = 'sub_%08X' % va
     insns = body_insns(body)
     real = [uc_function(base, img, va, insns, c) for c in cases]
-    exe = build_harness(body, name, workdir, defines, funcs_h, base, len(img))
-    got = run_harness(exe, workdir, img, cases, [r['stop'] in ('fault', 'hang') for r in real])
-    bad = 0
+    exe = build_harness(body, name, workdir, defines, funcs_h, base, len(img), ret_pop)
+    skips = [r['stop'] in ('fault', 'hang') for r in real]
+    got = run_harness(exe, workdir, img, cases, skips)
+    bad = skipped = 0
     for i, (c, r) in enumerate(zip(cases, real)):
-        fields = fn_diff(got.get(i, {'stop': 'missing'}), r)
+        result = got.get(i, {})
+        if 'stop' not in result:
+            result = {'stop': 'missing'}
+        if skips[i] and result['stop'] == 'skip':
+            skipped += 1
+            continue
+        fields = fn_diff(result, r)
         if not fields:
             continue
         bad += 1
@@ -1657,7 +1709,7 @@ def test_function(base, img, va, body, cases, workdir, defines, funcs_h, show=3)
                 '<8I', c['stack'], FN_ESP - FN_STACK + 4)))
             for n, a, b in fields[:12]:
                 print(f'       {n:>10}  lifted {a:>10}   cpu {b:>10}')
-    return bad, len(cases)
+    return bad, len(cases) - skipped
 
 
 def self_check():
@@ -1682,10 +1734,20 @@ def self_check():
     try:
         for x87 in ([], ['RECOMP_X87_RING'], ['RECOMP_X87_RING', 'RECOMP_X87_LOCAL']):
             bad, n = test_function(base, bytes(img), va, body, cases, workdir, ['RECOMP_LOCAL_REGS'] + x87, None)
+            assert n == len(cases), f'only compared {n}/{len(cases)} cases {x87}'
             assert bad == 0, f'the correct lift differs from the CPU on {bad}/{n} cases {x87}'
         swapped = body.replace('sin(_a)', 'SWAP').replace('cos(_a)', 'sin(_a)').replace('SWAP', 'cos(_a)')
         bad, n = test_function(base, bytes(img), va, swapped, cases, workdir, ['RECOMP_LOCAL_REGS'], None, show=0)
         assert bad > 0, 'a body with sin and cos swapped went unnoticed'
+
+        # fstp st(0); ret needs a value to pop. Only the second input runs.
+        pop = bytes.fromhex('dd d8 c3')
+        img[va - base:va - base + len(pop)] = pop
+        insns, leaders = linear_disassemble_function(md, pop, va, va, va + len(pop))
+        body = lift_function_linear(Lifter(), 'sub_00401000', insns, leaders, va)
+        inputs = [dict(cases[0], depth=d) for d in (0, 1)]
+        counts = test_function(base, bytes(img), va, body, inputs, workdir, ['RECOMP_LOCAL_REGS'], None)
+        assert counts == (0, 1), f'expected one comparison and one skip, got {counts}'
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
     print(f'self-check ok: the lift matches on {n} cases, the swapped one differs on {bad}')
@@ -1696,12 +1758,20 @@ def fn_main(args):
     import random
     if args.self_check:
         return self_check()
+    if args.cases < 1:
+        raise SystemExit('--cases must be positive')
     base, img = pe_image(args.pe)
-    new = gen_bodies(args.gen)
-    old = gen_bodies(args.old) if args.old else {}
+    new_aliases, old_aliases = {}, {}
+    new = gen_bodies(args.gen, new_aliases)
+    old = gen_bodies(args.old, old_aliases) if args.old else {}
     vas = [int(v, 16) for v in args.va]
     if args.changed:
-        vas += [v for v in sorted(set(old) & set(new)) if norm_body(old[v]) != norm_body(new[v])]
+        common = old.keys() & new.keys()
+        changed = {v for v in common if norm_body(old[v]) != norm_body(new[v])}
+        # An unchanged stub can lead to different code.
+        changed |= {v for v, owner in new_aliases.items()
+                    if v in common and (owner in changed or (owner in old) != (owner in new))}
+        vas += sorted(changed)
     if not vas:
         raise SystemExit('no functions: give VAs or --old DIR --changed')
     seed = args.seed if args.seed is not None else random.randrange(1 << 32)
@@ -1710,19 +1780,36 @@ def fn_main(args):
     funcs_h = lambda g: os.path.abspath(os.path.join(g, 'recomp_funcs.h')) \
         if os.path.exists(os.path.join(g, 'recomp_funcs.h')) else None
     failed = 0
-    for va in vas:
-        for label, gen, bodies in (('old', args.old, old), ('new', args.gen, new)):
+    for va in dict.fromkeys(vas):
+        for label, gen, bodies, aliases in (('old', args.old, old, old_aliases),
+                                            ('new', args.gen, new, new_aliases)):
+            if not gen:
+                continue
+            entry = f'sub_{va:08X}' + (f' {label}' if args.old else '')
             if va not in bodies:
+                print(f'MISS {entry} missing from --{"gen" if label == "new" else "old"}')
+                failed += label == 'new' and args.strict
+                continue
+            try:
+                body, ret_pop = fn_source(va, bodies, aliases)
+            except ValueError as e:
+                print(f'UNSUPPORTED {entry} ({e})')
+                failed += label == 'new' and args.strict
                 continue
             workdir = tempfile.mkdtemp(prefix='difftest-fn-')
             try:
-                bad, n = test_function(base, img, va, bodies[va], cases, workdir,
-                                       args.define or ['RECOMP_LOCAL_REGS'], funcs_h(gen))
+                bad, n = test_function(base, img, va, body, cases, workdir,
+                                       args.define or ['RECOMP_LOCAL_REGS'], funcs_h(gen), ret_pop=ret_pop)
             finally:
                 shutil.rmtree(workdir, ignore_errors=True)
-            print(f"{'ok  ' if not bad else 'DIFF'} sub_{va:08X} {label if old else ''} "
-                  f'{n - bad}/{n} cases match')
-            failed += bool(bad) and label == 'new'
+            skipped = len(cases) - n
+            status = 'DIFF' if bad else 'ok  '
+            if skipped and not bad:
+                status = 'PART' if n else 'SKIP'
+            detail = f', {bad} differ, {skipped} skipped' if skipped else ''
+            print(f'{status} {entry} {n - bad}/{len(cases)} cases match{detail}')
+            if label == 'new' and (bad or (args.strict and skipped)):
+                failed += 1
     return 1 if failed else 0
 
 
@@ -1740,6 +1827,7 @@ def main():
     fn.add_argument('va', nargs='*', help='function VAs (hex)')
     fn.add_argument('--cases', type=int, default=100, help='inputs a function (default 100)')
     fn.add_argument('--seed', type=int, help='repeat a run')
+    fn.add_argument('--strict', action='store_true', help='fail on a skipped input or a missing or unsupported new entry')
     fn.add_argument('-D', dest='define', action='append',
                     help='a define the project builds its gen with (default RECOMP_LOCAL_REGS)')
     fn.add_argument('--self-check', action='store_true', help='the function mode on a hand-made function')
