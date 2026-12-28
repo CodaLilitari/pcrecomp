@@ -605,6 +605,9 @@ def main():
 
     import shutil
     shutil.copy(os.path.normpath(CPU64_H), outdir)
+    _eh = os.path.join(os.path.dirname(os.path.normpath(CPU64_H)), 'eh64.h')
+    if os.path.exists(_eh):
+        shutil.copy(_eh, outdir)      # cpu64.h includes it; the harness needs both
     shutil.copy(os.path.join(HERE, 'difftest64.asm'), outdir)
 
     emit_seeds(outdir, 64, 8, rng)
@@ -623,8 +626,13 @@ def main():
     bat = os.path.join(outdir, 'build.bat')
     with open(bat, 'w') as f:
         f.write('@echo off\r\n')
-        f.write('call "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community'
-                '\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul 2>&1\r\n')
+        _vc = os.environ.get('VCVARS64') or next(
+            (p for p in (r'C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Auxiliary\Build\vcvars64.bat',
+                         r'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat',
+                         r'C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat')
+             if os.path.exists(p)),
+            r'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat')
+        f.write('call "%s" >nul 2>&1\r\n' % _vc)
         f.write('cd /d "%s"\r\n' % outdir)
         f.write('ml64 /nologo /c difftest64.asm >build.log 2>&1 || exit /b 1\r\n')
         f.write('cl /nologo /Od /W3 dtmain.c difftest64.obj /Fe:difftest64.exe '
