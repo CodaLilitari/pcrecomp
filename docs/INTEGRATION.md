@@ -35,19 +35,29 @@ verifier. The x64 verifier uses the header staging and compiler detection from
 [be3d03d](https://github.com/CodaLilitari/pcrecomp/commit/be3d03d5a9b5fddbcbab9bd8744616e1087ca1cf).
 The specialized x64 runtime stays on its own branch.
 
-## Win16 selector comparisons
+## Win16 follow-up
 
 The [first checkpoint](https://github.com/CodaLilitari/pcrecomp/commit/1e52b912c765e875af082d49f9aef6f91f95cbce)
-remains available for tested 32-bit builds. The next merge adds
-[PR 428](https://github.com/sp00nznet/pcrecomp/pull/428) to the Win16 NE lifter.
+remains available for tested 32-bit builds. The Win16 NE lifter now includes
+[PR 428](https://github.com/sp00nznet/pcrecomp/pull/428).
 A word comparison can use an internal segment selector even when the bytes
 on disk hold a link in a relocation chain. Resolve the immediate separately
-from a relocation on the memory address. The two changes to the toolkit
-are confined to the NE lifter and its regression test.
+from a relocation on the memory address. The code change in that
+merge is confined to the NE lifter and its regression test.
 
 Run `python3 -B tools/lift/test_ne_cmp.py` for the comparison cases.
 `python3 -B tools/ne/test_ne_codemap.py` also runs a synthetic code map.
 Its optional comparisons with local exports can report skips.
+
+[PR 429](https://github.com/sp00nznet/pcrecomp/pull/429) preserves a Win16
+global handle when growth fits in a single selector. Larger tiled blocks
+still use consecutive selectors. On Windows with LLVM, run
+`python -B tools/ne/test_globalrealloc.py` to exercise the host with a
+synthetic heap. Set `RECOMP_CC` to the path to `clang.exe` if needed.
+
+This follow-up includes PRs 401 through 429. The Win32 runtime and
+32-bit lifting code match the first checkpoint. Consumers can keep that
+pin until they need the Win16 changes or another tested update.
 
 ## Rechecking the combination
 
